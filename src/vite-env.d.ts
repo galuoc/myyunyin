@@ -1,6 +1,7 @@
 /// <reference types="vite/client" />
 
 import type {
+  AppLockState,
   NavState,
   TabId,
   Tab1SiteId,
@@ -22,6 +23,7 @@ import type {
   Tab6Error,
   AppUpdateState,
   Tab6PublicConfig,
+  Tab6DbSyncProgress,
   Tab6ReportHistories,
   Tab5AiExportFile,
   Tab5AiProvider,
@@ -58,6 +60,23 @@ export interface BrowserAPI {
   findInPage: (text: string, options?: { forward?: boolean; findNext?: boolean }) => void
   onFindBarFocus: (callback: () => void) => () => void
   onNavStateUpdated: (callback: (state: NavState) => void) => () => void
+
+  appLock: {
+    getState: () => Promise<AppLockState>
+    unlock: (password: string) => Promise<{ ok: boolean; error?: string; state: AppLockState }>
+    lockNow: () => Promise<AppLockState>
+    /** 已设密码时必须带正确的 currentPassword；clearPassword 会同时关闭自动锁屏 */
+    saveSettings: (input: {
+      currentPassword?: string
+      newPassword?: string
+      clearPassword?: boolean
+      timeoutMinutes?: number
+    }) => Promise<{ ok: boolean; error?: string; state: AppLockState }>
+    onState: (callback: (state: AppLockState) => void) => () => void
+    onOpenSettings: (callback: () => void) => () => void
+    /** 设置弹窗打开期间隐藏内嵌网页，避免网页盖住弹窗 */
+    setDialogOpen: (open: boolean) => Promise<void>
+  }
 
   tab1: {
     getState: () => Promise<Tab1ScriptState>
@@ -440,6 +459,12 @@ export interface BrowserAPI {
     updateManualFields: (
       input: { reportDate: string } & { adCost?: number | null; otherTrafficCost?: number | null; withdrawFee?: number | null }
     ) => Promise<Record<string, { adCost?: number | null; otherTrafficCost?: number | null; withdrawFee?: number | null }>>
+    /** 隐藏功能：把对方当前站点的库整库同步到本机 Tab5（替换本机同站点的库，原库备份） */
+    syncDbToLocal: () => Promise<{ ok: boolean; error?: string; siteId: Tab1SiteId }>
+    cancelDbSync: () => Promise<void>
+    onDbSyncProgress: (callback: (p: Tab6DbSyncProgress) => void) => () => void
+    /** Shift+Alt+K */
+    onToggleHiddenTools: (callback: () => void) => () => void
   }
 }
 

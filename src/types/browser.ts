@@ -670,6 +670,14 @@ export interface Tab5SiteSyncSummary {
   totalRows: number
 }
 
+export interface AppLockState {
+  hasPassword: boolean
+  /** 无操作多少分钟后锁定，0 = 不自动锁 */
+  timeoutMinutes: number
+  isLocked: boolean
+  retryAfterMs: number
+}
+
 export type Tab5AiProvider = 'openai' | 'claude'
 
 export interface Tab5AiPublicConfig {
@@ -837,6 +845,14 @@ export interface Tab5ShareServerState {
   addresses: string[]
   error: string
   lastAccessText: string
+}
+
+export interface Tab6DbSyncProgress {
+  siteId: Tab1SiteId
+  phase: 'preparing' | 'downloading' | 'verifying' | 'replacing' | 'done' | 'error' | 'canceled'
+  received: number
+  total: number
+  message: string
 }
 
 export interface Tab6PublicConfig {

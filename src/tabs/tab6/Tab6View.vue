@@ -1,6 +1,12 @@
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
-import type { Tab1SiteId, Tab5SyncSource, Tab5WarehouseState, Tab6ReportHistories } from '../../types/browser'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
+import type {
+  Tab1SiteId,
+  Tab5SyncSource,
+  Tab5WarehouseState,
+  Tab6DbSyncProgress,
+  Tab6ReportHistories,
+} from '../../types/browser'
 import { formatNumberWithCommas, getUtc7DateByOffset } from '../tab3/utils/formatters'
 import Tab5OverviewPanel from '../tab5/components/Tab5OverviewPanel.vue'
 import Tab5RewardsPanel from '../tab5/components/Tab5RewardsPanel.vue'
@@ -10,7 +16,7 @@ import Tab5ChannelsPanel from '../tab5/components/Tab5ChannelsPanel.vue'
 
 /**
  * 窗口 6：远程数据（只读）。连另一台电脑 Tab5 开启的「数据共享服务」，复用 Tab5 的 5 个页面查看对方的数据库；
- * 本机不同步、不存任何业务数据
+ * 平时本机不存业务数据。隐藏功能（Shift+Alt+K）可把对方的库整库同步到本机 Tab5
  */
 
 type Tab6Menu = 'overview' | 'orders' | 'compare' | 'channels' | 'rewards'
@@ -194,6 +200,45 @@ function handleResetRawFilters() {
   void loadAnalytics()
 }
 
+// ===== 隐藏功能：整库同步到本机 Tab5（Shift+Alt+K 显示 / 隐藏） =====
+const showHiddenTools = ref(false)
+const confirmDbSync = ref(false)
+const dbSyncing = ref(false)
+const dbSyncProgress = ref<Tab6DbSyncProgress | null>(null)
+
+const dbSyncPercent = computed(() => {
+  const p = dbSyncProgress.value
+  if (!p) return 0
+  if (p.phase === 'done' || p.phase === 'verifying' || p.phase === 'replacing') return 100
+  return p.total > 0 ? Math.min(100, Math.round((p.received / p.total) * 100)) : 0
+})
+
+async function handleDbSync() {
+  if (!confirmDbSync.value) {
+    confirmDbSync.value = true
+    return
+  }
+  confirmDbSync.value = false
+  dbSyncing.value = true
+  dbSyncProgress.value = null
+  try {
+    await window.browserAPI.tab6.syncDbToLocal()
+  } finally {
+    dbSyncing.value = false
+  }
+}
+
+function handleCancelDbSync() {
+  void window.browserAPI.tab6.cancelDbSync()
+}
+
+let offDbSync: (() => void) | null = null
+let offToggleHidden: (() => void) | null = null
+onUnmounted(() => {
+  offDbSync?.()
+  offToggleHidden?.()
+})
+
 function handleRawPageChange(delta: number) {
   const total = Number(analyticsData.value?.total ?? 0)
   const maxPage = Math.max(1, Math.ceil(total / rawPageSize))
@@ -206,6 +251,11 @@ function handleRawPageChange(delta: number) {
 
 onMounted(async () => {
   if (!window.browserAPI?.tab6) return
+  offDbSync = window.browserAPI.tab6.onDbSyncProgress((p) => (dbSyncProgress.value = p))
+  offToggleHidden = window.browserAPI.tab6.onToggleHiddenTools(() => {
+    showHiddenTools.value = !showHiddenTools.value
+    confirmDbSync.value = false
+  })
   const cfg = await window.browserAPI.tab6.getConfig()
   serverUrlInput.value = cfg.serverUrl
   hasSavedPassword.value = cfg.hasPassword
@@ -266,6 +316,42 @@ onMounted(async () => {
           <button class="btn-mini" @click="showConnectForm = true">修改连接</button>
         </div>
         <div v-if="connectError" class="conn-error">{{ connectError }}</div>
+      </div>
+
+      <!-- 隐藏功能：Shift+Alt+K 显示 -->
+      <div v-if="showHiddenTools && isConnected" class="control-box hidden-tools">
+        <div class="hidden-title">⬇ 同步到本地</div>
+        <div class="hidden-desc">
+          把对方的 <b>{{ activeSiteId }}</b> 库整库下载，替换本机 Tab5 的 {{ activeSiteId }} 库，之后可以在 Tab5 直接用本地数据。本机原库会备份。
+        </div>
+        <button
+          v-if="!dbSyncing"
+          class="btn-mini sync-btn"
+          :class="{ danger: confirmDbSync }"
+          @click="handleDbSync"
+        >
+          {{ confirmDbSync ? `确认覆盖本机 ${activeSiteId} 库？再点一次` : `同步对方 ${activeSiteId} 库到本地` }}
+        </button>
+        <button v-if="confirmDbSync && !dbSyncing" class="btn-mini" @click="confirmDbSync = false">取消</button>
+        <button v-if="dbSyncing" class="btn-mini" @click="handleCancelDbSync">取消同步</button>
+
+        <template v-if="dbSyncProgress">
+          <div v-if="dbSyncing || dbSyncProgress.phase === 'done'" class="progress-track">
+            <div class="progress-bar" :style="{ width: `${dbSyncPercent}%` }"></div>
+          </div>
+          <div
+            class="hidden-msg"
+            :class="{
+              'text-ok': dbSyncProgress.phase === 'done',
+              'text-err': dbSyncProgress.phase === 'error',
+            }"
+          >
+            {{ dbSyncProgress.message }}
+            <template v-if="dbSyncProgress.phase === 'downloading' && dbSyncProgress.total">
+              {{ formatBytes(dbSyncProgress.received) }} / {{ formatBytes(dbSyncProgress.total) }}
+            </template>
+          </div>
+        </template>
       </div>
 
       <nav class="menu-list">
@@ -455,6 +541,66 @@ onMounted(async () => {
   color: #dc2626;
   line-height: 1.5;
   word-break: break-all;
+}
+
+.hidden-tools {
+  border: 1px dashed #f59e0b;
+  background: #fffbeb;
+}
+
+.hidden-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #92400e;
+  margin-bottom: 4px;
+}
+
+.hidden-desc {
+  font-size: 11.5px;
+  color: #78716c;
+  line-height: 1.5;
+  margin-bottom: 8px;
+}
+
+.sync-btn {
+  width: 100%;
+  margin-bottom: 6px;
+}
+
+.sync-btn.danger {
+  color: #dc2626;
+  border-color: rgba(220, 38, 38, 0.6);
+  font-weight: 600;
+}
+
+.progress-track {
+  height: 6px;
+  border-radius: 3px;
+  background: #fde68a;
+  overflow: hidden;
+  margin-top: 8px;
+}
+
+.progress-bar {
+  height: 100%;
+  background: #d97706;
+  transition: width 0.3s;
+}
+
+.hidden-msg {
+  margin-top: 6px;
+  font-size: 11.5px;
+  color: #57534e;
+  line-height: 1.5;
+  word-break: break-all;
+}
+
+.text-ok {
+  color: #059669;
+}
+
+.text-err {
+  color: #dc2626;
 }
 
 .menu-item:disabled {

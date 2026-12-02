@@ -1,6 +1,12 @@
+import { spawn } from 'node:child_process'
 import crypto from 'node:crypto'
+import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
+import path from 'node:path'
+import { pipeline } from 'node:stream/promises'
+import zlib from 'node:zlib'
+import { app } from 'electron'
 import { readConfig, writeConfig } from '../../core/configStore'
 import { decryptKey, encryptKey } from './aiAnalyst'
 import type { Tab5Controller } from './controller'
@@ -8,7 +14,8 @@ import type { Tab1SiteId } from '../tab1/config'
 
 /**
  * Tab5「数据共享服务」：在本机开一个只读 HTTP 接口，让别的电脑上的 Tab6（远程数据查看）连进来查本机的 SQLite。
- * - 只开放 4 个页面要用的查询：原始数据纵览、数据检索、运营报表统计、优惠彩金结构，不能同步、不能改数据、不能跑自定义 SQL
+ * - 开放 Tab6 页面要用的查询：原始数据纵览、数据检索、运营报表统计、渠道、优惠彩金结构；不能改数据、不能跑自定义 SQL
+ * - 另有整库快照下载（/api/db-snapshot/*）：Tab6 隐藏功能「同步到本地」用，拿到的是对方整个数据库的只读副本
  * - 每个请求都要带访问密码（Authorization: Bearer <密码>），密码用 safeStorage 加密存在 browser-config.json
  */
 
@@ -19,6 +26,40 @@ export const TAB5_SHARE_MENUS = ['overview', 'orders', 'compare', 'channels', 'r
 export type Tab5ShareMenu = (typeof TAB5_SHARE_MENUS)[number]
 
 const MAX_BODY_BYTES = 256 * 1024
+// 整库快照：生成后 30 分钟内没下载就删除
+const SNAPSHOT_TTL_MS = 30 * 60_000
+
+// 子进程脚本：只读打开数据库，用 VACUUM INTO 生成一份一致的快照（不阻塞主进程，同步照常写库也不影响）
+const SNAPSHOT_CHILD_CODE = `
+const { DatabaseSync } = require('node:sqlite')
+let input = ''
+process.stdin.setEncoding('utf8')
+process.stdin.on('data', (c) => { input += c })
+process.stdin.on('end', () => {
+  let db
+  try {
+    const { dbPath, outPath } = JSON.parse(input)
+    db = new DatabaseSync(dbPath, { readOnly: true })
+    db.exec("VACUUM INTO '" + outPath.replace(/'/g, "''") + "'")
+    process.stdout.write(JSON.stringify({ ok: true }))
+  } catch (err) {
+    process.stdout.write(JSON.stringify({ ok: false, error: String((err && err.message) || err) }))
+  } finally {
+    try { db && db.close() } catch {}
+  }
+})
+`
+
+interface SnapshotJob {
+  id: string
+  siteId: Tab1SiteId
+  status: 'running' | 'ready' | 'error'
+  filePath: string
+  size: number
+  error: string
+  createdAt: number
+  timer: NodeJS.Timeout | null
+}
 
 export interface Tab5ShareServerState {
   enabled: boolean
@@ -66,6 +107,7 @@ export class Tab5ShareServer {
   private server: http.Server | null = null
   private error = ''
   private lastAccessText = ''
+  private snapshots = new Map<string, SnapshotJob>()
 
   constructor(
     private readonly deps: Tab5ShareDeps,
@@ -157,6 +199,87 @@ export class Tab5ShareServer {
 
   public destroy() {
     this.stop()
+    for (const job of this.snapshots.values()) this.removeSnapshot(job)
+  }
+
+  // ---------- 整库快照（Tab6 同步到本地） ----------
+
+  private snapshotDir(): string {
+    return path.join(app.getPath('userData'), 'tab5-share-snapshots')
+  }
+
+  private removeSnapshot(job: SnapshotJob) {
+    if (job.timer) clearTimeout(job.timer)
+    this.snapshots.delete(job.id)
+    fs.rmSync(job.filePath, { force: true })
+  }
+
+  private startSnapshot(siteId: Tab1SiteId, dbPath: string): SnapshotJob {
+    // 同一个站点已有进行中 / 未下载的快照就复用，避免对方反复点导致磁盘被占满
+    for (const job of this.snapshots.values()) {
+      if (job.siteId === siteId && job.status !== 'error') return job
+    }
+    fs.mkdirSync(this.snapshotDir(), { recursive: true })
+    const id = crypto.randomBytes(12).toString('hex')
+    const job: SnapshotJob = {
+      id,
+      siteId,
+      status: 'running',
+      filePath: path.join(this.snapshotDir(), `${siteId}-${id}.db`),
+      size: 0,
+      error: '',
+      createdAt: Date.now(),
+      timer: null,
+    }
+    job.timer = setTimeout(() => this.removeSnapshot(job), SNAPSHOT_TTL_MS)
+    this.snapshots.set(id, job)
+
+    const child = spawn(process.execPath, ['-e', SNAPSHOT_CHILD_CODE], {
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', NODE_NO_WARNINGS: '1' },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+    let stdout = ''
+    let stderr = ''
+    child.stdout.setEncoding('utf8')
+    child.stdout.on('data', (c) => (stdout += c))
+    child.stderr.setEncoding('utf8')
+    child.stderr.on('data', (c) => (stderr += c))
+    child.on('close', () => {
+      let out: any = null
+      try {
+        out = JSON.parse(stdout)
+      } catch {
+        // 进程异常退出
+      }
+      if (out?.ok && fs.existsSync(job.filePath)) {
+        job.status = 'ready'
+        job.size = fs.statSync(job.filePath).size
+      } else {
+        job.status = 'error'
+        job.error = out?.error || stderr.trim().slice(0, 300) || '生成快照失败'
+        fs.rmSync(job.filePath, { force: true })
+      }
+    })
+    child.stdin.end(JSON.stringify({ dbPath, outPath: job.filePath }))
+    return job
+  }
+
+  private snapshotStatus(job: SnapshotJob) {
+    return { ok: true, jobId: job.id, status: job.status, size: job.size, error: job.error }
+  }
+
+  /** gzip 压缩后流式发送快照，发完删除 */
+  private async sendSnapshot(res: http.ServerResponse, job: SnapshotJob) {
+    res.writeHead(200, {
+      'Content-Type': 'application/octet-stream',
+      'X-Raw-Size': String(job.size),
+      'X-Content-Gzip': '1',
+    })
+    try {
+      await pipeline(fs.createReadStream(job.filePath), zlib.createGzip({ level: 6 }), res)
+    } finally {
+      this.removeSnapshot(job)
+    }
   }
 
   private send(res: http.ServerResponse, status: number, body: unknown) {
@@ -226,6 +349,19 @@ export class Tab5ShareServer {
         }
         case '/api/tab3-reports':
           return this.send(res, 200, { ok: true, ...this.deps.getTab3Reports(siteId) })
+        // 整库同步：先 start 生成快照，轮询 status 等 ready，再 download
+        case '/api/db-snapshot/start': {
+          const dbPath = controllers[siteId].getAiContext().dbPath
+          return this.send(res, 200, this.snapshotStatus(this.startSnapshot(siteId, dbPath)))
+        }
+        case '/api/db-snapshot/status':
+        case '/api/db-snapshot/download': {
+          const job = this.snapshots.get(String(body?.jobId || ''))
+          if (!job) return this.send(res, 404, { ok: false, error: '快照不存在或已过期，请重新同步' })
+          if (req.url.endsWith('/status')) return this.send(res, 200, this.snapshotStatus(job))
+          if (job.status !== 'ready') return this.send(res, 409, { ok: false, error: '快照还没生成好' })
+          return await this.sendSnapshot(res, job)
+        }
         default:
           return this.send(res, 404, { ok: false, error: '未知接口' })
       }

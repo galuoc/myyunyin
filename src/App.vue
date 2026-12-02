@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import TopBar from './components/TopBar.vue'
+import AppLockLayer from './components/AppLockLayer.vue'
 import Tab1Sidebar from './tabs/tab1/Tab1Sidebar.vue'
 import Tab2Sidebar from './tabs/tab2/Tab2Sidebar.vue'
 import Tab3Sidebar from './tabs/tab3/Tab3Sidebar.vue'
@@ -38,6 +39,8 @@ const navState = ref<NavState>({
     matches: 0,
   },
 })
+
+const isLockBlocking = ref(false)
 
 // 侧边栏当前查看的脚本面板（切换顶部标签时自动跟随切换到对应窗口的脚本面板，也可手动点选查看）
 const activeSidebarTab = ref<TabId>('tab1')
@@ -94,7 +97,10 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="app-shell">
+  <!-- 软件锁：锁屏层与设置弹窗（Shift+Alt+P）；锁住或弹窗时底下界面不可操作 -->
+  <AppLockLayer @blocking="isLockBlocking = $event" />
+
+  <div class="app-shell" :inert="isLockBlocking || undefined">
     <!-- 顶部 Chrome 风格多标签栏常驻显示；后退前进与地址栏默认隐藏 (Shift+Cmd+J 切换显隐) -->
     <TopBar
       :nav-state="navState"

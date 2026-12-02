@@ -34,6 +34,25 @@ contextBridge.exposeInMainWorld('browserAPI', {
     return () => ipcRenderer.off('nav-state-updated', listener)
   },
 
+  // 软件锁
+  appLock: {
+    getState: () => ipcRenderer.invoke('app-lock:get-state'),
+    unlock: (password: string) => ipcRenderer.invoke('app-lock:unlock', password),
+    lockNow: () => ipcRenderer.invoke('app-lock:lock-now'),
+    saveSettings: (input: any) => ipcRenderer.invoke('app-lock:save-settings', input),
+    setDialogOpen: (open: boolean) => ipcRenderer.invoke('app-lock:set-dialog-open', open),
+    onState: (callback: (state: any) => void) => {
+      const listener = (_: any, state: any) => callback(state)
+      ipcRenderer.on('app-lock:state', listener)
+      return () => ipcRenderer.off('app-lock:state', listener)
+    },
+    onOpenSettings: (callback: () => void) => {
+      const listener = () => callback()
+      ipcRenderer.on('app-lock:open-settings', listener)
+      return () => ipcRenderer.off('app-lock:open-settings', listener)
+    },
+  },
+
   // 2. 窗口 1 (tab1: 201后台管理) 专属脚本控制
   tab1: {
     getState: () => ipcRenderer.invoke('tab1:get-state'),
@@ -272,5 +291,17 @@ contextBridge.exposeInMainWorld('browserAPI', {
     getTab3Reports: () => ipcRenderer.invoke('tab6:get-tab3-reports'),
     getManualFields: () => ipcRenderer.invoke('tab6:get-manual-fields'),
     updateManualFields: (input: any) => ipcRenderer.invoke('tab6:update-manual-fields', input),
+    syncDbToLocal: () => ipcRenderer.invoke('tab6:sync-db-to-local'),
+    cancelDbSync: () => ipcRenderer.invoke('tab6:cancel-db-sync'),
+    onDbSyncProgress: (callback: (p: any) => void) => {
+      const listener = (_: any, p: any) => callback(p)
+      ipcRenderer.on('tab6:db-sync-progress', listener)
+      return () => ipcRenderer.off('tab6:db-sync-progress', listener)
+    },
+    onToggleHiddenTools: (callback: () => void) => {
+      const listener = () => callback()
+      ipcRenderer.on('tab6:toggle-hidden-tools', listener)
+      return () => ipcRenderer.off('tab6:toggle-hidden-tools', listener)
+    },
   },
 })

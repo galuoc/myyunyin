@@ -100,6 +100,10 @@ export interface PersistedBrowserConfig {
   }
   // 应用自更新服务器地址（不填用 appUpdater.ts 里的默认地址）
   appUpdateUrl?: string
+  // 软件锁：密码为 scrypt「salt:hash」；超时分钟数 0 = 不自动锁；locked 记录退出时是否锁着
+  appLockPasswordHash?: string
+  appLockTimeoutMinutes?: number
+  appLockLocked?: boolean
 }
 
 export interface Tab5StoredAiConfig {

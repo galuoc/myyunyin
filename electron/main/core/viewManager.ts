@@ -33,6 +33,7 @@ import { Tab5AiAnalyst } from '../tabs/tab5/aiAnalyst'
 import { Tab5TelegramBot } from '../tabs/tab5/telegramBot'
 import { Tab5ShareServer } from '../tabs/tab5/shareServer'
 import { localLlama } from '../tabs/tab5/aiProviders/localProvider'
+import { AppLock } from './appLock'
 import { Tab6Controller } from '../tabs/tab6/controller'
 import { Tab7Controller } from '../tabs/tab7/controller'
 
@@ -144,6 +145,9 @@ export class ViewManager {
   private tab5TelegramBots: Record<Tab1SiteId, Tab5TelegramBot> | null = null
   private tab5ShareServer: Tab5ShareServer | null = null
   private offLocalState: (() => void) | null = null
+  // 软件锁：超时无操作锁住，锁住时隐藏所有内嵌网页
+  private appLock = new AppLock()
+  private isLockDialogOpen = false
   private tab6Controller = new Tab6Controller()
 
   private get tab5AiAnalyst(): Tab5AiAnalyst {
@@ -249,6 +253,17 @@ export class ViewManager {
         (state) => notifyRenderer('tab5:share-state', state)
       )
     }
+
+    this.appLock.onChange((state) => {
+      if (state.isLocked && this.isFindBarVisible) this.closeFindBar()
+      this.updateBounds()
+      if (!this.win.isDestroyed() && !this.win.webContents.isDestroyed()) {
+        this.win.webContents.send('app-lock:state', state)
+        // 锁住时把焦点拉回主界面的密码框；解锁后回到当前网页
+        if (state.isLocked) this.win.webContents.focus()
+        else this.getActiveSearchWebContents()?.focus()
+      }
+    })
 
     this.initTabViews()
     this.registerIpcHandlers()
@@ -867,10 +882,12 @@ export class ViewManager {
     const pageHeight = Math.max(0, height - topOffset)
 
     const tabIds: RemoteTabId[] = ['tab1', 'tab2', 'tab4', 'tab7']
+    // 锁屏或锁设置弹窗打开时，内嵌网页全部隐藏（它们会盖在主界面之上）
+    const isLocked = this.appLock.isLocked() || this.isLockDialogOpen
     for (const id of tabIds) {
       const view = this.tabViews[id]
       if (!view) continue
-      if (this.activeTabId === id) {
+      if (this.activeTabId === id && !isLocked) {
         view.setVisible(true)
         view.setBounds({
           x: 0,
@@ -885,7 +902,7 @@ export class ViewManager {
     }
 
     if (this.findView) {
-      if (this.isFindBarVisible) {
+      if (this.isFindBarVisible && !isLocked) {
         const findWidth = Math.min(360, Math.max(240, pageWidth - 32))
         const findHeight = 38
         const findX = Math.max(12, pageWidth - findWidth - 20)
@@ -1100,6 +1117,38 @@ export class ViewManager {
       const isCmdOrCtrl = process.platform === 'darwin' ? input.meta : input.control
       const key = (input.key || '').toLowerCase()
       const code = input.code || ''
+
+      // 锁屏期间屏蔽所有快捷键（切标签、切站点等），只让按键进入密码框
+      if (this.appLock.isLocked()) {
+        if (wc !== this.win.webContents) {
+          event.preventDefault()
+          return
+        }
+        // 没有应用菜单，密码框的粘贴 / 全选要手动处理
+        if (isCmdOrCtrl && !input.shift && !input.alt && (key === 'v' || key === 'a')) {
+          event.preventDefault()
+          if (key === 'v') wc.paste()
+          else wc.selectAll()
+        }
+        return
+      }
+
+      // Shift + Alt + P 打开软件锁设置（修改密码、自动锁屏时间）
+      if (input.shift && input.alt && !isCmdOrCtrl && (code === 'KeyP' || key === 'p')) {
+        event.preventDefault()
+        if (!this.win.webContents.isDestroyed()) {
+          this.win.webContents.send('app-lock:open-settings')
+          this.win.webContents.focus()
+        }
+        return
+      }
+
+      // Shift + Alt + K 显示 / 隐藏 Tab6 的隐藏功能（整库同步到本地）
+      if (input.shift && input.alt && !isCmdOrCtrl && (code === 'KeyK' || key === 'k')) {
+        event.preventDefault()
+        if (!this.win.webContents.isDestroyed()) this.win.webContents.send('tab6:toggle-hidden-tools')
+        return
+      }
 
       // Esc 关闭页内搜索栏
       if (input.key === 'Escape' && this.isFindBarVisible) {
@@ -1514,6 +1563,17 @@ export class ViewManager {
         this.notifyRendererFn('tab5:ai-step', { ...step, siteId })
       )
     })
+    // 软件锁
+    ipcMain.handle('app-lock:get-state', () => this.appLock.getState())
+    ipcMain.handle('app-lock:unlock', (_, password: string) => this.appLock.unlock(String(password || '')))
+    ipcMain.handle('app-lock:lock-now', () => this.appLock.lock())
+    ipcMain.handle('app-lock:save-settings', (_, input: any) => this.appLock.saveSettings(input || {}))
+    ipcMain.handle('app-lock:set-dialog-open', (_, open: boolean) => {
+      this.isLockDialogOpen = !!open
+      this.updateBounds()
+      if (!open) this.getActiveSearchWebContents()?.focus()
+    })
+
     // 本地 AI 模型（llama-server），两个站点共用一个进程
     ipcMain.handle('tab5:local-get-state', () => localLlama.getState())
     ipcMain.handle('tab5:local-save-config', (_, patch: any) => localLlama.saveConfig(patch || {}))
@@ -1544,6 +1604,14 @@ export class ViewManager {
     ipcMain.handle('tab6:get-info', () => this.tab6Controller.getInfo())
     ipcMain.handle('tab6:query-analytics', (_, input: any) => this.tab6Controller.queryAnalytics(input || {}))
     ipcMain.handle('tab6:get-tab3-reports', () => this.tab6Controller.getTab3Reports())
+    // 隐藏功能（Shift+Alt+K 显示按钮）：把对方电脑的库整库同步到本机 Tab5 同站点
+    ipcMain.handle('tab6:sync-db-to-local', () =>
+      this.tab6Controller.syncDbToLocal(
+        (siteId) => this.tab5Controllers?.[siteId] ?? null,
+        (p) => this.notifyRendererFn('tab6:db-sync-progress', p)
+      )
+    )
+    ipcMain.handle('tab6:cancel-db-sync', () => this.tab6Controller.cancelDbSync())
     // 窗口 6 报表一人工填写的列读写本机 Tab3（按窗口 6 当前站点），不回写对方电脑
     const tab6ManualFields = () => {
       const siteId = this.tab6Controller.getConfig().siteId
@@ -1630,6 +1698,7 @@ export class ViewManager {
     this.tab5ShareServer?.destroy()
     this.offLocalState?.()
     localLlama.stop()
+    this.appLock.destroy()
     this.tabViews.tab1 = null
     this.tabViews.tab2 = null
     this.tabViews.tab4 = null

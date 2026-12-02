@@ -3186,6 +3186,61 @@ export class Tab5Controller {
     return this.db.sql.executeReadOnlySql(sql, maxRows)
   }
 
+  /** 正在同步 / 补拉时不能替换数据库 */
+  public isBusyWritingDb(): boolean {
+    return this.isSyncing || this.isSyncingDailyOp || this.isSyncingChannelStats || !!this.resyncingSource
+  }
+
+  /**
+   * 用下载来的数据库文件整体替换本站点的本地库（Tab6「同步到本地」）。
+   * 全程同步执行（关库 → 改名备份 → 换文件 → 重开），中间不会有其他代码访问数据库；
+   * 原库保留为 .bak-before-remote，失败时自动还原。
+   */
+  public replaceDatabaseFile(srcPath: string): { ok: boolean; error?: string; backupPath?: string } {
+    if (this.isBusyWritingDb()) return { ok: false, error: `本机 ${this.siteProfile.id} 库正在同步，请先在 Tab5 停止同步后再试` }
+    const dbPath = this.db.dbPath
+    const backupPath = `${dbPath}.bak-before-remote`
+    const sidecars = (p: string) => [`${p}-wal`, `${p}-shm`]
+    this.db.close()
+    try {
+      fs.rmSync(backupPath, { force: true })
+      for (const f of sidecars(backupPath)) fs.rmSync(f, { force: true })
+      if (fs.existsSync(dbPath)) fs.renameSync(dbPath, backupPath)
+      // 关库时 SQLite 已把 WAL 合并进主文件，剩下的旁路文件属于旧库，不能留给新库
+      for (const f of sidecars(dbPath)) {
+        if (fs.existsSync(f)) fs.renameSync(f, f.replace(dbPath, backupPath))
+      }
+      fs.renameSync(srcPath, dbPath)
+      this.db = new Tab5Database(dbPath)
+    } catch (err: any) {
+      // 还原旧库
+      try {
+        if (fs.existsSync(backupPath)) {
+          fs.rmSync(dbPath, { force: true })
+          fs.renameSync(backupPath, dbPath)
+          for (const f of sidecars(backupPath)) {
+            if (fs.existsSync(f)) fs.renameSync(f, f.replace(backupPath, dbPath))
+          }
+        }
+      } catch {
+        // 还原失败时备份文件仍在，日志里提示
+      }
+      this.db = new Tab5Database(dbPath)
+      const msg = `替换本地库失败：${err?.message || err}（可能有程序正占用数据库文件，如 AI 查询，请稍后重试）`
+      this.pushLog(false, msg)
+      this.broadcastState()
+      return { ok: false, error: msg }
+    }
+    this.autoReconcileCache.clear()
+    this.channelStatsBackfillTried.clear()
+    this.channelStatsRefreshedDay = ''
+    this.lastSyncTimeText = `${formatNowTimeText()}（从远程同步整库）`
+    this.statusText = '已从远程电脑同步整库到本地'
+    this.pushLog(true, `已用远程电脑的 ${this.siteProfile.id} 库替换本地库，原库备份为 ${path.basename(backupPath)}`)
+    this.broadcastState()
+    return { ok: true, backupPath }
+  }
+
   /** AI 数据分析所需的站点信息与表结构 */
   public getAiContext(): Tab5AiContext {
     return {
