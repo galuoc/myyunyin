@@ -1,0 +1,490 @@
+<script setup lang="ts">
+import { ref, computed, onMounted } from 'vue'
+import type { Tab1SiteId, Tab5SyncSource, Tab5WarehouseState, Tab6ReportHistories } from '../../types/browser'
+import { formatNumberWithCommas, getUtc7DateByOffset } from '../tab3/utils/formatters'
+import Tab5OverviewPanel from '../tab5/components/Tab5OverviewPanel.vue'
+import Tab5RewardsPanel from '../tab5/components/Tab5RewardsPanel.vue'
+import Tab5RawOrdersPanel, { type Tab5RawFilterState } from '../tab5/components/Tab5RawOrdersPanel.vue'
+import Tab5FourTabComparePanel from '../tab5/components/Tab5FourTabComparePanel.vue'
+import Tab5ChannelsPanel from '../tab5/components/Tab5ChannelsPanel.vue'
+
+/**
+ * 窗口 6：远程数据（只读）。连另一台电脑 Tab5 开启的「数据共享服务」，复用 Tab5 的 5 个页面查看对方的数据库；
+ * 本机不同步、不存任何业务数据
+ */
+
+type Tab6Menu = 'overview' | 'orders' | 'compare' | 'channels' | 'rewards'
+
+const MENU_ITEMS: { id: Tab6Menu; icon: string; label: string; desc: string }[] = [
+  { id: 'overview', icon: '📊', label: '原始数据纵览', desc: '核心 KPI 与充提、优惠概况' },
+  { id: 'orders', icon: '🔎', label: '数据检索', desc: '会员、充提、优惠、养客明细查询' },
+  { id: 'compare', icon: '📋', label: '运营报表统计', desc: '4-Tab 运营报表、首充养客分析' },
+  { id: 'channels', icon: '🔀', label: '渠道与来源分析', desc: '充值三方通道 & 注册来源转化' },
+  { id: 'rewards', icon: '🎁', label: '优惠彩金结构', desc: '各优惠类型金额、领取率与占比' },
+]
+
+// ===== 连接设置 =====
+const serverUrlInput = ref('')
+const passwordInput = ref('')
+const hasSavedPassword = ref(false)
+const isConnecting = ref(false)
+const connectError = ref('')
+const remoteSites = ref<Tab5WarehouseState[]>([])
+const activeSiteId = ref<Tab1SiteId>('201')
+const showConnectForm = ref(true)
+
+const isConnected = computed(() => remoteSites.value.length > 0)
+const siteState = computed(() => remoteSites.value.find((s) => s.siteId === activeSiteId.value) || null)
+
+// ===== 查询 =====
+const activeMenu = ref<Tab6Menu>('overview')
+const startDate = ref(getUtc7DateByOffset(-29))
+const endDate = ref(getUtc7DateByOffset(0))
+const activeQuickRange = ref<'today' | '7d' | '30d' | '90d' | 'custom'>('30d')
+const isQuerying = ref(false)
+const queryError = ref('')
+const lastQueryMs = ref(0)
+const analyticsData = ref<any>(null)
+const remoteTab3 = ref<Tab6ReportHistories | null>(null)
+
+const createDefaultRawFilters = (): Tab5RawFilterState => ({
+  status: '',
+  channel: '',
+  registerChannel: '',
+  firstDeposit: '',
+  userTimeMode: 'register',
+  userSort: 'register',
+  taskType: '',
+  claimed: '',
+  testMode: 'normal',
+  opType: '',
+  patronType: '',
+  minAmount: '',
+  maxAmount: '',
+})
+
+const rawSource = ref<Tab5SyncSource>('recharges')
+const rawKeyword = ref('')
+const rawFilters = ref<Tab5RawFilterState>(createDefaultRawFilters())
+const rawPage = ref(1)
+const rawPageSize = 50
+
+const currentMenuMeta = computed(() => MENU_ITEMS.find((m) => m.id === activeMenu.value) || MENU_ITEMS[0])
+
+const totalStoredRows = computed(() => {
+  const c = siteState.value?.tableCounts
+  if (!c) return 0
+  return (c.users || 0) + (c.recharges || 0) + (c.withdraws || 0) + (c.rewards || 0) + (c.patrons || 0)
+})
+
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 B'
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+}
+
+async function refreshInfo(): Promise<boolean> {
+  const res = await window.browserAPI.tab6.getInfo()
+  if (!res.ok) {
+    connectError.value = res.error
+    remoteSites.value = []
+    return false
+  }
+  connectError.value = ''
+  remoteSites.value = res.sites
+  return true
+}
+
+async function handleConnect() {
+  if (isConnecting.value) return
+  isConnecting.value = true
+  try {
+    const cfg = await window.browserAPI.tab6.saveConfig({
+      serverUrl: serverUrlInput.value,
+      password: passwordInput.value,
+    })
+    serverUrlInput.value = cfg.serverUrl
+    hasSavedPassword.value = cfg.hasPassword
+    passwordInput.value = ''
+    if (await refreshInfo()) {
+      showConnectForm.value = false
+      await loadAnalytics()
+    }
+  } finally {
+    isConnecting.value = false
+  }
+}
+
+async function handleSwitchSite(siteId: Tab1SiteId) {
+  if (activeSiteId.value === siteId) return
+  activeSiteId.value = siteId
+  await window.browserAPI.tab6.saveConfig({ siteId })
+  analyticsData.value = null
+  remoteTab3.value = null
+  rawPage.value = 1
+  await loadAnalytics()
+}
+
+function handleSwitchMenu(menu: Tab6Menu) {
+  activeMenu.value = menu
+  analyticsData.value = null
+  rawPage.value = 1
+  void loadAnalytics()
+}
+
+function applyQuickRange(range: 'today' | '7d' | '30d' | '90d') {
+  activeQuickRange.value = range
+  endDate.value = getUtc7DateByOffset(0)
+  if (range === 'today') startDate.value = getUtc7DateByOffset(0)
+  else if (range === '7d') startDate.value = getUtc7DateByOffset(-6)
+  else if (range === '30d') startDate.value = getUtc7DateByOffset(-29)
+  else startDate.value = getUtc7DateByOffset(-89)
+  rawPage.value = 1
+  void loadAnalytics()
+}
+
+async function loadAnalytics() {
+  if (!isConnected.value) return
+  isQuerying.value = true
+  try {
+    const [res] = await Promise.all([
+      window.browserAPI.tab6.queryAnalytics({
+        menu: activeMenu.value,
+        startDate: startDate.value,
+        endDate: endDate.value,
+        keyword: rawKeyword.value,
+        source: rawSource.value,
+        page: rawPage.value,
+        pageSize: rawPageSize,
+        filters: activeMenu.value === 'orders' ? { ...rawFilters.value } : undefined,
+      }),
+      // 运营报表统计要用对方电脑 Tab3 里保存的后台报表历史（回退值、人工填写的广告费等）
+      activeMenu.value === 'compare' ? loadRemoteTab3() : Promise.resolve(),
+      // 顺便刷新左下角库概况
+      refreshInfo(),
+    ])
+    if (!res.ok) {
+      queryError.value = res.error
+      return
+    }
+    queryError.value = ''
+    analyticsData.value = res.data
+    lastQueryMs.value = res.queryMs
+  } finally {
+    isQuerying.value = false
+  }
+}
+
+async function loadRemoteTab3() {
+  const res = await window.browserAPI.tab6.getTab3Reports()
+  if (res.ok) {
+    remoteTab3.value = {
+      dailyOpHistory: res.dailyOpHistory,
+      dataCategoryHistory: res.dataCategoryHistory,
+      rechargeChannelHistory: res.rechargeChannelHistory,
+    }
+  }
+}
+
+function handleResetRawFilters() {
+  rawKeyword.value = ''
+  rawFilters.value = createDefaultRawFilters()
+  rawPage.value = 1
+  void loadAnalytics()
+}
+
+function handleRawPageChange(delta: number) {
+  const total = Number(analyticsData.value?.total ?? 0)
+  const maxPage = Math.max(1, Math.ceil(total / rawPageSize))
+  const next = Math.min(maxPage, Math.max(1, rawPage.value + delta))
+  if (next !== rawPage.value) {
+    rawPage.value = next
+    void loadAnalytics()
+  }
+}
+
+onMounted(async () => {
+  if (!window.browserAPI?.tab6) return
+  const cfg = await window.browserAPI.tab6.getConfig()
+  serverUrlInput.value = cfg.serverUrl
+  hasSavedPassword.value = cfg.hasPassword
+  activeSiteId.value = cfg.siteId
+  if (cfg.serverUrl && cfg.hasPassword) {
+    isConnecting.value = true
+    try {
+      if (await refreshInfo()) {
+        showConnectForm.value = false
+        await loadAnalytics()
+      }
+    } finally {
+      isConnecting.value = false
+    }
+  }
+})
+</script>
+
+<template>
+  <div class="tab5-shell">
+    <!-- 左侧连接与菜单栏 -->
+    <aside class="tab5-sidebar">
+      <div class="sidebar-brand">
+        <div class="brand-title">🌐 远程数据（只读）</div>
+        <div class="brand-sub mono">{{ isConnected ? serverUrlInput : '未连接' }}</div>
+        <div v-if="isConnected" class="site-switcher-row">
+          <button
+            v-for="s in remoteSites"
+            :key="s.siteId"
+            class="site-pill"
+            :class="{ active: activeSiteId === s.siteId }"
+            :disabled="isQuerying"
+            @click="handleSwitchSite(s.siteId as Tab1SiteId)"
+          >
+            {{ s.siteId === '106' ? '106 (106124)' : '201 (106001)' }}
+          </button>
+        </div>
+      </div>
+
+      <div class="control-box">
+        <template v-if="showConnectForm || !isConnected">
+          <label class="conn-label">对方电脑地址</label>
+          <input v-model="serverUrlInput" class="conn-input mono" placeholder="例如 192.168.1.20:18765" />
+          <label class="conn-label">访问密码</label>
+          <input
+            v-model="passwordInput"
+            type="password"
+            class="conn-input mono"
+            :placeholder="hasSavedPassword ? '已保存（不改可留空）' : '对方「数据共享」里显示的密码'"
+            @keydown.enter="handleConnect"
+          />
+          <button class="btn-power running" :disabled="isConnecting || !serverUrlInput.trim()" @click="handleConnect">
+            {{ isConnecting ? '连接中...' : '连接' }}
+          </button>
+        </template>
+        <div v-else class="control-sub-row">
+          <span class="conn-ok">🟢 已连接</span>
+          <button class="btn-mini" @click="showConnectForm = true">修改连接</button>
+        </div>
+        <div v-if="connectError" class="conn-error">{{ connectError }}</div>
+      </div>
+
+      <nav class="menu-list">
+        <div class="menu-section-label">数据分析菜单</div>
+        <button
+          v-for="item in MENU_ITEMS"
+          :key="item.id"
+          class="menu-item"
+          :class="{ active: activeMenu === item.id }"
+          :disabled="!isConnected"
+          @click="handleSwitchMenu(item.id)"
+        >
+          <span class="menu-icon">{{ item.icon }}</span>
+          <div class="menu-text">
+            <div class="menu-title">{{ item.label }}</div>
+            <div class="menu-desc">{{ item.desc }}</div>
+          </div>
+        </button>
+      </nav>
+
+      <div v-if="siteState" class="db-footer-card">
+        <div class="db-footer-row">
+          <span>对方库体积</span>
+          <b class="mono">{{ formatBytes(siteState.dbSizeBytes) }}</b>
+        </div>
+        <div class="db-footer-row">
+          <span>累计缓存条数</span>
+          <b class="mono highlight-blue">{{ formatNumberWithCommas(totalStoredRows) }}</b>
+        </div>
+        <div class="db-footer-grid">
+          <span>会员 {{ formatNumberWithCommas(siteState.tableCounts.users) }}</span>
+          <span>充值 {{ formatNumberWithCommas(siteState.tableCounts.recharges) }}</span>
+          <span>提现 {{ formatNumberWithCommas(siteState.tableCounts.withdraws) }}</span>
+          <span>优惠 {{ formatNumberWithCommas(siteState.tableCounts.rewards) }}</span>
+          <span>养客 {{ formatNumberWithCommas(siteState.tableCounts.patrons || 0) }}</span>
+        </div>
+        <div class="db-footer-time">对方上次同步：{{ siteState.lastSyncTimeText }}</div>
+      </div>
+    </aside>
+
+    <!-- 右侧内容区 -->
+    <section class="tab5-main">
+      <header class="main-topbar">
+        <div class="topbar-left">
+          <h2 class="view-title">{{ currentMenuMeta.icon }} {{ currentMenuMeta.label }}</h2>
+          <span
+            v-if="isConnected"
+            class="site-top-badge mono"
+            :class="activeSiteId === '106' ? 'site-106' : 'site-201'"
+          >
+            {{ activeSiteId === '106' ? '106库 · 106124' : '201库 · 106001' }}
+          </span>
+          <span v-if="isConnected" class="query-badge mono" title="对方电脑上的 SQLite 查询耗时">SQL {{ lastQueryMs }}ms</span>
+        </div>
+
+        <div class="topbar-filters">
+          <div class="quick-range-group">
+            <button class="range-btn" :class="{ active: activeQuickRange === 'today' }" @click="applyQuickRange('today')">
+              今天
+            </button>
+            <button class="range-btn" :class="{ active: activeQuickRange === '7d' }" @click="applyQuickRange('7d')">
+              近7天
+            </button>
+            <button class="range-btn" :class="{ active: activeQuickRange === '30d' }" @click="applyQuickRange('30d')">
+              近30天
+            </button>
+            <button class="range-btn" :class="{ active: activeQuickRange === '90d' }" @click="applyQuickRange('90d')">
+              近3个月
+            </button>
+          </div>
+          <input
+            v-model="startDate"
+            type="date"
+            class="date-input"
+            @change="activeQuickRange = 'custom'; loadAnalytics()"
+          />
+          <span class="date-sep">~</span>
+          <input
+            v-model="endDate"
+            type="date"
+            class="date-input"
+            @change="activeQuickRange = 'custom'; loadAnalytics()"
+          />
+          <button class="btn-refresh" :disabled="isQuerying || !isConnected" @click="loadAnalytics">
+            {{ isQuerying ? '查询中...' : '刷新分析' }}
+          </button>
+        </div>
+      </header>
+
+      <div v-if="queryError" class="sync-status-bar">
+        <span class="status-tag">⚠️ 查询失败</span>
+        <span class="status-msg">{{ queryError }}</span>
+      </div>
+
+      <div class="main-body">
+        <div v-if="!isConnected" class="connect-guide">
+          <h3>连接另一台电脑的数据仓库</h3>
+          <ol>
+            <li>在有数据的那台电脑上打开「数据仓库」，点左下角「🌐 数据共享」开启共享。</li>
+            <li>把那里显示的<b>地址</b>和<b>访问密码</b>填到左边，点「连接」。</li>
+            <li>两台电脑需要网络互通：同一个局域网直接可用；不在一起时可以用 Tailscale / ZeroTier 等组网工具。</li>
+          </ol>
+          <p class="guide-note">这里只查看，不会同步，也不会修改对方的数据；报表一里人工填写的广告费等只保存在这台电脑。</p>
+        </div>
+
+        <template v-else>
+          <Tab5OverviewPanel
+            v-if="activeMenu === 'overview' && siteState"
+            :analytics-data="analyticsData"
+            :warehouse-state="siteState"
+            checking-source=""
+            :missing-check-result="null"
+            readonly
+          />
+
+          <Tab5FourTabComparePanel
+            v-else-if="activeMenu === 'compare'"
+            :local-data="analyticsData"
+            :start-date="startDate"
+            :end-date="endDate"
+            :remote-tab3="remoteTab3"
+          />
+
+          <Tab5ChannelsPanel v-else-if="activeMenu === 'channels'" :data="analyticsData" />
+
+          <Tab5RewardsPanel v-else-if="activeMenu === 'rewards'" :data="analyticsData" />
+
+          <Tab5RawOrdersPanel
+            v-else-if="activeMenu === 'orders'"
+            :source="rawSource"
+            :keyword="rawKeyword"
+            :filters="rawFilters"
+            :page="rawPage"
+            :page-size="rawPageSize"
+            :data="analyticsData"
+            @update:source="rawSource = $event"
+            @update:keyword="rawKeyword = $event"
+            @update:filters="rawFilters = $event"
+            @search="rawPage = 1; loadAnalytics()"
+            @reset-filters="handleResetRawFilters"
+            @page-change="handleRawPageChange"
+          />
+        </template>
+      </div>
+    </section>
+  </div>
+</template>
+
+<style scoped src="../tab5/styles/tab5Layout.css"></style>
+
+<style scoped>
+.conn-label {
+  display: block;
+  font-size: 12px;
+  color: #64748b;
+  margin: 6px 0 4px;
+}
+
+.conn-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 8px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  font-size: 12px;
+  margin-bottom: 4px;
+}
+
+.conn-input:focus {
+  outline: none;
+  border-color: #0d9488;
+}
+
+.control-box .btn-power {
+  margin-top: 8px;
+}
+
+.conn-ok {
+  font-size: 12px;
+  color: #059669;
+  font-weight: 600;
+}
+
+.conn-error {
+  margin-top: 8px;
+  font-size: 12px;
+  color: #dc2626;
+  line-height: 1.5;
+  word-break: break-all;
+}
+
+.menu-item:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.connect-guide {
+  max-width: 640px;
+  margin: 40px auto;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  padding: 24px 28px;
+  line-height: 1.8;
+}
+
+.connect-guide h3 {
+  margin: 0 0 12px;
+  font-size: 16px;
+}
+
+.connect-guide ol {
+  margin: 0;
+  padding-left: 20px;
+}
+
+.guide-note {
+  margin: 12px 0 0;
+  color: #64748b;
+  font-size: 12px;
+}
+</style>

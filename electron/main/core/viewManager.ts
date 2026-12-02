@@ -1,0 +1,1640 @@
+import {
+  BrowserWindow,
+  WebContentsView,
+  dialog,
+  ipcMain,
+  Menu,
+  globalShortcut,
+  session,
+  type WebContents,
+} from 'electron'
+import path from 'node:path'
+import { readConfig, writeConfig } from './configStore'
+import { PARTITION_NAME, scheduleCookieSnapshot } from './cookieStore'
+import {
+  TAB1_CONFIG,
+  TAB1_SITE_PROFILES,
+  getTab1SiteProfile,
+  normalizeTab1SiteId,
+  type Tab1SiteId,
+} from '../tabs/tab1/config'
+import { TAB2_CONFIG } from '../tabs/tab2/config'
+import { TAB3_CONFIG } from '../tabs/tab3/config'
+import { TAB4_CONFIG } from '../tabs/tab4/config'
+import { TAB5_CONFIG } from '../tabs/tab5/config'
+import { TAB6_CONFIG } from '../tabs/tab6/config'
+import { TAB7_CONFIG } from '../tabs/tab7/config'
+import { Tab1Controller } from '../tabs/tab1/controller'
+import { Tab2Controller } from '../tabs/tab2/controller'
+import { Tab3Controller } from '../tabs/tab3/controller'
+import { Tab4Controller } from '../tabs/tab4/controller'
+import { Tab5Controller } from '../tabs/tab5/controller'
+import { Tab5AiAnalyst } from '../tabs/tab5/aiAnalyst'
+import { Tab5TelegramBot } from '../tabs/tab5/telegramBot'
+import { Tab5ShareServer } from '../tabs/tab5/shareServer'
+import { localLlama } from '../tabs/tab5/aiProviders/localProvider'
+import { Tab6Controller } from '../tabs/tab6/controller'
+import { Tab7Controller } from '../tabs/tab7/controller'
+
+declare const __HIDDEN_TABS__: string[] | undefined
+
+export type TabId = 'tab1' | 'tab2' | 'tab3' | 'tab4' | 'tab5' | 'tab6' | 'tab7'
+export const ALL_TABS: TabId[] = ['tab1', 'tab2', 'tab3', 'tab4', 'tab5', 'tab6', 'tab7']
+/** 内嵌远程网页的窗口 */
+type RemoteTabId = 'tab1' | 'tab2' | 'tab4' | 'tab7'
+const HIDDEN_TABS_SET = new Set<TabId>(
+  (typeof __HIDDEN_TABS__ !== 'undefined' && Array.isArray(__HIDDEN_TABS__)
+    ? __HIDDEN_TABS__
+    : []
+  ).filter((t): t is TabId => ALL_TABS.includes(t as TabId))
+)
+export const DEFAULT_TAB_ORDER: TabId[] = (() => {
+  const visible = ALL_TABS.filter((id) => !HIDDEN_TABS_SET.has(id))
+  return visible.length > 0 ? visible : ['tab1']
+})()
+
+function normalizeTabOrder(raw: any): TabId[] {
+  const validSet = new Set<TabId>(DEFAULT_TAB_ORDER)
+  const result: TabId[] = []
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (validSet.has(item as TabId) && !result.includes(item as TabId)) {
+        result.push(item as TabId)
+      }
+    }
+  }
+  for (const id of DEFAULT_TAB_ORDER) {
+    if (!result.includes(id)) {
+      result.push(id)
+    }
+  }
+  return result
+}
+
+export const TAB_STRIP_HEIGHT = 40
+export const NAV_BAR_HEIGHT = 48
+export const FIND_BAR_HEIGHT = 40
+export const TOOLBAR_HEIGHT = TAB_STRIP_HEIGHT + NAV_BAR_HEIGHT
+export const SIDEBAR_WIDTH = 360
+
+export class ViewManager {
+  private win: BrowserWindow
+  private tabViews: Record<RemoteTabId, WebContentsView | null> = {
+    tab1: null,
+    tab2: null,
+    tab4: null,
+    tab7: null,
+  }
+  private findView: WebContentsView | null = null
+  private lastSearchedQuery = ''
+
+  public activeTabId: TabId = DEFAULT_TAB_ORDER[0]
+  public activeSiteId: Tab1SiteId = '201'
+  public tabOrder: TabId[] = [...DEFAULT_TAB_ORDER]
+  public isToolbarVisible = false // 默认不显示地址栏那一块 (Shift+Cmd/Ctrl+J 切换显示/隐藏)
+  public isSidebarVisible = false
+  public isFindBarVisible = false // 页内搜索栏 (Cmd/Ctrl+F 开启，Esc 关闭)
+  public isAudioMuted = false
+
+  public tabZoomFactors: Record<TabId, number> = {
+    tab1: 1,
+    tab2: 1,
+    tab3: 1,
+    tab4: 1,
+    tab5: 1,
+    tab6: 1,
+    tab7: 1,
+  }
+
+  public findState = {
+    text: '',
+    activeMatchOrdinal: 0,
+    matches: 0,
+  }
+
+  private lastToolbarToggleTime = 0
+  private lastSidebarToggleTime = 0
+  private lastFindBarToggleTime = 0
+  private lastTabCycleTime = 0
+  private lastSiteSwitchTime = 0
+  private schedulerTimer: NodeJS.Timeout | null = null
+
+  public tabTitles: Record<TabId, string> = {
+    tab1: TAB1_CONFIG.defaultTitle,
+    tab2: TAB2_CONFIG.defaultTitle,
+    tab3: TAB3_CONFIG.defaultTitle,
+    tab4: TAB4_CONFIG.defaultTitle,
+    tab5: TAB5_CONFIG.defaultTitle,
+    tab6: TAB6_CONFIG.defaultTitle,
+    tab7: TAB7_CONFIG.defaultTitle,
+  }
+
+  public tab1Controller: Tab1Controller
+  public tab2Controller: Tab2Controller
+  public tab3Controller: Tab3Controller
+  public tab4Controller: Tab4Controller
+  public tab7Controller: Tab7Controller
+  public tab5Controllers: Record<Tab1SiteId, Tab5Controller> | null = null
+  private notifyRendererFn: (channel: string, payload: any) => void
+  // AI 数据分析、Telegram 机器人：201 / 106 各一套，界面操作的是当前选中站点的那套
+  private tab5AiAnalysts: Record<Tab1SiteId, Tab5AiAnalyst> = {
+    '201': new Tab5AiAnalyst('201'),
+    '106': new Tab5AiAnalyst('106'),
+  }
+  private tab5TelegramBots: Record<Tab1SiteId, Tab5TelegramBot> | null = null
+  private tab5ShareServer: Tab5ShareServer | null = null
+  private offLocalState: (() => void) | null = null
+  private tab6Controller = new Tab6Controller()
+
+  private get tab5AiAnalyst(): Tab5AiAnalyst {
+    return this.tab5AiAnalysts[this.activeSiteId]
+  }
+
+  private get tab5TelegramBot(): Tab5TelegramBot | null {
+    return this.tab5TelegramBots ? this.tab5TelegramBots[this.activeSiteId] : null
+  }
+
+  public get tab5Controller(): Tab5Controller | null {
+    return this.tab5Controllers ? this.tab5Controllers[this.activeSiteId] : null
+  }
+
+  constructor(win: BrowserWindow) {
+    this.win = win
+
+    const persisted = readConfig()
+    this.activeSiteId = normalizeTab1SiteId(persisted.activeSiteId)
+    if (typeof persisted.audioMuted === 'boolean') {
+      this.isAudioMuted = persisted.audioMuted
+    }
+    if (Array.isArray(persisted.tabOrder)) {
+      this.tabOrder = normalizeTabOrder(persisted.tabOrder)
+    }
+    if (persisted.tabZoomFactors && typeof persisted.tabZoomFactors === 'object') {
+      for (const k of ALL_TABS) {
+        const v = Number(persisted.tabZoomFactors[k])
+        if (Number.isFinite(v) && v >= 0.25 && v <= 3.0) {
+          this.tabZoomFactors[k] = Number(v.toFixed(2))
+        }
+      }
+    }
+
+    const notifyRenderer = (channel: string, payload: any) => {
+      if (!this.win.isDestroyed() && !this.win.webContents.isDestroyed()) {
+        this.win.webContents.send(channel, payload)
+      }
+    }
+    this.notifyRendererFn = notifyRenderer
+
+    this.tab1Controller = new Tab1Controller(
+      () => this.tabViews.tab1,
+      notifyRenderer,
+      () => this.activeSiteId
+    )
+    this.tab2Controller = new Tab2Controller(() => this.tabViews.tab2, notifyRenderer)
+    this.tab3Controller = new Tab3Controller(
+      notifyRenderer,
+      () => this.tab2Controller.resolveActiveToken(),
+      () => this.tabViews.tab1,
+      () => getTab1SiteProfile(this.activeSiteId)
+    )
+    this.tab4Controller = new Tab4Controller(() => this.tabViews.tab4, notifyRenderer)
+    this.tab7Controller = new Tab7Controller(() => this.tabViews.tab7, notifyRenderer)
+
+    if (!HIDDEN_TABS_SET.has('tab5')) {
+      const handleTab5StateChanged = () => {
+        if (this.tab5Controller) {
+          notifyRenderer('tab5:state-updated', this.tab5Controller.getPayload())
+        }
+      }
+      this.tab5Controllers = {
+        '201': new Tab5Controller(
+          notifyRenderer,
+          () => this.tabViews.tab1,
+          () => this.tab2Controller.resolveActiveToken(),
+          {
+            siteProfile: TAB1_SITE_PROFILES['201'],
+            onStateChanged: handleTab5StateChanged,
+            otherSiteSummaryGetter: () => this.tab5Controllers?.['106']?.getSiteSummary(),
+          }
+        ),
+        '106': new Tab5Controller(
+          notifyRenderer,
+          () => this.tabViews.tab1,
+          () => this.tab2Controller.resolveActiveToken(),
+          {
+            siteProfile: TAB1_SITE_PROFILES['106'],
+            onStateChanged: handleTab5StateChanged,
+            otherSiteSummaryGetter: () => this.tab5Controllers?.['201']?.getSiteSummary(),
+          }
+        ),
+      }
+      // 每个站点的机器人只查自己站点的数据库；界面只显示当前选中站点的机器人状态
+      const createBot = (siteId: Tab1SiteId) =>
+        new Tab5TelegramBot(
+          siteId,
+          this.tab5AiAnalysts[siteId],
+          () => this.tab5Controllers?.[siteId]?.getAiContext() ?? null,
+          (state) => {
+            if (siteId === this.activeSiteId) notifyRenderer('tab5:tg-state', state)
+          }
+        )
+      this.tab5TelegramBots = { '201': createBot('201'), '106': createBot('106') }
+      this.offLocalState = localLlama.onState((state) => notifyRenderer('tab5:local-state', state))
+      // 数据共享服务：别的电脑的 Tab6 通过它只读查询本机两个站点的库
+      this.tab5ShareServer = new Tab5ShareServer(
+        {
+          getControllers: () => this.tab5Controllers,
+          getTab3Reports: (siteId) => this.tab3Controller.getReportHistories(siteId),
+        },
+        (state) => notifyRenderer('tab5:share-state', state)
+      )
+    }
+
+    this.initTabViews()
+    this.registerIpcHandlers()
+    this.bindShortcuts(this.win.webContents)
+    this.attachFindInPageListener(this.win.webContents, 'tab3')
+    this.setupWindowCycleShortcuts()
+
+    this.win.on('resize', () => this.updateBounds())
+    this.win.on('enter-full-screen', () => this.updateBounds())
+    this.win.on('leave-full-screen', () => this.updateBounds())
+    this.win.on('focus', () => this.registerGlobalTabShortcuts())
+    this.win.on('blur', () => this.unregisterGlobalTabShortcuts())
+    this.win.on('show', () => this.registerGlobalTabShortcuts())
+    this.win.on('closed', () => this.destroy())
+
+    this.registerGlobalTabShortcuts()
+
+    this.startScheduler()
+  }
+
+  private initTabViews(): void {
+    const ses = session.fromPartition(PARTITION_NAME)
+
+    const createRemoteTabView = (
+      tabId: RemoteTabId,
+      initialUrl: string,
+      onLoaded?: () => void
+    ): WebContentsView => {
+      const view = new WebContentsView({
+        webPreferences: {
+          partition: PARTITION_NAME,
+          contextIsolation: true,
+          nodeIntegration: false,
+          sandbox: true,
+          backgroundThrottling: false,
+        },
+      })
+
+      this.win.contentView.addChildView(view)
+      const wc = view.webContents
+      this.applyAudioMuteToWebContents(wc)
+      this.applyZoomToWebContents(wc, tabId)
+
+      // 移除 User-Agent 中的 Electron 标识以提升站点兼容性
+      const cleanUA = wc.getUserAgent().replace(/\sElectron\/[\d.]+/, '')
+      wc.setUserAgent(cleanUA)
+
+      wc.on('media-started-playing', () => {
+        this.applyAudioMuteToWebContents(wc)
+      })
+
+      wc.on('did-finish-load', async () => {
+        this.applyAudioMuteToWebContents(wc)
+        this.applyZoomToWebContents(wc, tabId)
+        if (this.activeTabId === tabId) {
+          this.syncNavState()
+        }
+        scheduleCookieSnapshot(ses)
+        ses.flushStorageData()
+
+        const currentUrl = wc.getURL() || ''
+        if (currentUrl.includes('cloudflareaccess.com')) {
+          this.handleCloudflareEmailAutofill(wc)
+        }
+
+        if (onLoaded) onLoaded()
+      })
+
+      wc.on('did-start-loading', () => {
+        this.applyAudioMuteToWebContents(wc)
+        if (this.activeTabId === tabId) this.syncNavState()
+      })
+      wc.on('did-stop-loading', () => {
+        if (this.activeTabId === tabId) this.syncNavState()
+      })
+      wc.on('did-navigate', () => {
+        this.applyAudioMuteToWebContents(wc)
+        this.applyZoomToWebContents(wc, tabId)
+        if (this.activeTabId === tabId) this.syncNavState()
+        scheduleCookieSnapshot(ses)
+        ses.flushStorageData()
+      })
+      wc.on('did-navigate-in-page', () => {
+        this.applyAudioMuteToWebContents(wc)
+        if (this.activeTabId === tabId) this.syncNavState()
+      })
+
+      wc.on('page-title-updated', (_, title) => {
+        if (title && title.trim()) {
+          this.tabTitles[tabId] = title.trim()
+        }
+        if (this.activeTabId === tabId && !this.win.isDestroyed()) {
+          this.win.setTitle(this.tabTitles[tabId])
+        }
+        this.syncNavState()
+      })
+
+      // 拦截新窗口打开请求，在当前固定窗口内跳转
+      wc.setWindowOpenHandler(({ url }) => {
+        if (/^https?:\/\//i.test(url)) {
+          wc.loadURL(url).catch(() => {})
+        }
+        return { action: 'deny' }
+      })
+
+      this.bindShortcuts(wc)
+      this.setupContextMenu(wc)
+      this.attachFindInPageListener(wc, tabId)
+
+      wc.loadURL(initialUrl).catch((err) => {
+        if (err && err.errno !== -3 && err.code !== 'ERR_ABORTED') {
+          console.error(`[ViewManager] Failed to load ${tabId} URL:`, initialUrl, err.message)
+        }
+      })
+
+      return view
+    }
+
+    if (!HIDDEN_TABS_SET.has('tab1')) {
+      const initialTab1Profile = getTab1SiteProfile(this.activeSiteId)
+      this.tabViews.tab1 = createRemoteTabView('tab1', initialTab1Profile.url, () => {
+        this.tab1Controller.onDidFinishLoad()
+      })
+    }
+
+    if (!HIDDEN_TABS_SET.has('tab2')) {
+      this.tabViews.tab2 = createRemoteTabView('tab2', TAB2_CONFIG.url, () => {
+        this.tab2Controller.onDidFinishLoad()
+      })
+    }
+
+    if (!HIDDEN_TABS_SET.has('tab4')) {
+      this.tabViews.tab4 = createRemoteTabView('tab4', TAB4_CONFIG.url, () => {
+        this.tab4Controller.onDidFinishLoad()
+      })
+    }
+
+    if (!HIDDEN_TABS_SET.has('tab7')) {
+      this.tabViews.tab7 = createRemoteTabView('tab7', TAB7_CONFIG.url, () => {
+        this.tab7Controller.onDidFinishLoad()
+      })
+    }
+
+    this.initFindView()
+    this.updateBounds()
+  }
+
+  private initFindView(): void {
+    const preloadPath = path.join(process.env.APP_ROOT || '', 'dist-electron/preload/index.mjs')
+    const view = new WebContentsView({
+      webPreferences: {
+        preload: preloadPath,
+        contextIsolation: true,
+        nodeIntegration: false,
+      },
+    })
+    try {
+      ;(view as any).setBorderRadius?.(8)
+    } catch {}
+
+    this.win.contentView.addChildView(view)
+    view.setVisible(false)
+    view.setBounds({ x: 0, y: 0, width: 0, height: 0 })
+
+    const wc = view.webContents
+    this.bindShortcuts(wc)
+
+    const html = `<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+  html, body {
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: #ffffff;
+  }
+  .find-card {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 10px;
+    background: #ffffff;
+    border: 1.5px solid #94a3b8;
+    border-radius: 8px;
+  }
+  .find-icon {
+    font-size: 13px;
+    color: #64748b;
+    flex-shrink: 0;
+  }
+  #find-input {
+    flex: 1;
+    min-width: 90px;
+    height: 100%;
+    border: none;
+    background: transparent;
+    font-size: 13px;
+    color: #0f172a;
+    outline: none;
+    user-select: text;
+  }
+  #find-count {
+    font-size: 12px;
+    font-weight: 600;
+    color: #475569;
+    white-space: nowrap;
+    flex-shrink: 0;
+    padding: 0 4px;
+  }
+  #find-count.no-match {
+    color: #dc2626;
+  }
+  .divider {
+    width: 1px;
+    height: 18px;
+    background: #cbd5e1;
+    flex-shrink: 0;
+  }
+  .icon-btn {
+    width: 26px;
+    height: 26px;
+    border: none;
+    border-radius: 5px;
+    background: transparent;
+    color: #334155;
+    font-size: 11px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .icon-btn:hover:not(:disabled) {
+    background: #f1f5f9;
+    color: #0f172a;
+  }
+  .icon-btn.close:hover {
+    background: #fee2e2;
+    color: #dc2626;
+  }
+  .icon-btn:disabled {
+    opacity: 0.35;
+    cursor: not-allowed;
+  }
+</style>
+</head>
+<body>
+  <div class="find-card">
+    <span class="find-icon">🔍</span>
+    <input id="find-input" type="text" placeholder="搜索页面内容..." spellcheck="false" />
+    <span id="find-count"></span>
+    <div class="divider"></div>
+    <button id="prev-btn" class="icon-btn" title="上一个 (Shift+Enter)" disabled>▲</button>
+    <button id="next-btn" class="icon-btn" title="下一个 (Enter)" disabled>▼</button>
+    <button id="close-btn" class="icon-btn close" title="关闭 (Cmd/Ctrl+F 或 Esc)">✕</button>
+  </div>
+  <script>
+    const input = document.getElementById('find-input');
+    const countEl = document.getElementById('find-count');
+    const prevBtn = document.getElementById('prev-btn');
+    const nextBtn = document.getElementById('next-btn');
+    const closeBtn = document.getElementById('close-btn');
+
+    function updateUI(findState) {
+      const q = (input.value || '').trim();
+      if (!q) {
+        countEl.textContent = '';
+        countEl.classList.remove('no-match');
+        prevBtn.disabled = true;
+        nextBtn.disabled = true;
+        return;
+      }
+      const matches = (findState && typeof findState.matches === 'number') ? findState.matches : 0;
+      const ordinal = (findState && typeof findState.activeMatchOrdinal === 'number') ? findState.activeMatchOrdinal : 0;
+      countEl.textContent = (matches > 0 ? ordinal : 0) + ' / ' + matches;
+      if (matches === 0) {
+        countEl.classList.add('no-match');
+        prevBtn.disabled = true;
+        nextBtn.disabled = true;
+      } else {
+        countEl.classList.remove('no-match');
+        prevBtn.disabled = false;
+        nextBtn.disabled = false;
+      }
+    }
+
+    input.addEventListener('input', () => {
+      if (window.browserAPI && window.browserAPI.findInPage) {
+        window.browserAPI.findInPage(input.value, { forward: true, findNext: false });
+      }
+      if (!input.value.trim()) updateUI({ matches: 0, activeMatchOrdinal: 0 });
+    });
+
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        if (input.value.trim() && window.browserAPI && window.browserAPI.findInPage) {
+          window.browserAPI.findInPage(input.value, { forward: !e.shiftKey, findNext: true });
+        }
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        if (window.browserAPI && window.browserAPI.closeFindBar) {
+          window.browserAPI.closeFindBar();
+        }
+      }
+    });
+
+    prevBtn.addEventListener('click', () => {
+      if (input.value.trim() && window.browserAPI && window.browserAPI.findInPage) {
+        window.browserAPI.findInPage(input.value, { forward: false, findNext: true });
+      }
+      input.focus();
+    });
+
+    nextBtn.addEventListener('click', () => {
+      if (input.value.trim() && window.browserAPI && window.browserAPI.findInPage) {
+        window.browserAPI.findInPage(input.value, { forward: true, findNext: true });
+      }
+      input.focus();
+    });
+
+    closeBtn.addEventListener('click', () => {
+      if (window.browserAPI && window.browserAPI.closeFindBar) {
+        window.browserAPI.closeFindBar();
+      }
+    });
+
+    if (window.browserAPI) {
+      if (window.browserAPI.onFindBarFocus) {
+        window.browserAPI.onFindBarFocus(() => {
+          input.focus();
+          if (input.value) input.select();
+        });
+      }
+      if (window.browserAPI.onNavStateUpdated) {
+        window.browserAPI.onNavStateUpdated((state) => {
+          if (state && state.findState) {
+            updateUI(state.findState);
+          }
+        });
+      }
+    }
+  </script>
+</body>
+</html>`
+
+    wc.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(html)).catch(() => {})
+    wc.on('did-finish-load', () => {
+      if (this.isFindBarVisible) {
+        wc.focus()
+        wc.send('find-bar-focus')
+        this.syncNavState()
+      }
+    })
+
+    this.findView = view
+  }
+
+  private handleCloudflareEmailAutofill(wc: WebContents): void {
+    const savedEmail = readConfig().cfEmail || ''
+    wc.executeJavaScript(
+      `(function() {
+        const saved = ${JSON.stringify(savedEmail)};
+        const emailInput = document.querySelector('input[type="email"], input[name="email"]');
+        if (emailInput) {
+          if (saved && !emailInput.value) {
+            emailInput.value = saved;
+            emailInput.dispatchEvent(new Event('input', { bubbles: true }));
+            emailInput.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+          const cacheEmail = () => {
+            const val = (emailInput.value || '').trim();
+            if (val && val.includes('@')) {
+              localStorage.setItem('__cf_saved_email__', val);
+            }
+          };
+          emailInput.addEventListener('input', cacheEmail);
+          emailInput.addEventListener('change', cacheEmail);
+        }
+        return localStorage.getItem('__cf_saved_email__') || '';
+      })()`,
+      true
+    )
+      .then((emailFromPage) => {
+        if (emailFromPage && emailFromPage.includes('@')) {
+          writeConfig({ cfEmail: emailFromPage })
+        }
+      })
+      .catch(() => {})
+  }
+
+  private applyAudioMuteToWebContents(wc?: WebContents | null): void {
+    if (!wc || wc.isDestroyed()) return
+    const muted = Boolean(this.isAudioMuted)
+    try {
+      wc.setAudioMuted(muted)
+    } catch {}
+
+    const url = wc.getURL() || ''
+    if (!/^https?:\/\//i.test(url)) return
+
+    // 同时在页面 DOM 层拦截 <audio>/<video> 与 WebAudio，确保后台提示音被彻底静音/恢复
+    wc.executeJavaScript(
+      `(function(muted) {
+        window.__ELECTRON_AUDIO_MUTED__ = muted;
+        const applyMediaMute = (el) => {
+          if (!el) return;
+          try {
+            el.muted = muted;
+            if (muted) {
+              el.dataset.__prevVol = el.volume > 0 ? String(el.volume) : (el.dataset.__prevVol || '1');
+              el.volume = 0;
+              if (!el.paused) el.pause();
+            } else if (el.volume === 0) {
+              el.volume = Number(el.dataset.__prevVol || 1) || 1;
+            }
+          } catch (_) {}
+        };
+        document.querySelectorAll('audio, video').forEach(applyMediaMute);
+
+        if (!window.__ELECTRON_AUDIO_HOOKED__) {
+          window.__ELECTRON_AUDIO_HOOKED__ = true;
+          const origPlay = HTMLMediaElement.prototype.play;
+          HTMLMediaElement.prototype.play = function(...args) {
+            if (window.__ELECTRON_AUDIO_MUTED__) {
+              this.muted = true;
+              this.volume = 0;
+              return Promise.resolve();
+            }
+            return origPlay.apply(this, args);
+          };
+        }
+      })(${JSON.stringify(muted)})`,
+      true
+    ).catch(() => {})
+  }
+
+  private applyAudioMuteToAll(): void {
+    this.applyAudioMuteToWebContents(this.win.webContents)
+    this.applyAudioMuteToWebContents(this.tabViews.tab1?.webContents)
+    this.applyAudioMuteToWebContents(this.tabViews.tab2?.webContents)
+    this.applyAudioMuteToWebContents(this.tabViews.tab4?.webContents)
+    this.applyAudioMuteToWebContents(this.tabViews.tab7?.webContents)
+  }
+
+  private applyZoomToWebContents(
+    wc: WebContents | null | undefined,
+    tabId: RemoteTabId
+  ): void {
+    if (!wc || wc.isDestroyed()) return
+    try {
+      wc.setZoomFactor(this.tabZoomFactors[tabId] || 1)
+    } catch {}
+  }
+
+  public adjustZoom(action: 'in' | 'out' | 'reset'): void {
+    const steps = [0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0]
+    const current = this.tabZoomFactors[this.activeTabId] || 1.0
+    let next = 1.0
+    if (action === 'reset') {
+      next = 1.0
+    } else if (action === 'in') {
+      const found = steps.find((s) => s > current + 0.01)
+      next = found !== undefined ? found : steps[steps.length - 1]
+    } else if (action === 'out') {
+      const reversed = [...steps].reverse()
+      const found = reversed.find((s) => s < current - 0.01)
+      next = found !== undefined ? found : steps[0]
+    }
+
+    this.tabZoomFactors[this.activeTabId] = Number(next.toFixed(2))
+    writeConfig({ tabZoomFactors: this.tabZoomFactors })
+
+    if (
+      this.activeTabId === 'tab1' ||
+      this.activeTabId === 'tab2' ||
+      this.activeTabId === 'tab4' ||
+      this.activeTabId === 'tab7'
+    ) {
+      this.applyZoomToWebContents(this.getActiveRemoteWebContents(), this.activeTabId)
+    }
+    this.syncNavState()
+  }
+
+  private attachFindInPageListener(wc: WebContents, tabId: TabId): void {
+    wc.on('found-in-page', (_, result) => {
+      if (this.activeTabId !== tabId) return
+      this.findState = {
+        text: this.findState.text,
+        activeMatchOrdinal:
+          typeof result.activeMatchOrdinal === 'number'
+            ? result.activeMatchOrdinal
+            : this.findState.activeMatchOrdinal,
+        matches:
+          typeof result.matches === 'number' ? result.matches : this.findState.matches,
+      }
+      this.syncNavState()
+    })
+  }
+
+  private getActiveSearchWebContents(): WebContents | null {
+    if (this.activeTabId === 'tab1') return this.tabViews.tab1?.webContents || null
+    if (this.activeTabId === 'tab2') return this.tabViews.tab2?.webContents || null
+    if (this.activeTabId === 'tab4') return this.tabViews.tab4?.webContents || null
+    if (this.activeTabId === 'tab7') return this.tabViews.tab7?.webContents || null
+    if (!this.win.isDestroyed() && !this.win.webContents.isDestroyed()) {
+      return this.win.webContents
+    }
+    return null
+  }
+
+  public toggleFindBar(): void {
+    const now = Date.now()
+    if (now - this.lastFindBarToggleTime < 150) return
+    this.lastFindBarToggleTime = now
+
+    if (this.isFindBarVisible) {
+      this.closeFindBar()
+    } else {
+      this.openFindBar()
+    }
+  }
+
+  public openFindBar(): void {
+    this.isFindBarVisible = true
+    this.updateBounds()
+    const findWc = this.findView?.webContents
+    if (findWc && !findWc.isDestroyed()) {
+      findWc.focus()
+      findWc.send('find-bar-focus')
+    }
+    if (this.findState.text.trim()) {
+      this.lastSearchedQuery = ''
+      this.findInPage(this.findState.text, { forward: true, findNext: false })
+    }
+  }
+
+  public closeFindBar(): void {
+    if (!this.isFindBarVisible) return
+    this.isFindBarVisible = false
+    this.lastSearchedQuery = ''
+    this.findState = {
+      text: this.findState.text,
+      activeMatchOrdinal: 0,
+      matches: 0,
+    }
+    const allWcs = [
+      this.win.webContents,
+      this.tabViews.tab1?.webContents,
+      this.tabViews.tab2?.webContents,
+      this.tabViews.tab4?.webContents,
+      this.tabViews.tab7?.webContents,
+    ]
+    for (const wc of allWcs) {
+      if (wc && !wc.isDestroyed()) {
+        try {
+          wc.stopFindInPage('clearSelection')
+        } catch {}
+      }
+    }
+    this.updateBounds()
+    const activeWc = this.getActiveSearchWebContents()
+    if (activeWc && !activeWc.isDestroyed()) {
+      activeWc.focus()
+    }
+  }
+
+  public findInPage(text: string, options?: { forward?: boolean; findNext?: boolean }): void {
+    const query = text ?? ''
+    this.findState.text = query
+    const wc = this.getActiveSearchWebContents()
+    if (!wc || wc.isDestroyed()) {
+      this.syncNavState()
+      return
+    }
+
+    if (!query.trim()) {
+      this.lastSearchedQuery = ''
+      try {
+        wc.stopFindInPage('clearSelection')
+      } catch {}
+      this.findState.activeMatchOrdinal = 0
+      this.findState.matches = 0
+      this.syncNavState()
+      return
+    }
+
+    const isSameQuery = query === this.lastSearchedQuery
+    this.lastSearchedQuery = query
+
+    try {
+      wc.findInPage(query, {
+        forward: options?.forward ?? true,
+        findNext: isSameQuery ? Boolean(options?.findNext) : false,
+      })
+    } catch {}
+  }
+
+  public updateBounds(): void {
+    if (this.win.isDestroyed()) return
+    const { width, height } = this.win.getContentBounds()
+
+    // 顶部标签切换栏 (TAB_STRIP_HEIGHT=40) 常驻显示；后退前进与地址栏那一行 (NAV_BAR_HEIGHT=48) 默认隐藏
+    // 搜索框通过独立 findView 悬浮在页面右上角，绝不增加 topOffset、不挤压任何窗口布局
+    const topOffset = this.isToolbarVisible ? TOOLBAR_HEIGHT : TAB_STRIP_HEIGHT
+    const rightSidebarWidth = this.isSidebarVisible
+      ? Math.min(SIDEBAR_WIDTH, Math.max(280, width - 200))
+      : 0
+    const pageWidth = Math.max(0, width - rightSidebarWidth)
+    const pageHeight = Math.max(0, height - topOffset)
+
+    const tabIds: RemoteTabId[] = ['tab1', 'tab2', 'tab4', 'tab7']
+    for (const id of tabIds) {
+      const view = this.tabViews[id]
+      if (!view) continue
+      if (this.activeTabId === id) {
+        view.setVisible(true)
+        view.setBounds({
+          x: 0,
+          y: topOffset,
+          width: pageWidth,
+          height: pageHeight,
+        })
+      } else {
+        view.setVisible(false)
+        view.setBounds({ x: 0, y: 0, width: 0, height: 0 })
+      }
+    }
+
+    if (this.findView) {
+      if (this.isFindBarVisible) {
+        const findWidth = Math.min(360, Math.max(240, pageWidth - 32))
+        const findHeight = 38
+        const findX = Math.max(12, pageWidth - findWidth - 20)
+        const findY = topOffset + 8
+        this.findView.setVisible(true)
+        this.findView.setBounds({
+          x: findX,
+          y: findY,
+          width: findWidth,
+          height: findHeight,
+        })
+      } else {
+        this.findView.setVisible(false)
+        this.findView.setBounds({ x: 0, y: 0, width: 0, height: 0 })
+      }
+    }
+
+    this.syncNavState()
+  }
+
+  public switchTab(tabId: TabId): void {
+    if (!DEFAULT_TAB_ORDER.includes(tabId)) return
+    const prevWc = this.getActiveSearchWebContents()
+    if (prevWc && !prevWc.isDestroyed()) {
+      try {
+        prevWc.stopFindInPage('clearSelection')
+      } catch {}
+    }
+    this.activeTabId = tabId
+    this.lastSearchedQuery = ''
+    this.updateBounds()
+    const nextWc = this.getActiveSearchWebContents()
+    if (nextWc && !nextWc.isDestroyed()) {
+      nextWc.focus()
+    }
+    if (this.isFindBarVisible && this.findState.text.trim()) {
+      this.findInPage(this.findState.text, { forward: true, findNext: false })
+    }
+    if (!this.win.isDestroyed()) {
+      this.win.setTitle(this.tabTitles[tabId] || '--')
+    }
+  }
+
+  public cycleTab(reverse = false): void {
+    const now = Date.now()
+    if (now - this.lastTabCycleTime < 150) return
+    this.lastTabCycleTime = now
+
+    const tabOrder = this.tabOrder.length === DEFAULT_TAB_ORDER.length ? this.tabOrder : DEFAULT_TAB_ORDER
+    const curIdx = tabOrder.indexOf(this.activeTabId)
+    const nextIdx = reverse
+      ? (curIdx - 1 + tabOrder.length) % tabOrder.length
+      : (curIdx + 1) % tabOrder.length
+    this.switchTab(tabOrder[nextIdx])
+  }
+
+  public setTabOrder(nextOrder: TabId[]): void {
+    this.tabOrder = normalizeTabOrder(nextOrder)
+    writeConfig({ tabOrder: this.tabOrder })
+    this.syncNavState()
+  }
+
+  private setupWindowCycleShortcuts(): void {
+    // macOS 默认在系统层将 Command+` 作为同应用多窗口切换快捷键并拦截事件，不会传递到 WebContents 的 before-input-event。
+    // 通过应用菜单 Accelerator + 窗口聚焦期间的 globalShortcut 双重接管，确保在 macOS 下按 Command+` 100% 触发标签切换。
+    if (process.platform === 'darwin') {
+      const menu = Menu.buildFromTemplate([
+        {
+          label: '应用',
+          submenu: [
+            {
+              label: '切换下一个标签页',
+              accelerator: 'CommandOrControl+`',
+              click: () => this.cycleTab(false),
+            },
+            {
+              label: '切换上一个标签页',
+              accelerator: 'CommandOrControl+Shift+`',
+              click: () => this.cycleTab(true),
+            },
+            { type: 'separator' },
+            { role: 'quit', label: '退出' },
+          ],
+        },
+        {
+          label: '编辑',
+          submenu: [
+            { role: 'undo' },
+            { role: 'redo' },
+            { type: 'separator' },
+            { role: 'cut' },
+            { role: 'copy' },
+            { role: 'paste' },
+            { role: 'selectAll' },
+          ],
+        },
+      ])
+      Menu.setApplicationMenu(menu)
+    }
+  }
+
+  private registerGlobalTabShortcuts(): void {
+    try {
+      globalShortcut.register('CommandOrControl+`', () => {
+        if (!this.win.isDestroyed()) {
+          this.cycleTab(false)
+        }
+      })
+    } catch {}
+    try {
+      globalShortcut.register('CommandOrControl+Shift+`', () => {
+        if (!this.win.isDestroyed()) {
+          this.cycleTab(true)
+        }
+      })
+    } catch {}
+  }
+
+  private unregisterGlobalTabShortcuts(): void {
+    try {
+      globalShortcut.unregister('CommandOrControl+`')
+      globalShortcut.unregister('CommandOrControl+Shift+`')
+    } catch {}
+  }
+
+  public toggleToolbar(): void {
+    const now = Date.now()
+    if (now - this.lastToolbarToggleTime < 150) return
+    this.lastToolbarToggleTime = now
+
+    this.isToolbarVisible = !this.isToolbarVisible
+    this.updateBounds()
+  }
+
+  public toggleSidebar(forceState?: boolean): void {
+    const now = Date.now()
+    if (now - this.lastSidebarToggleTime < 150) return
+    this.lastSidebarToggleTime = now
+
+    this.isSidebarVisible =
+      typeof forceState === 'boolean' ? forceState : !this.isSidebarVisible
+    this.updateBounds()
+    if (this.isSidebarVisible) {
+      this.tab1Controller.broadcastState()
+      this.tab2Controller.broadcastState()
+      this.tab3Controller.broadcastState()
+      this.tab4Controller.broadcastState()
+      this.tab7Controller.broadcastState()
+      this.tab5Controller?.broadcastState()
+    }
+  }
+
+  private getActiveRemoteWebContents(): WebContents | null {
+    if (this.activeTabId === 'tab1') return this.tabViews.tab1?.webContents || null
+    if (this.activeTabId === 'tab2') return this.tabViews.tab2?.webContents || null
+    if (this.activeTabId === 'tab4') return this.tabViews.tab4?.webContents || null
+    if (this.activeTabId === 'tab7') return this.tabViews.tab7?.webContents || null
+    return null
+  }
+
+  public getNavStatePayload() {
+    const wc = this.getActiveRemoteWebContents()
+    let fixedOrLiveUrl = TAB3_CONFIG.url
+    if (this.activeTabId === 'tab1') {
+      fixedOrLiveUrl = wc?.getURL() || getTab1SiteProfile(this.activeSiteId).url
+    } else if (this.activeTabId === 'tab2') {
+      fixedOrLiveUrl = wc?.getURL() || TAB2_CONFIG.url
+    } else if (this.activeTabId === 'tab4') {
+      fixedOrLiveUrl = wc?.getURL() || TAB4_CONFIG.url
+    } else if (this.activeTabId === 'tab5') {
+      fixedOrLiveUrl = TAB5_CONFIG.url
+    } else if (this.activeTabId === 'tab6') {
+      fixedOrLiveUrl = TAB6_CONFIG.url
+    } else if (this.activeTabId === 'tab7') {
+      fixedOrLiveUrl = wc?.getURL() || TAB7_CONFIG.url
+    }
+
+    return {
+      activeTabId: this.activeTabId,
+      activeSiteId: this.activeSiteId,
+      hiddenTabs: Array.from(HIDDEN_TABS_SET),
+      tabOrder: this.tabOrder,
+      tabTitles: this.tabTitles,
+      url: fixedOrLiveUrl,
+      canGoBack: wc ? wc.navigationHistory.canGoBack() : false,
+      canGoForward: wc ? wc.navigationHistory.canGoForward() : false,
+      isLoading: wc ? wc.isLoading() : false,
+      title: this.tabTitles[this.activeTabId],
+      isAudioMuted: this.isAudioMuted,
+      isToolbarVisible: this.isToolbarVisible,
+      isSidebarVisible: this.isSidebarVisible,
+      zoomFactor: this.tabZoomFactors[this.activeTabId] || 1,
+      isFindBarVisible: this.isFindBarVisible,
+      findState: this.findState,
+    }
+  }
+
+  public syncNavState(): void {
+    if (this.win.isDestroyed()) return
+    const payload = this.getNavStatePayload()
+    if (!this.win.webContents.isDestroyed()) {
+      this.win.webContents.send('nav-state-updated', payload)
+    }
+    if (this.findView && !this.findView.webContents.isDestroyed()) {
+      this.findView.webContents.send('nav-state-updated', payload)
+    }
+  }
+
+  private bindShortcuts(wc: WebContents): void {
+    wc.on('before-input-event', (event, input) => {
+      if (input.type !== 'keyDown') return
+      const isCmdOrCtrl = process.platform === 'darwin' ? input.meta : input.control
+      const key = (input.key || '').toLowerCase()
+      const code = input.code || ''
+
+      // Esc 关闭页内搜索栏
+      if (input.key === 'Escape' && this.isFindBarVisible) {
+        event.preventDefault()
+        this.closeFindBar()
+        return
+      }
+
+      // Cmd/Ctrl + F 切换打开/关闭页内悬浮搜索栏
+      if (isCmdOrCtrl && !input.shift && !input.alt && key === 'f') {
+        event.preventDefault()
+        this.toggleFindBar()
+        return
+      }
+
+      // Cmd/Ctrl + + 或 = 放大页面分辨率
+      if (
+        isCmdOrCtrl &&
+        !input.alt &&
+        (key === '+' || key === '=' || code === 'Equal' || code === 'NumpadAdd')
+      ) {
+        event.preventDefault()
+        this.adjustZoom('in')
+        return
+      }
+
+      // Cmd/Ctrl + - 缩小页面分辨率
+      if (
+        isCmdOrCtrl &&
+        !input.alt &&
+        (key === '-' || key === '_' || code === 'Minus' || code === 'NumpadSubtract')
+      ) {
+        event.preventDefault()
+        this.adjustZoom('out')
+        return
+      }
+
+      // Cmd/Ctrl + 0 恢复 100% 默认缩放
+      if (
+        isCmdOrCtrl &&
+        !input.shift &&
+        !input.alt &&
+        (key === '0' || code === 'Digit0' || code === 'Numpad0')
+      ) {
+        event.preventDefault()
+        this.adjustZoom('reset')
+        return
+      }
+
+      // Cmd/Ctrl + ` 快速循环切换 Tab (支持中文输入法下的 · 以及 Shift+Cmd+` 反向切换)
+      if (
+        isCmdOrCtrl &&
+        !input.alt &&
+        (code === 'Backquote' || key === '`' || key === '~' || key === '·')
+      ) {
+        event.preventDefault()
+        this.cycleTab(Boolean(input.shift))
+        return
+      }
+
+      if (isCmdOrCtrl && input.shift && !input.alt && key === 'j') {
+        event.preventDefault()
+        this.toggleToolbar()
+        return
+      }
+
+      if (isCmdOrCtrl && input.shift && !input.alt && key === 'l') {
+        event.preventDefault()
+        this.toggleSidebar()
+        return
+      }
+
+      // Shift + Cmd/Ctrl + S 一键切换 201 / 106 站点
+      if (isCmdOrCtrl && input.shift && !input.alt && key === 's') {
+        event.preventDefault()
+        this.toggleSite()
+        return
+      }
+
+      // 由于移除了 Electron 默认顶部菜单栏，手动保障输入框复制/粘贴/剪切/全选/撤销快捷键可用（需 preventDefault 防止触发两次）
+      if (isCmdOrCtrl && !input.shift && !input.alt) {
+        if (key === 'c') {
+          event.preventDefault()
+          wc.copy()
+          return
+        }
+        if (key === 'v') {
+          event.preventDefault()
+          wc.paste()
+          return
+        }
+        if (key === 'x') {
+          event.preventDefault()
+          wc.cut()
+          return
+        }
+        if (key === 'a') {
+          event.preventDefault()
+          wc.selectAll()
+          return
+        }
+        if (key === 'z') {
+          event.preventDefault()
+          wc.undo()
+          return
+        }
+      }
+      if (isCmdOrCtrl && input.shift && !input.alt && key === 'z') {
+        event.preventDefault()
+        wc.redo()
+        return
+      }
+
+      const targetWc = this.getActiveRemoteWebContents() || this.win.webContents
+
+      if (input.key === 'F12' || (isCmdOrCtrl && input.alt && key === 'i')) {
+        event.preventDefault()
+        if (targetWc.isDevToolsOpened()) {
+          targetWc.closeDevTools()
+        } else {
+          targetWc.openDevTools({ mode: 'right' })
+        }
+      } else if (isCmdOrCtrl && !input.shift && key === 'r') {
+        event.preventDefault()
+        targetWc.reload()
+      }
+    })
+  }
+
+  private setupContextMenu(wc: WebContents): void {
+    wc.on('context-menu', (_, params) => {
+      const menuTemplate: Electron.MenuItemConstructorOptions[] = [
+        {
+          label: '后退',
+          enabled: wc.navigationHistory.canGoBack(),
+          click: () => wc.navigationHistory.goBack(),
+        },
+        {
+          label: '前进',
+          enabled: wc.navigationHistory.canGoForward(),
+          click: () => wc.navigationHistory.goForward(),
+        },
+        {
+          label: '重新加载',
+          click: () => wc.reload(),
+        },
+        { type: 'separator' },
+      ]
+
+      if (params.isEditable) {
+        menuTemplate.push(
+          { label: '撤销', role: 'undo', enabled: params.editFlags.canUndo },
+          { label: '重做', role: 'redo', enabled: params.editFlags.canRedo },
+          { type: 'separator' },
+          { label: '剪切', role: 'cut', enabled: params.editFlags.canCut },
+          { label: '复制', role: 'copy', enabled: params.editFlags.canCopy },
+          { label: '粘贴', role: 'paste', enabled: params.editFlags.canPaste },
+          { label: '全选', role: 'selectAll', enabled: params.editFlags.canSelectAll },
+          { type: 'separator' }
+        )
+      } else if (params.selectionText) {
+        menuTemplate.push({ label: '复制', role: 'copy' }, { type: 'separator' })
+      }
+
+      const zoomPercent = Math.round((this.tabZoomFactors[this.activeTabId] || 1) * 100)
+      menuTemplate.push(
+        {
+          label: '🔍 在页面中查找 (⌘F)',
+          click: () => this.openFindBar(),
+        },
+        {
+          label: `🔍+ 放大页面 (⌘+) [当前 ${zoomPercent}%]`,
+          click: () => this.adjustZoom('in'),
+        },
+        {
+          label: '🔍- 缩小页面 (⌘-)',
+          click: () => this.adjustZoom('out'),
+        },
+        {
+          label: '还原默认缩放 100% (⌘0)',
+          enabled: zoomPercent !== 100,
+          click: () => this.adjustZoom('reset'),
+        },
+        { type: 'separator' },
+        {
+          label: this.isAudioMuted ? '🔊 开启网页声音' : '🔇 禁止网页声音 (静音)',
+          click: () => {
+            this.isAudioMuted = !this.isAudioMuted
+            this.applyAudioMuteToAll()
+            writeConfig({ audioMuted: this.isAudioMuted })
+            this.syncNavState()
+          },
+        },
+        {
+          label: this.isSidebarVisible
+            ? '关闭自定义脚本侧边栏 (⇧⌘L)'
+            : '打开自定义脚本侧边栏 (⇧⌘L)',
+          click: () => this.toggleSidebar(),
+        },
+        {
+          label: this.isToolbarVisible ? '隐藏后退前进与地址栏 (⇧⌘J)' : '显示后退前进与地址栏 (⇧⌘J)',
+          click: () => this.toggleToolbar(),
+        },
+        {
+          label: '检查元素',
+          click: () => wc.inspectElement(params.x, params.y),
+        }
+      )
+
+      Menu.buildFromTemplate(menuTemplate).popup({ window: this.win })
+    })
+  }
+
+  private registerIpcHandlers(): void {
+    ipcMain.handle('nav:get-state', () => this.getNavStatePayload())
+
+    ipcMain.on('switch-tab', (_, tabId: TabId) => {
+      this.switchTab(tabId)
+    })
+
+    ipcMain.on('set-tab-order', (_, tabOrder: TabId[]) => {
+      this.setTabOrder(tabOrder)
+    })
+
+    ipcMain.on('nav-back', () => {
+      const wc = this.getActiveRemoteWebContents()
+      if (wc?.navigationHistory.canGoBack()) {
+        wc.navigationHistory.goBack()
+      }
+    })
+
+    ipcMain.on('nav-forward', () => {
+      const wc = this.getActiveRemoteWebContents()
+      if (wc?.navigationHistory.canGoForward()) {
+        wc.navigationHistory.goForward()
+      }
+    })
+
+    ipcMain.on('nav-reload', () => {
+      const wc = this.getActiveRemoteWebContents()
+      wc?.reload()
+    })
+
+    ipcMain.on('nav-stop', () => {
+      const wc = this.getActiveRemoteWebContents()
+      wc?.stop()
+    })
+
+    ipcMain.on('nav-home', () => {
+      if (this.activeTabId === 'tab1') {
+        this.tabViews.tab1?.webContents
+          .loadURL(getTab1SiteProfile(this.activeSiteId).url)
+          .catch(() => {})
+      } else if (this.activeTabId === 'tab2') {
+        this.tabViews.tab2?.webContents.loadURL(TAB2_CONFIG.url).catch(() => {})
+      } else if (this.activeTabId === 'tab4') {
+        this.tabViews.tab4?.webContents.loadURL(TAB4_CONFIG.url).catch(() => {})
+      } else if (this.activeTabId === 'tab7') {
+        this.tabViews.tab7?.webContents.loadURL(TAB7_CONFIG.url).catch(() => {})
+      }
+    })
+
+    ipcMain.on('toggle-devtools', () => {
+      const targetWc = this.getActiveRemoteWebContents() || this.win.webContents
+      if (targetWc.isDevToolsOpened()) {
+        targetWc.closeDevTools()
+      } else {
+        targetWc.openDevTools({ mode: 'right' })
+      }
+    })
+
+    ipcMain.on('toggle-audio-mute', () => {
+      this.isAudioMuted = !this.isAudioMuted
+      this.applyAudioMuteToAll()
+      writeConfig({ audioMuted: this.isAudioMuted })
+      this.syncNavState()
+    })
+
+    ipcMain.on('toggle-sidebar', () => {
+      this.toggleSidebar()
+    })
+
+    ipcMain.on('close-sidebar', () => {
+      this.toggleSidebar(false)
+    })
+
+    ipcMain.on('adjust-zoom', (_, action: 'in' | 'out' | 'reset') => {
+      this.adjustZoom(action)
+    })
+
+    ipcMain.on('open-find-bar', () => {
+      this.toggleFindBar()
+    })
+
+    ipcMain.on('close-find-bar', () => {
+      this.closeFindBar()
+    })
+
+    ipcMain.on(
+      'find-in-page',
+      (_, textOrPayload: any, maybeOptions?: { forward?: boolean; findNext?: boolean }) => {
+        if (typeof textOrPayload === 'string') {
+          this.findInPage(textOrPayload, maybeOptions)
+        } else if (textOrPayload && typeof textOrPayload === 'object') {
+          this.findInPage(textOrPayload.text || '', {
+            forward: textOrPayload.forward,
+            findNext: textOrPayload.findNext,
+          })
+        }
+      }
+    )
+
+    // 站点环境切换 (201 <-> 106，联动 Tab1 / Tab3 / Tab5 展示库，双库后台并行同步)
+    ipcMain.handle('site:get', () => ({
+      siteId: this.activeSiteId,
+      profile: getTab1SiteProfile(this.activeSiteId),
+    }))
+    ipcMain.handle('site:switch', (_, siteId: Tab1SiteId) => this.switchSite(siteId))
+
+    // 窗口 5 (数据仓库与分析) IPC（若打包隐藏了 tab5，则返回空/错误保护，不触发后台同步）
+    ipcMain.handle('tab5:get-state', () => this.tab5Controller?.getPayload() ?? null)
+    ipcMain.handle('tab5:set-auto-sync', (_, enabled: boolean) =>
+      this.tab5Controller?.setAutoSyncEnabled(enabled) ?? null
+    )
+    ipcMain.handle('tab5:sync-now', () => this.tab5Controller?.triggerSyncNow() ?? null)
+    ipcMain.handle('tab5:reset-backfill', (_, source?: any) =>
+      this.tab5Controller?.resetBackfill(source) ?? null
+    )
+    ipcMain.handle('tab5:clear-table', (_, source: any) =>
+      this.tab5Controller?.clearTable(source) ?? null
+    )
+    ipcMain.handle(
+      'tab5:resync-source',
+      (
+        _,
+        input: {
+          source: any
+          resetBackfill?: boolean
+          startDate?: string
+          endDate?: string
+          resumePending?: boolean
+        }
+      ) =>
+        this.tab5Controller?.resyncSingleSource(
+          input.source,
+          input.resetBackfill !== false,
+          input.startDate,
+          input.endDate,
+          input.resumePending === true
+        ) ?? null
+    )
+    ipcMain.handle('tab5:stop-sync', () => this.tab5Controller?.stopSync() ?? null)
+    ipcMain.handle('tab5:set-retention-days', (_, days: number) =>
+      this.tab5Controller?.setRetentionDays(days) ?? null
+    )
+    ipcMain.handle('tab5:set-daily-op-sync-time', (_, timeStr: string) =>
+      this.tab5Controller?.setDailyOpSyncTime(timeStr) ?? null
+    )
+    ipcMain.handle(
+      'tab5:sync-daily-op-now',
+      (_, input?: { startDate?: string; endDate?: string }) =>
+        this.tab5Controller?.syncDailyOpReports({
+          startDate: input?.startDate,
+          endDate: input?.endDate,
+          triggerLabel: '手动同步',
+        }) ?? null
+    )
+    ipcMain.handle('tab5:import-users-excel', () =>
+      this.tab5Controller?.importUsersExcelDialog() ?? null
+    )
+    ipcMain.handle(
+      'tab5:check-missing',
+      (_, input: { source: any; autoRepair?: boolean; startDate?: string; endDate?: string }) =>
+        this.tab5Controller?.checkMissingIds(
+          input.source,
+          input.autoRepair !== false,
+          input.startDate,
+          input.endDate
+        ) ?? null
+    )
+    ipcMain.handle('tab5:resync-channel-stats', (_, input: { startDate?: string; endDate?: string }) =>
+      this.tab5Controller?.resyncChannelStats(input?.startDate, input?.endDate) ?? null
+    )
+    ipcMain.handle('tab5:clear-channel-stats', () => this.tab5Controller?.clearChannelStats() ?? null)
+    ipcMain.handle('tab5:query-analytics', (_, input: any) =>
+      this.tab5Controller?.queryAnalytics(input) ?? null
+    )
+    ipcMain.handle('tab5:tg-get-state', () => this.tab5TelegramBot?.getState() ?? null)
+    ipcMain.handle('tab5:tg-save-config', (_, patch: { token?: string | null; enabled?: boolean }) =>
+      this.tab5TelegramBot?.saveConfig(patch || {}) ?? null
+    )
+    ipcMain.handle('tab5:tg-set-user-status', (_, input: { userId: number; status: any }) =>
+      this.tab5TelegramBot?.setUserStatus(Number(input?.userId), input?.status) ?? null
+    )
+    ipcMain.handle('tab5:tg-add-user', (_, input: { userId: number; note?: string }) =>
+      this.tab5TelegramBot?.addUser(Number(input?.userId), String(input?.note || '')) ?? null
+    )
+    ipcMain.handle('tab5:tg-delete-user', (_, userId: number) => this.tab5TelegramBot?.deleteUser(Number(userId)) ?? null)
+    ipcMain.handle('tab5:tg-clear-chat', (_, userId: number) => this.tab5TelegramBot?.clearChat(Number(userId)) ?? null)
+    ipcMain.handle('tab5:tg-stop-user', (_, userId: number) => this.tab5TelegramBot?.stopUser(Number(userId)))
+    ipcMain.handle('tab5:tg-show-file', (_, filePath: string) => this.tab5TelegramBot?.showFile(String(filePath || '')))
+    ipcMain.handle('tab5:ai-get-config', () => this.tab5AiAnalyst.getPublicConfig())
+    ipcMain.handle('tab5:ai-save-config', (_, patch: any) => this.tab5AiAnalyst.saveConfig(patch || {}))
+    ipcMain.handle('tab5:ai-test', () => this.tab5AiAnalyst.testConnection())
+    ipcMain.handle('tab5:ai-stop', () => this.tab5AiAnalyst.stop())
+    ipcMain.handle('tab5:ai-show-export', (_, filePath: string) => this.tab5AiAnalyst.showExport(String(filePath || '')))
+    ipcMain.handle('tab5:ai-chat', (_, input: any) => {
+      const controller = this.tab5Controller
+      if (!controller) return { ok: false, reply: '', steps: [], error: 'Tab 5 已禁用' }
+      const siteId = this.activeSiteId
+      return this.tab5AiAnalysts[siteId].chat(input, controller.getAiContext(), (step) =>
+        this.notifyRendererFn('tab5:ai-step', { ...step, siteId })
+      )
+    })
+    // 本地 AI 模型（llama-server），两个站点共用一个进程
+    ipcMain.handle('tab5:local-get-state', () => localLlama.getState())
+    ipcMain.handle('tab5:local-save-config', (_, patch: any) => localLlama.saveConfig(patch || {}))
+    ipcMain.handle('tab5:local-start', async () => {
+      try {
+        await localLlama.start()
+      } catch {
+        // 错误已写进 state.error
+      }
+      return localLlama.getState()
+    })
+    ipcMain.handle('tab5:local-stop', () => localLlama.stop())
+    ipcMain.handle('tab5:local-restart', () => localLlama.restart())
+    ipcMain.handle('tab5:local-test', () => localLlama.test())
+    ipcMain.handle('tab5:local-pick-dir', async () => {
+      const res = await dialog.showOpenDialog(this.win, {
+        title: '选择 LocalDataAI 目录（含 runtime/llama 与 runtime/model）',
+        properties: ['openDirectory'],
+      })
+      return res.canceled ? '' : res.filePaths[0] || ''
+    })
+    ipcMain.handle('tab5:share-get-state', () => this.tab5ShareServer?.getState() ?? null)
+    ipcMain.handle('tab5:share-save-config', (_, patch: any) => this.tab5ShareServer?.saveConfig(patch || {}) ?? null)
+
+    // 窗口 6 (远程数据)：连别的电脑 Tab5 的数据共享服务，只读
+    ipcMain.handle('tab6:get-config', () => this.tab6Controller.getConfig())
+    ipcMain.handle('tab6:save-config', (_, patch: any) => this.tab6Controller.saveConfig(patch || {}))
+    ipcMain.handle('tab6:get-info', () => this.tab6Controller.getInfo())
+    ipcMain.handle('tab6:query-analytics', (_, input: any) => this.tab6Controller.queryAnalytics(input || {}))
+    ipcMain.handle('tab6:get-tab3-reports', () => this.tab6Controller.getTab3Reports())
+    // 窗口 6 报表一人工填写的列读写本机 Tab3（按窗口 6 当前站点），不回写对方电脑
+    const tab6ManualFields = () => {
+      const siteId = this.tab6Controller.getConfig().siteId
+      const map: Record<string, { adCost: number | null; otherTrafficCost: number | null; withdrawFee: number | null }> = {}
+      for (const r of this.tab3Controller.getReportHistories(siteId).dailyOpHistory) {
+        map[r.reportDate] = { adCost: r.adCost, otherTrafficCost: r.otherTrafficCost, withdrawFee: r.withdrawFee }
+      }
+      return map
+    }
+    ipcMain.handle('tab6:get-manual-fields', () => tab6ManualFields())
+    ipcMain.handle('tab6:update-manual-fields', (_, input: any) => {
+      this.tab3Controller.updateDailyOpManualFieldsForSite(this.tab6Controller.getConfig().siteId, input || {})
+      return tab6ManualFields()
+    })
+    ipcMain.handle('tab5:execute-sql', (_, input: { sql: string; maxRows?: number }) =>
+      this.tab5Controller?.executeSql(input?.sql || '', input?.maxRows) ?? {
+        ok: false,
+        columns: [],
+        rows: [],
+        rowCount: 0,
+        truncated: false,
+        elapsedMs: 0,
+        error: 'Tab 5 已禁用',
+      }
+    )
+  }
+
+  public toggleSite() {
+    const now = Date.now()
+    if (now - this.lastSiteSwitchTime < 250) return
+    this.lastSiteSwitchTime = now
+    const nextSite: Tab1SiteId = this.activeSiteId === '201' ? '106' : '201'
+    return this.switchSite(nextSite)
+  }
+
+  public switchSite(siteId: Tab1SiteId) {
+    const nextSiteId = normalizeTab1SiteId(siteId)
+    const profile = getTab1SiteProfile(nextSiteId)
+    const changed = this.activeSiteId !== nextSiteId
+    this.activeSiteId = nextSiteId
+    writeConfig({ activeSiteId: nextSiteId })
+
+    if (changed || !this.tabViews.tab1?.webContents.getURL().startsWith(profile.allowedOrigin)) {
+      this.tabViews.tab1?.webContents.loadURL(profile.url).catch((err) => {
+        if (err && err.errno !== -3 && err.code !== 'ERR_ABORTED') {
+          console.error('[ViewManager] Failed to switch Tab1 URL:', profile.url, err.message)
+        }
+      })
+    }
+
+    this.tab1Controller.broadcastState()
+    this.tab3Controller.onSiteChanged(profile)
+    if (this.tab5Controller) {
+      this.notifyRendererFn('tab5:state-updated', this.tab5Controller.getPayload())
+    }
+    this.syncNavState()
+    return {
+      siteId: nextSiteId,
+      profile,
+    }
+  }
+
+  private startScheduler(): void {
+    if (this.schedulerTimer) clearInterval(this.schedulerTimer)
+    this.schedulerTimer = setInterval(() => {
+      this.tab1Controller.onTick()
+      this.tab2Controller.onTick()
+      this.tab4Controller.onTick()
+    }, 1000)
+  }
+
+  public destroy(): void {
+    this.unregisterGlobalTabShortcuts()
+    if (this.schedulerTimer) {
+      clearInterval(this.schedulerTimer)
+      this.schedulerTimer = null
+    }
+    if (this.tab5Controllers) {
+      this.tab5Controllers['201'].destroy()
+      this.tab5Controllers['106'].destroy()
+    }
+    this.tab5TelegramBots?.['201'].destroy()
+    this.tab5TelegramBots?.['106'].destroy()
+    this.tab5ShareServer?.destroy()
+    this.offLocalState?.()
+    localLlama.stop()
+    this.tabViews.tab1 = null
+    this.tabViews.tab2 = null
+    this.tabViews.tab4 = null
+    this.tabViews.tab7 = null
+    this.findView = null
+  }
+}
+

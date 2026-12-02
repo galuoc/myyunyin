@@ -1,0 +1,95 @@
+import { DatabaseSync } from 'node:sqlite'
+import fs from 'node:fs'
+import path from 'node:path'
+import { app } from 'electron'
+import { initTab5Schema } from './db/schema'
+import { SyncStateRepository } from './db/repositories/syncStateRepository'
+import { ResyncTaskRepository } from './db/repositories/resyncTaskRepository'
+import { UserRepository } from './db/repositories/userRepository'
+import { OrderRepository } from './db/repositories/orderRepository'
+import { RewardRepository } from './db/repositories/rewardRepository'
+import { PatronRepository } from './db/repositories/patronRepository'
+import { DailyOpReportRepository } from './db/repositories/dailyOpReportRepository'
+import { MaintenanceRepository } from './db/repositories/maintenanceRepository'
+import { FirstDepositPatronSnapshotRepository } from './db/repositories/firstDepositPatronSnapshotRepository'
+import { ChannelStatsRepository } from './db/repositories/channelStatsRepository'
+import { OverviewAnalytics } from './db/analytics/overviewAnalytics'
+import { ChannelAnalytics } from './db/analytics/channelAnalytics'
+import { RankingAnalytics } from './db/analytics/rankingAnalytics'
+import { ReportAnalytics } from './db/analytics/reportAnalytics'
+import { SqlQuery } from './db/analytics/sqlQuery'
+
+export * from './db/types'
+
+/**
+ * Tab5 本地数据仓库（SQLite）入口：打开数据库、初始化表结构，并按领域组织各仓库。
+ *
+ * 写入/同步：syncState · resyncTasks · users · orders · rewards · patrons · dailyOp · maintenance · patronSnapshots · channelStats
+ * 统计查询：overview · channels · ranking · report · sql
+ */
+export class Tab5Database {
+  public readonly dbPath: string
+  private readonly db: DatabaseSync
+
+  /** 各数据源同步进度 */
+  public readonly syncState: SyncStateRepository
+  /** 按日期段手动重同步的未完成进度 */
+  public readonly resyncTasks: ResyncTaskRepository
+  /** 会员表 */
+  public readonly users: UserRepository
+  /** 充值 / 提现订单 */
+  public readonly orders: OrderRepository
+  /** 优惠明细 */
+  public readonly rewards: RewardRepository
+  /** 养客记录 */
+  public readonly patrons: PatronRepository
+  /** 日运营报表 */
+  public readonly dailyOp: DailyOpReportRepository
+  /** 跨表维护：条数、主键、清理 */
+  public readonly maintenance: MaintenanceRepository
+  /** 首充养客统计每日快照 */
+  public readonly patronSnapshots: FirstDepositPatronSnapshotRepository
+  /** 渠道留存 / 转化统计（后台注册渠道统计） */
+  public readonly channelStats: ChannelStatsRepository
+
+  /** 概览与每日趋势 */
+  public readonly overview: OverviewAnalytics
+  /** 渠道分析与留存 */
+  public readonly channels: ChannelAnalytics
+  /** 优惠分布与会员排行 */
+  public readonly ranking: RankingAnalytics
+  /** 四表汇总报表 */
+  public readonly report: ReportAnalytics
+  /** 原始记录查询与只读 SQL */
+  public readonly sql: SqlQuery
+
+  constructor(customPath?: string) {
+    this.dbPath = customPath || path.join(app.getPath('userData'), 'tab5-analytics.db')
+    fs.mkdirSync(path.dirname(this.dbPath), { recursive: true })
+    this.db = new DatabaseSync(this.dbPath)
+    initTab5Schema(this.db)
+
+    this.syncState = new SyncStateRepository(this.db)
+    this.resyncTasks = new ResyncTaskRepository(this.db)
+    this.users = new UserRepository(this.db)
+    this.orders = new OrderRepository(this.db)
+    this.rewards = new RewardRepository(this.db)
+    this.patrons = new PatronRepository(this.db)
+    this.dailyOp = new DailyOpReportRepository(this.db)
+    this.maintenance = new MaintenanceRepository(this.db, this.dbPath)
+    this.patronSnapshots = new FirstDepositPatronSnapshotRepository(this.db)
+    this.channelStats = new ChannelStatsRepository(this.db)
+
+    this.overview = new OverviewAnalytics(this.db)
+    this.channels = new ChannelAnalytics(this.db)
+    this.ranking = new RankingAnalytics(this.db)
+    this.report = new ReportAnalytics(this.db, this.dailyOp, this.patronSnapshots)
+    this.sql = new SqlQuery(this.db)
+  }
+
+  public close(): void {
+    try {
+      this.db.close()
+    } catch { }
+  }
+}

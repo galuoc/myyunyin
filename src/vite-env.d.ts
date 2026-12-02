@@ -1,0 +1,451 @@
+/// <reference types="vite/client" />
+
+import type {
+  NavState,
+  TabId,
+  Tab1SiteId,
+  Tab1SiteProfile,
+  Tab1ScriptState,
+  Tab1UserPushTaskItem,
+  Tab1VideoPointConfig,
+  Tab1VideoPointActionMode,
+  Tab2ScriptState,
+  Tab2RequestResult,
+  Tab3CustomState,
+  Tab3PatronQueryConfig,
+  Tab4OddsItem,
+  Tab4ScriptState,
+  Tab7ConfigRow,
+  Tab7ScriptState,
+  Tab5AiChatMessage,
+  Tab5ShareServerState,
+  Tab6Error,
+  AppUpdateState,
+  Tab6PublicConfig,
+  Tab6ReportHistories,
+  Tab5AiExportFile,
+  Tab5AiProvider,
+  Tab5AiPublicConfig,
+  Tab5AiSqlStep,
+  Tab5AiUsage,
+  Tab5LocalAiConfig,
+  Tab5LocalAiState,
+  Tab5TgBotState,
+  Tab5TgUserStatus,
+  Tab5AnalyticsMenu,
+  Tab5SyncSource,
+  Tab5WarehouseState,
+} from './types/browser'
+
+export interface BrowserAPI {
+  getNavState: () => Promise<NavState>
+  getSite: () => Promise<{ siteId: Tab1SiteId; profile: Tab1SiteProfile }>
+  switchSite: (siteId: Tab1SiteId) => Promise<{ siteId: Tab1SiteId; profile: Tab1SiteProfile }>
+  switchTab: (tabId: TabId) => void
+  setTabOrder: (tabOrder: TabId[]) => void
+  goBack: () => void
+  goForward: () => void
+  reload: () => void
+  stop: () => void
+  goHome: () => void
+  toggleDevTools: () => void
+  toggleAudioMute: () => void
+  toggleSidebar: () => void
+  closeSidebar: () => void
+  adjustZoom: (action: 'in' | 'out' | 'reset') => void
+  openFindBar: () => void
+  closeFindBar: () => void
+  findInPage: (text: string, options?: { forward?: boolean; findNext?: boolean }) => void
+  onFindBarFocus: (callback: () => void) => () => void
+  onNavStateUpdated: (callback: (state: NavState) => void) => () => void
+
+  tab1: {
+    getState: () => Promise<Tab1ScriptState>
+    setEnabled: (enabled: boolean) => Promise<Tab1ScriptState>
+    setAutoRefreshConfig: (patch: {
+      enabled?: boolean
+      minutes?: number
+    }) => Promise<Tab1ScriptState>
+    setRechargePushConfig: (patch: {
+      enabled?: boolean
+      baselineId?: string
+      pollSeconds?: number
+      successTitleTemplate?: string
+      successContentTemplate?: string
+      failTitleTemplate?: string
+      failContentTemplate?: string
+      pollNow?: boolean
+    }) => Promise<Tab1ScriptState>
+    setNewUserPushConfig: (patch: {
+      enabled?: boolean
+      scheduleTime?: string
+      title?: string
+      content?: string
+    }) => Promise<Tab1ScriptState>
+    runNewUserPush: (input?: {
+      title?: string
+      content?: string
+    }) => Promise<Tab1ScriptState>
+    setBatchUserPushConfig: (patch: {
+      recipients?: string
+      title?: string
+      content?: string
+    }) => Promise<Tab1ScriptState>
+    runBatchUserPush: (input?: {
+      recipients?: string
+      title?: string
+      content?: string
+    }) => Promise<Tab1ScriptState>
+    saveUserPushTasks: (tasks: Partial<Tab1UserPushTaskItem>[]) => Promise<Tab1ScriptState>
+    upsertUserPushTask: (task: Partial<Tab1UserPushTaskItem>) => Promise<Tab1ScriptState>
+    deleteUserPushTask: (taskId: string) => Promise<Tab1ScriptState>
+    runUserPushTask: (taskOrId: Partial<Tab1UserPushTaskItem> | string) => Promise<Tab1ScriptState>
+    setVideoPointConfig: (patch: Partial<Tab1VideoPointConfig>) => Promise<Tab1ScriptState>
+    runVideoPointBatch: (
+      configPatch?: Partial<Tab1VideoPointConfig> & { actionMode?: Tab1VideoPointActionMode }
+    ) => Promise<Tab1ScriptState>
+    stopVideoPointBatch: () => Promise<Tab1ScriptState>
+    runTaskNow: (mode: 'apply' | 'restore') => Promise<Tab1ScriptState>
+    clearLogs: () => Promise<Tab1ScriptState>
+    onStateUpdated: (callback: (state: Tab1ScriptState) => void) => () => void
+  }
+
+  tab2: {
+    getState: () => Promise<Tab2ScriptState>
+    setEnabled: (enabled: boolean) => Promise<Tab2ScriptState>
+    runNow: () => Promise<Tab2ScriptState>
+    testRequest: (input: {
+      method: 'GET' | 'POST'
+      url: string
+      paramsText?: string
+      dataText?: string
+      token?: string
+    }) => Promise<Tab2RequestResult>
+    extractToken: () => Promise<{ ok: boolean; token: string; message: string }>
+    decryptCaptured: (
+      rawResponseText: string,
+      status?: number
+    ) => Promise<{
+      ok: boolean
+      request_id?: string
+      method?: string
+      path?: string
+      decryptedData?: any
+      error?: string
+    }>
+    decryptCurl: (input: {
+      curlText: string
+      rawResponseText?: string
+      status?: number
+    }) => Promise<{
+      ok: boolean
+      meta?: {
+        method: string
+        url: string
+        pathname: string
+        version: number
+        key_id: string
+        session: string
+        request_id: string
+        token: string
+        keySource: string
+      }
+      decryptedRequest?: {
+        timestamp: number | null
+        content_type: string
+        query: string
+        queryParams: Record<string, any>
+        bodyRaw: string
+        body: any
+      } | null
+      decryptedResponse?: any
+      decryptedData?: any
+      responseMeta?: Record<string, any> | null
+      requestError?: string
+      responseError?: string
+      error?: string
+    }>
+    ppParseExcel: (input: {
+      fileName: string
+      base64Data: string
+    }) => Promise<{
+      ok: boolean
+      message: string
+      state: Tab2ScriptState
+    }>
+    ppPreviewFirst3: (input?: {
+      agentId?: number
+      token?: string
+    }) => Promise<Tab2ScriptState>
+    ppRunBatch: (input?: {
+      mode?: 'first3' | 'all'
+      agentId?: number
+      token?: string
+    }) => Promise<Tab2ScriptState>
+    ppStopBatch: () => Promise<Tab2ScriptState>
+    clearLogs: () => Promise<Tab2ScriptState>
+    onStateUpdated: (callback: (state: Tab2ScriptState) => void) => () => void
+  }
+
+  tab3: {
+    getState: () => Promise<Tab3CustomState>
+    saveNotes: (notes: string) => Promise<Tab3CustomState>
+    fetchPatronLogs: (config?: Partial<Tab3PatronQueryConfig>) => Promise<Tab3CustomState>
+    stopFetch: () => Promise<Tab3CustomState>
+    resetYesterday: () => Promise<Tab3CustomState>
+    analyzeReport: (input: {
+      targetDate: string
+      agentId?: string
+      lookupMissingUsers?: boolean
+    }) => Promise<Tab3CustomState>
+    stopAnalysis: () => Promise<Tab3CustomState>
+    clearAnalysisHistory: () => Promise<Tab3CustomState>
+    fetchDailyOpReport: (input: {
+      startDate: string
+      endDate: string
+    }) => Promise<Tab3CustomState>
+    updateDailyOpManual: (input: {
+      reportDate: string
+      adCost?: number | null
+      otherTrafficCost?: number | null
+      withdrawFee?: number | null
+    }) => Promise<Tab3CustomState>
+    onStateUpdated: (callback: (state: Tab3CustomState) => void) => () => void
+  }
+
+  tab4: {
+    getState: () => Promise<Tab4ScriptState>
+    setAutoRefreshConfig: (patch: {
+      enabled?: boolean
+      minutes?: number
+    }) => Promise<Tab4ScriptState>
+    fetchOddsList: (input: { gameType: string }) => Promise<{
+      ok: boolean
+      items: Tab4OddsItem[]
+      total: number
+      message: string
+      state: Tab4ScriptState
+    }>
+    parseImportExcel: (input: {
+      fileName: string
+      base64Data: string
+    }) => Promise<{
+      ok: boolean
+      importedCount: number
+      changedCount: number
+      message: string
+      state: Tab4ScriptState
+    }>
+    setOnlyUpdateChanged: (onlyUpdateChanged: boolean) => Promise<Tab4ScriptState>
+    runBatchUpdate: (input?: { onlyUpdateChanged?: boolean }) => Promise<Tab4ScriptState>
+    stopBatchUpdate: () => Promise<Tab4ScriptState>
+    clearLogs: () => Promise<Tab4ScriptState>
+    onStateUpdated: (callback: (state: Tab4ScriptState) => void) => () => void
+  }
+
+  tab7: {
+    getState: () => Promise<Tab7ScriptState>
+    setManualToken: (token: string) => Promise<Tab7ScriptState>
+    loadCatalog: () => Promise<Tab7ScriptState>
+    exportConfigs: (input: { lotteryCodes: string[] }) => Promise<{
+      ok: boolean
+      rows: Tab7ConfigRow[]
+      message: string
+    }>
+    parseImport: (input: { fileName: string; base64Data: string }) => Promise<{
+      ok: boolean
+      message: string
+      state: Tab7ScriptState
+    }>
+    runUpdate: () => Promise<Tab7ScriptState>
+    stopUpdate: () => Promise<Tab7ScriptState>
+    clearImport: () => Promise<Tab7ScriptState>
+    clearLogs: () => Promise<Tab7ScriptState>
+    onStateUpdated: (callback: (state: Tab7ScriptState) => void) => () => void
+  }
+
+  tab5: {
+    getState: () => Promise<Tab5WarehouseState>
+    setAutoSync: (enabled: boolean) => Promise<Tab5WarehouseState>
+    syncNow: () => Promise<Tab5WarehouseState>
+    resetBackfill: (source?: Tab5SyncSource) => Promise<Tab5WarehouseState>
+    clearTable: (source: Tab5SyncSource) => Promise<Tab5WarehouseState>
+    resyncSource: (
+      source: Tab5SyncSource,
+      resetBackfill?: boolean,
+      startDate?: string,
+      endDate?: string,
+      resumePending?: boolean
+    ) => Promise<Tab5WarehouseState>
+    stopSync: () => Promise<Tab5WarehouseState>
+    setRetentionDays: (days: number) => Promise<Tab5WarehouseState>
+    setDailyOpSyncTime: (timeStr: string) => Promise<Tab5WarehouseState>
+    syncDailyOpNow: (input?: { startDate?: string; endDate?: string }) => Promise<{
+      ok: boolean
+      count: number
+      startDate: string
+      endDate: string
+      error?: string
+      state: Tab5WarehouseState
+    }>
+    importUsersExcel: () => Promise<{
+      ok: boolean
+      canceled?: boolean
+      importedFiles: { fileName: string; rows: number }[]
+      totalImported: number
+      localTotalAfter: number
+      elapsedMs: number
+      error?: string
+    }>
+    checkMissing: (
+      source: Tab5SyncSource,
+      autoRepair?: boolean,
+      startDate?: string,
+      endDate?: string
+    ) => Promise<{
+      ok: boolean
+      source: Tab5SyncSource
+      remoteTotal: number
+      localBefore: number
+      localAfter: number
+      missingCount: number
+      repairedCount: number
+      localOnlyCount: number
+      scannedPages: number
+      totalPages: number
+      missingItems: {
+        key: string
+        account: string
+        amount: number
+        status: string
+        createTime: string
+        completeTime: string
+        page: number
+      }[]
+      error?: string
+    }>
+    resyncChannelStats: (startDate?: string, endDate?: string) => Promise<Tab5WarehouseState | null>
+    clearChannelStats: () => Promise<Tab5WarehouseState | null>
+    queryAnalytics: (input: {
+      menu: Tab5AnalyticsMenu
+      startDate?: string
+      endDate?: string
+      sortBy?: 'recharge' | 'withdraw' | 'net' | 'reward'
+      keyword?: string
+      source?: Tab5SyncSource
+      page?: number
+      pageSize?: number
+      filters?: Record<string, any>
+    }) => Promise<{
+      ok: boolean
+      menu: Tab5AnalyticsMenu
+      startDate: string
+      endDate: string
+      queryMs: number
+      data: any
+    }>
+    executeSql: (
+      sql: string,
+      maxRows?: number
+    ) => Promise<{
+      ok: boolean
+      columns: string[]
+      rows: Record<string, any>[]
+      rowCount: number
+      truncated: boolean
+      elapsedMs: number
+      error?: string
+    }>
+    aiGetConfig: () => Promise<Tab5AiPublicConfig>
+    /** apiKey / claudeApiKey 传空字符串保持原值，传 null 清除 */
+    aiSaveConfig: (patch: {
+      provider?: Tab5AiProvider
+      baseUrl?: string
+      model?: string
+      claudeModel?: string
+      extraNotes?: string
+      apiKey?: string | null
+      claudeApiKey?: string | null
+    }) => Promise<Tab5AiPublicConfig>
+    aiTest: () => Promise<{ ok: boolean; reply?: string; error?: string }>
+    aiStop: () => Promise<void>
+    aiShowExport: (filePath: string) => Promise<void>
+    aiChat: (input: {
+      messages: Tab5AiChatMessage[]
+      startDate: string
+      endDate: string
+      engine?: 'cloud' | 'local'
+    }) => Promise<{
+      ok: boolean
+      reply: string
+      steps: Tab5AiSqlStep[]
+      files: Tab5AiExportFile[]
+      usage: Tab5AiUsage
+      model: string
+      error?: string
+    }>
+    onAiStep: (callback: (step: Tab5AiSqlStep) => void) => () => void
+    localGetState: () => Promise<Tab5LocalAiState>
+    localSaveConfig: (patch: Partial<Tab5LocalAiConfig>) => Promise<Tab5LocalAiState>
+    localStart: () => Promise<Tab5LocalAiState>
+    localStop: () => Promise<Tab5LocalAiState>
+    localRestart: () => Promise<Tab5LocalAiState>
+    localTest: () => Promise<{ ok: boolean; reply?: string; error?: string; elapsedMs?: number }>
+    /** 返回选中的目录，取消时返回空字符串 */
+    localPickDir: () => Promise<string>
+    onLocalState: (callback: (state: Tab5LocalAiState) => void) => () => void
+    tgGetState: () => Promise<Tab5TgBotState | null>
+    /** token 传空字符串保持原值，传 null 清除 */
+    tgSaveConfig: (patch: { token?: string | null; enabled?: boolean }) => Promise<Tab5TgBotState | null>
+    tgSetUserStatus: (userId: number, status: Tab5TgUserStatus) => Promise<Tab5TgBotState | null>
+    tgAddUser: (userId: number, note?: string) => Promise<Tab5TgBotState | null>
+    tgDeleteUser: (userId: number) => Promise<Tab5TgBotState | null>
+    tgClearChat: (userId: number) => Promise<Tab5TgBotState | null>
+    tgStopUser: (userId: number) => Promise<void>
+    tgShowFile: (filePath: string) => Promise<void>
+    onTgState: (callback: (state: Tab5TgBotState) => void) => () => void
+    onStateUpdated: (callback: (state: Tab5WarehouseState) => void) => () => void
+    shareGetState: () => Promise<Tab5ShareServerState | null>
+    /** password 传空字符串表示重新随机生成 */
+    shareSaveConfig: (patch: { enabled?: boolean; port?: number; password?: string }) => Promise<Tab5ShareServerState | null>
+    onShareState: (callback: (state: Tab5ShareServerState) => void) => () => void
+  }
+
+  appUpdate: {
+    getState: () => Promise<AppUpdateState>
+    /** 检查更新；已下载完则弹窗询问是否重启安装 */
+    check: () => Promise<AppUpdateState>
+    onState: (callback: (state: AppUpdateState) => void) => () => void
+  }
+
+  tab6: {
+    getConfig: () => Promise<Tab6PublicConfig>
+    /** password 传空字符串保持原值 */
+    saveConfig: (patch: { serverUrl?: string; password?: string; siteId?: Tab1SiteId }) => Promise<Tab6PublicConfig>
+    getInfo: () => Promise<{ ok: true; sites: Tab5WarehouseState[] } | Tab6Error>
+    queryAnalytics: (input: {
+      menu: 'overview' | 'orders' | 'compare' | 'channels' | 'rewards'
+      startDate?: string
+      endDate?: string
+      keyword?: string
+      source?: Tab5SyncSource
+      page?: number
+      pageSize?: number
+      filters?: Record<string, any>
+    }) => Promise<{ ok: true; menu: string; startDate: string; endDate: string; queryMs: number; data: any } | Tab6Error>
+    getTab3Reports: () => Promise<({ ok: true } & Tab6ReportHistories) | Tab6Error>
+    /** 本机 Tab3 里报表一人工填写的列（窗口 6 当前站点，按日期），不回写对方电脑 */
+    getManualFields: () => Promise<Record<string, { adCost?: number | null; otherTrafficCost?: number | null; withdrawFee?: number | null }>>
+    /** 写进本机 Tab3，字段传 null 表示清空 */
+    updateManualFields: (
+      input: { reportDate: string } & { adCost?: number | null; otherTrafficCost?: number | null; withdrawFee?: number | null }
+    ) => Promise<Record<string, { adCost?: number | null; otherTrafficCost?: number | null; withdrawFee?: number | null }>>
+  }
+}
+
+declare global {
+  const __HIDDEN_TABS__: string[]
+  interface Window {
+    browserAPI: BrowserAPI
+  }
+}

@@ -1,0 +1,126 @@
+import type { DatabaseSync } from 'node:sqlite'
+import type { Tab5RewardRecord } from '../types'
+import { withTransaction } from '../transaction'
+
+/**
+ * 优惠明细 rewards：写入、按领取日计数（对账用）
+ */
+export class RewardRepository {
+  constructor(private readonly db: DatabaseSync) {}
+
+  /**
+   * 写入并返回统计：inserted 本地原来没有的新记录；changed 已存在但领取状态/领取时间/金额发生变化的记录；
+   * changedKeys 为这两类记录的主键
+   */
+  public upsert(records: Tab5RewardRecord[]): {
+    insertedOrUpdated: number
+    inserted: number
+    changed: number
+    changedKeys: Set<string>
+  } {
+    const changedKeys = new Set<string>()
+    if (records.length === 0) return { insertedOrUpdated: 0, inserted: 0, changed: 0, changedKeys }
+    const now = Date.now()
+    const findExisting = this.db.prepare(
+      `SELECT is_claimed, get_time, prize_amount FROM rewards WHERE record_key = ?`
+    )
+    let inserted = 0
+    let changed = 0
+    const stmt = this.db.prepare(`
+      INSERT INTO rewards (
+        record_key, user_id, user_account, task_type, task_son_type, task_name,
+        prize_amount, is_claimed, get_time, create_time, event_ts, event_date, currency, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(record_key) DO UPDATE SET
+        user_id = excluded.user_id,
+        user_account = excluded.user_account,
+        task_type = excluded.task_type,
+        task_son_type = excluded.task_son_type,
+        task_name = excluded.task_name,
+        prize_amount = excluded.prize_amount,
+        is_claimed = excluded.is_claimed,
+        get_time = excluded.get_time,
+        create_time = excluded.create_time,
+        event_ts = excluded.event_ts,
+        event_date = excluded.event_date,
+        currency = excluded.currency,
+        updated_at = excluded.updated_at
+    `)
+    withTransaction(this.db, () => {
+      for (const r of records) {
+        const old: any = findExisting.get(r.recordKey)
+        if (!old) {
+          inserted++
+          changedKeys.add(r.recordKey)
+        } else if (
+          Number(old.is_claimed) !== r.isClaimed ||
+          String(old.get_time) !== r.getTime ||
+          Number(old.prize_amount) !== r.prizeAmount
+        ) {
+          changed++
+          changedKeys.add(r.recordKey)
+        }
+        stmt.run(
+          r.recordKey,
+          r.userId,
+          r.userAccount,
+          r.taskType,
+          r.taskSonType,
+          r.taskName,
+          r.prizeAmount,
+          r.isClaimed,
+          r.getTime,
+          r.createTime,
+          r.eventTs,
+          r.eventDate,
+          r.currency,
+          now
+        )
+      }
+    })
+    return { insertedOrUpdated: records.length, inserted, changed, changedKeys }
+  }
+
+  /**
+   * rewards 按创建日期(event_date)统计本地条数（含未领取），与远端 timeType=2（按创建时间筛选）口径一致
+   */
+  public countByCreateDay(startDate: string, endDate: string): number {
+    const row: any = this.db
+      .prepare(`SELECT COUNT(*) AS c FROM rewards WHERE event_date >= ? AND event_date <= ?`)
+      .get(startDate, endDate)
+    return Number(row?.c ?? 0)
+  }
+
+  /**
+   * rewards 某个创建日期按大类 task_type 统计本地条数
+   */
+  public countByCreateDayTaskType(day: string): Map<number, number> {
+    const rows: any[] = this.db
+      .prepare(`SELECT task_type AS t, COUNT(*) AS c FROM rewards WHERE event_date = ? GROUP BY task_type`)
+      .all(day)
+    return new Map(rows.map((r) => [Number(r.t), Number(r.c ?? 0)]))
+  }
+
+  /**
+   * rewards 按领取日期(get_time)统计本地条数，与远端 timeType=1（按领取时间筛选）口径一致
+   */
+  public countByGetDay(startDate: string, endDate: string): number {
+    const row: any = this.db
+      .prepare(`SELECT COUNT(*) AS c FROM rewards WHERE get_time >= ? AND get_time <= ?`)
+      .get(`${startDate} 00:00:00`, `${endDate} 23:59:59`)
+    return Number(row?.c ?? 0)
+  }
+
+  /**
+   * rewards 某个领取日期按大类 task_type 统计本地条数
+   */
+  public countByGetDayTaskType(day: string): Map<number, number> {
+    const rows: any[] = this.db
+      .prepare(
+        `SELECT task_type AS t, COUNT(*) AS c FROM rewards
+         WHERE get_time >= ? AND get_time <= ? GROUP BY task_type`
+      )
+      .all(`${day} 00:00:00`, `${day} 23:59:59`)
+    return new Map(rows.map((r) => [Number(r.t), Number(r.c ?? 0)]))
+  }
+}

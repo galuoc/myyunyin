@@ -1,0 +1,276 @@
+import { ipcRenderer, contextBridge } from 'electron'
+
+contextBridge.exposeInMainWorld('browserAPI', {
+  // 1. 顶部标签与导航控制
+  getNavState: () => ipcRenderer.invoke('nav:get-state'),
+  getSite: () => ipcRenderer.invoke('site:get'),
+  switchSite: (siteId: '201' | '106') => ipcRenderer.invoke('site:switch', siteId),
+  switchTab: (tabId: 'tab1' | 'tab2' | 'tab3' | 'tab4' | 'tab5' | 'tab6' | 'tab7') =>
+    ipcRenderer.send('switch-tab', tabId),
+  setTabOrder: (tabOrder: Array<'tab1' | 'tab2' | 'tab3' | 'tab4' | 'tab5' | 'tab6' | 'tab7'>) =>
+    ipcRenderer.send('set-tab-order', tabOrder),
+  goBack: () => ipcRenderer.send('nav-back'),
+  goForward: () => ipcRenderer.send('nav-forward'),
+  reload: () => ipcRenderer.send('nav-reload'),
+  stop: () => ipcRenderer.send('nav-stop'),
+  goHome: () => ipcRenderer.send('nav-home'),
+  toggleDevTools: () => ipcRenderer.send('toggle-devtools'),
+  toggleAudioMute: () => ipcRenderer.send('toggle-audio-mute'),
+  toggleSidebar: () => ipcRenderer.send('toggle-sidebar'),
+  closeSidebar: () => ipcRenderer.send('close-sidebar'),
+  adjustZoom: (action: 'in' | 'out' | 'reset') => ipcRenderer.send('adjust-zoom', action),
+  openFindBar: () => ipcRenderer.send('open-find-bar'),
+  closeFindBar: () => ipcRenderer.send('close-find-bar'),
+  findInPage: (text: string, options?: { forward?: boolean; findNext?: boolean }) =>
+    ipcRenderer.send('find-in-page', text, options),
+  onFindBarFocus: (callback: () => void) => {
+    const listener = () => callback()
+    ipcRenderer.on('find-bar-focus', listener)
+    return () => ipcRenderer.off('find-bar-focus', listener)
+  },
+  onNavStateUpdated: (callback: (state: any) => void) => {
+    const listener = (_: any, state: any) => callback(state)
+    ipcRenderer.on('nav-state-updated', listener)
+    return () => ipcRenderer.off('nav-state-updated', listener)
+  },
+
+  // 2. 窗口 1 (tab1: 201后台管理) 专属脚本控制
+  tab1: {
+    getState: () => ipcRenderer.invoke('tab1:get-state'),
+    setEnabled: (enabled: boolean) => ipcRenderer.invoke('tab1:set-enabled', enabled),
+    setAutoRefreshConfig: (patch: any) => ipcRenderer.invoke('tab1:set-auto-refresh', patch),
+    setRechargePushConfig: (patch: any) => ipcRenderer.invoke('tab1:set-recharge-push', patch),
+    setNewUserPushConfig: (patch: any) => ipcRenderer.invoke('tab1:set-new-user-push-config', patch),
+    runNewUserPush: (input?: any) => ipcRenderer.invoke('tab1:run-new-user-push', input),
+    setBatchUserPushConfig: (patch: any) =>
+      ipcRenderer.invoke('tab1:set-batch-user-push-config', patch),
+    runBatchUserPush: (input?: any) => ipcRenderer.invoke('tab1:run-batch-user-push', input),
+    saveUserPushTasks: (tasks: any[]) => ipcRenderer.invoke('tab1:save-user-push-tasks', tasks),
+    upsertUserPushTask: (task: any) => ipcRenderer.invoke('tab1:upsert-user-push-task', task),
+    deleteUserPushTask: (taskId: string) =>
+      ipcRenderer.invoke('tab1:delete-user-push-task', taskId),
+    runUserPushTask: (taskOrId: any) => ipcRenderer.invoke('tab1:run-user-push-task', taskOrId),
+    setVideoPointConfig: (patch: any) => ipcRenderer.invoke('tab1:set-video-point-config', patch),
+    runVideoPointBatch: (configPatch?: any) =>
+      ipcRenderer.invoke('tab1:run-video-point-batch', configPatch),
+    stopVideoPointBatch: () => ipcRenderer.invoke('tab1:stop-video-point-batch'),
+    runTaskNow: (mode: 'apply' | 'restore') => ipcRenderer.invoke('tab1:run-now', mode),
+    clearLogs: () => ipcRenderer.invoke('tab1:clear-logs'),
+    onStateUpdated: (callback: (state: any) => void) => {
+      const listener = (_: any, state: any) => callback(state)
+      ipcRenderer.on('tab1:state-updated', listener)
+      return () => ipcRenderer.off('tab1:state-updated', listener)
+    },
+  },
+
+  // 3. 窗口 2 (tab2: 数据中心 https://zk.omgsoft.cc/) 专属脚本控制
+  tab2: {
+    getState: () => ipcRenderer.invoke('tab2:get-state'),
+    setEnabled: (enabled: boolean) => ipcRenderer.invoke('tab2:set-enabled', enabled),
+    runNow: () => ipcRenderer.invoke('tab2:run-now'),
+    testRequest: (input: {
+      method: 'GET' | 'POST'
+      url: string
+      paramsText?: string
+      dataText?: string
+      token?: string
+    }) => ipcRenderer.invoke('tab2:test-request', input),
+    extractToken: () => ipcRenderer.invoke('tab2:extract-token'),
+    decryptCaptured: (rawResponseText: string, status?: number) =>
+      ipcRenderer.invoke('tab2:decrypt-captured', rawResponseText, status),
+    decryptCurl: (input: { curlText: string; rawResponseText?: string; status?: number }) =>
+      ipcRenderer.invoke('tab2:decrypt-curl', input),
+    ppParseExcel: (input: { fileName: string; base64Data: string }) =>
+      ipcRenderer.invoke('tab2:pp-parse-excel', input),
+    ppPreviewFirst3: (input?: { agentId?: number; token?: string }) =>
+      ipcRenderer.invoke('tab2:pp-preview-first3', input),
+    ppRunBatch: (input?: { mode?: 'first3' | 'all'; agentId?: number; token?: string }) =>
+      ipcRenderer.invoke('tab2:pp-run-batch', input),
+    ppStopBatch: () => ipcRenderer.invoke('tab2:pp-stop-batch'),
+    clearLogs: () => ipcRenderer.invoke('tab2:clear-logs'),
+    onStateUpdated: (callback: (state: any) => void) => {
+      const listener = (_: any, state: any) => callback(state)
+      ipcRenderer.on('tab2:state-updated', listener)
+      return () => ipcRenderer.off('tab2:state-updated', listener)
+    },
+  },
+
+  // 4. 窗口 3 (tab3: 数据分析工作台) 专属控制
+  tab3: {
+    getState: () => ipcRenderer.invoke('tab3:get-state'),
+    saveNotes: (notes: string) => ipcRenderer.invoke('tab3:save-notes', notes),
+    fetchPatronLogs: (config?: any) => ipcRenderer.invoke('tab3:fetch-patron-logs', config),
+    stopFetch: () => ipcRenderer.invoke('tab3:stop-fetch'),
+    resetYesterday: () => ipcRenderer.invoke('tab3:reset-yesterday'),
+    analyzeReport: (input: { targetDate: string; agentId?: string; lookupMissingUsers?: boolean }) =>
+      ipcRenderer.invoke('tab3:analyze-report', input),
+    stopAnalysis: () => ipcRenderer.invoke('tab3:stop-analysis'),
+    clearAnalysisHistory: () => ipcRenderer.invoke('tab3:clear-analysis-history'),
+    fetchDailyOpReport: (input: { startDate: string; endDate: string }) =>
+      ipcRenderer.invoke('tab3:fetch-daily-op-report', input),
+    updateDailyOpManual: (input: {
+      reportDate: string
+      adCost?: number | null
+      otherTrafficCost?: number | null
+      withdrawFee?: number | null
+    }) => ipcRenderer.invoke('tab3:update-daily-op-manual', input),
+    onStateUpdated: (callback: (state: any) => void) => {
+      const listener = (_: any, state: any) => callback(state)
+      ipcRenderer.on('tab3:state-updated', listener)
+      return () => ipcRenderer.off('tab3:state-updated', listener)
+    },
+  },
+
+  // 5. 窗口 4 (tab4: 游戏中心赔率导出与批量修改) 专属控制
+  tab4: {
+    getState: () => ipcRenderer.invoke('tab4:get-state'),
+    setAutoRefreshConfig: (patch: any) => ipcRenderer.invoke('tab4:set-auto-refresh', patch),
+    fetchOddsList: (input: { gameType: string }) =>
+      ipcRenderer.invoke('tab4:fetch-odds-list', input),
+    parseImportExcel: (input: { fileName: string; base64Data: string }) =>
+      ipcRenderer.invoke('tab4:parse-import-excel', input),
+    setOnlyUpdateChanged: (onlyUpdateChanged: boolean) =>
+      ipcRenderer.invoke('tab4:set-only-update-changed', onlyUpdateChanged),
+    runBatchUpdate: (input?: { onlyUpdateChanged?: boolean }) =>
+      ipcRenderer.invoke('tab4:run-batch-update', input),
+    stopBatchUpdate: () => ipcRenderer.invoke('tab4:stop-batch-update'),
+    clearLogs: () => ipcRenderer.invoke('tab4:clear-logs'),
+    onStateUpdated: (callback: (state: any) => void) => {
+      const listener = (_: any, state: any) => callback(state)
+      ipcRenderer.on('tab4:state-updated', listener)
+      return () => ipcRenderer.off('tab4:state-updated', listener)
+    },
+  },
+
+  // 窗口 7 (tab7: PL 游戏配置 赔率 / 单项限红导出与批量修改) 专属控制
+  tab7: {
+    getState: () => ipcRenderer.invoke('tab7:get-state'),
+    setManualToken: (token: string) => ipcRenderer.invoke('tab7:set-manual-token', token),
+    loadCatalog: () => ipcRenderer.invoke('tab7:load-catalog'),
+    exportConfigs: (input: { lotteryCodes: string[] }) => ipcRenderer.invoke('tab7:export', input),
+    parseImport: (input: { fileName: string; base64Data: string }) =>
+      ipcRenderer.invoke('tab7:parse-import', input),
+    runUpdate: () => ipcRenderer.invoke('tab7:run-update'),
+    stopUpdate: () => ipcRenderer.invoke('tab7:stop-update'),
+    clearImport: () => ipcRenderer.invoke('tab7:clear-import'),
+    clearLogs: () => ipcRenderer.invoke('tab7:clear-logs'),
+    onStateUpdated: (callback: (state: any) => void) => {
+      const listener = (_: any, state: any) => callback(state)
+      ipcRenderer.on('tab7:state-updated', listener)
+      return () => ipcRenderer.off('tab7:state-updated', listener)
+    },
+  },
+
+  // 6. 窗口 5 (tab5: 数据仓库与分析) 专属控制
+  tab5: {
+    getState: () => ipcRenderer.invoke('tab5:get-state'),
+    setAutoSync: (enabled: boolean) => ipcRenderer.invoke('tab5:set-auto-sync', enabled),
+    syncNow: () => ipcRenderer.invoke('tab5:sync-now'),
+    resetBackfill: (source?: string) => ipcRenderer.invoke('tab5:reset-backfill', source),
+    clearTable: (source: string) => ipcRenderer.invoke('tab5:clear-table', source),
+    resyncSource: (
+      source: string,
+      resetBackfill = true,
+      startDate?: string,
+      endDate?: string,
+      resumePending = false
+    ) =>
+      ipcRenderer.invoke('tab5:resync-source', {
+        source,
+        resetBackfill,
+        startDate,
+        endDate,
+        resumePending,
+      }),
+    stopSync: () => ipcRenderer.invoke('tab5:stop-sync'),
+    setRetentionDays: (days: number) => ipcRenderer.invoke('tab5:set-retention-days', days),
+    setDailyOpSyncTime: (timeStr: string) =>
+      ipcRenderer.invoke('tab5:set-daily-op-sync-time', timeStr),
+    syncDailyOpNow: (input?: { startDate?: string; endDate?: string }) =>
+      ipcRenderer.invoke('tab5:sync-daily-op-now', input),
+    importUsersExcel: () => ipcRenderer.invoke('tab5:import-users-excel'),
+    checkMissing: (
+      source: string,
+      autoRepair = true,
+      startDate?: string,
+      endDate?: string
+    ) => ipcRenderer.invoke('tab5:check-missing', { source, autoRepair, startDate, endDate }),
+    queryAnalytics: (input: any) => ipcRenderer.invoke('tab5:query-analytics', input),
+    resyncChannelStats: (startDate?: string, endDate?: string) =>
+      ipcRenderer.invoke('tab5:resync-channel-stats', { startDate, endDate }),
+    clearChannelStats: () => ipcRenderer.invoke('tab5:clear-channel-stats'),
+    executeSql: (sql: string, maxRows = 1000) =>
+      ipcRenderer.invoke('tab5:execute-sql', { sql, maxRows }),
+    aiGetConfig: () => ipcRenderer.invoke('tab5:ai-get-config'),
+    aiSaveConfig: (patch: any) => ipcRenderer.invoke('tab5:ai-save-config', patch),
+    aiTest: () => ipcRenderer.invoke('tab5:ai-test'),
+    aiStop: () => ipcRenderer.invoke('tab5:ai-stop'),
+    aiShowExport: (filePath: string) => ipcRenderer.invoke('tab5:ai-show-export', filePath),
+    aiChat: (input: any) => ipcRenderer.invoke('tab5:ai-chat', input),
+    localGetState: () => ipcRenderer.invoke('tab5:local-get-state'),
+    localSaveConfig: (patch: any) => ipcRenderer.invoke('tab5:local-save-config', patch),
+    localStart: () => ipcRenderer.invoke('tab5:local-start'),
+    localStop: () => ipcRenderer.invoke('tab5:local-stop'),
+    localRestart: () => ipcRenderer.invoke('tab5:local-restart'),
+    localTest: () => ipcRenderer.invoke('tab5:local-test'),
+    localPickDir: () => ipcRenderer.invoke('tab5:local-pick-dir'),
+    onLocalState: (callback: (state: any) => void) => {
+      const listener = (_: any, state: any) => callback(state)
+      ipcRenderer.on('tab5:local-state', listener)
+      return () => ipcRenderer.off('tab5:local-state', listener)
+    },
+    tgGetState: () => ipcRenderer.invoke('tab5:tg-get-state'),
+    tgSaveConfig: (patch: any) => ipcRenderer.invoke('tab5:tg-save-config', patch),
+    tgSetUserStatus: (userId: number, status: string) =>
+      ipcRenderer.invoke('tab5:tg-set-user-status', { userId, status }),
+    tgAddUser: (userId: number, note?: string) => ipcRenderer.invoke('tab5:tg-add-user', { userId, note }),
+    tgDeleteUser: (userId: number) => ipcRenderer.invoke('tab5:tg-delete-user', userId),
+    tgClearChat: (userId: number) => ipcRenderer.invoke('tab5:tg-clear-chat', userId),
+    tgStopUser: (userId: number) => ipcRenderer.invoke('tab5:tg-stop-user', userId),
+    tgShowFile: (filePath: string) => ipcRenderer.invoke('tab5:tg-show-file', filePath),
+    onTgState: (callback: (state: any) => void) => {
+      const listener = (_: any, state: any) => callback(state)
+      ipcRenderer.on('tab5:tg-state', listener)
+      return () => ipcRenderer.off('tab5:tg-state', listener)
+    },
+    onAiStep: (callback: (step: any) => void) => {
+      const listener = (_: any, step: any) => callback(step)
+      ipcRenderer.on('tab5:ai-step', listener)
+      return () => ipcRenderer.off('tab5:ai-step', listener)
+    },
+    onStateUpdated: (callback: (state: any) => void) => {
+      const listener = (_: any, state: any) => callback(state)
+      ipcRenderer.on('tab5:state-updated', listener)
+      return () => ipcRenderer.off('tab5:state-updated', listener)
+    },
+    shareGetState: () => ipcRenderer.invoke('tab5:share-get-state'),
+    shareSaveConfig: (patch: any) => ipcRenderer.invoke('tab5:share-save-config', patch),
+    onShareState: (callback: (state: any) => void) => {
+      const listener = (_: any, state: any) => callback(state)
+      ipcRenderer.on('tab5:share-state', listener)
+      return () => ipcRenderer.off('tab5:share-state', listener)
+    },
+  },
+
+  // 应用自更新（右上角 UP 按钮）
+  appUpdate: {
+    getState: () => ipcRenderer.invoke('app-update:get-state'),
+    check: () => ipcRenderer.invoke('app-update:check'),
+    onState: (callback: (state: any) => void) => {
+      const listener = (_: any, state: any) => callback(state)
+      ipcRenderer.on('app-update:state', listener)
+      return () => ipcRenderer.off('app-update:state', listener)
+    },
+  },
+
+  // 7. 窗口 6 (tab6: 远程数据) 专属控制
+  tab6: {
+    getConfig: () => ipcRenderer.invoke('tab6:get-config'),
+    saveConfig: (patch: any) => ipcRenderer.invoke('tab6:save-config', patch),
+    getInfo: () => ipcRenderer.invoke('tab6:get-info'),
+    queryAnalytics: (input: any) => ipcRenderer.invoke('tab6:query-analytics', input),
+    getTab3Reports: () => ipcRenderer.invoke('tab6:get-tab3-reports'),
+    getManualFields: () => ipcRenderer.invoke('tab6:get-manual-fields'),
+    updateManualFields: (input: any) => ipcRenderer.invoke('tab6:update-manual-fields', input),
+  },
+})

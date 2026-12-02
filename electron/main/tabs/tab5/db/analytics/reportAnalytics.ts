@@ -1,0 +1,788 @@
+import type { DatabaseSync } from 'node:sqlite'
+import type { DailyOpReportRepository } from '../repositories/dailyOpReportRepository'
+import type { FirstDepositPatronSnapshotRepository } from '../repositories/firstDepositPatronSnapshotRepository'
+
+/**
+ * 四表汇总报表与首充养客分析（依赖日运营报表）
+ */
+export class ReportAnalytics {
+  constructor(
+    private readonly db: DatabaseSync,
+    private readonly dailyOp: DailyOpReportRepository,
+    private readonly patronSnapshots: FirstDepositPatronSnapshotRepository
+  ) {}
+
+  /**
+   * 从本地 SQLite 聚合出与 Tab 3「4-Tab 运营报表」同口径的日运营、数据分类、4大充值渠道数据，
+   * 用于在窗口 5 中与 Tab 3 缓存做逐日/逐项对账核验
+   */
+  public getFourTabLocalSummary(startDate: string, endDate: string) {
+    // 1. 每日注册人数 & 首充人数（按首充时间当天统计，与 Tab3 首充口径对齐）
+    const regRows: any[] = this.db
+      .prepare(
+        `SELECT register_date AS d, COUNT(*) AS registerCount
+         FROM users
+         WHERE register_date >= ? AND register_date <= ?
+         GROUP BY register_date`
+      )
+      .all(startDate, endDate)
+
+    const firstDepRows: any[] = this.db
+      .prepare(
+        `SELECT substr(first_recharge_time, 1, 10) AS d,
+                COUNT(*) AS firstDepositCount,
+                COALESCE(SUM(first_recharge_amount), 0) AS firstDepositAmount
+         FROM users
+         WHERE first_recharge_time != ''
+           AND substr(first_recharge_time, 1, 10) >= ?
+           AND substr(first_recharge_time, 1, 10) <= ?
+         GROUP BY substr(first_recharge_time, 1, 10)`
+      )
+      .all(startDate, endDate)
+
+    const rechargeDayRows: any[] = this.db
+      .prepare(
+        `SELECT event_date AS d,
+                COUNT(*) AS orderCount,
+                SUM(CASE WHEN is_success = 1 THEN 1 ELSE 0 END) AS successCount,
+                COUNT(DISTINCT CASE WHEN is_success = 1 THEN user_account END) AS depositUsers,
+                COALESCE(SUM(CASE WHEN is_success = 1 THEN actual_money ELSE 0 END), 0) AS totalDeposit
+         FROM recharges
+         WHERE event_date >= ? AND event_date <= ?
+         GROUP BY event_date`
+      )
+      .all(startDate, endDate)
+
+    const withdrawDayRows: any[] = this.db
+      .prepare(
+        `SELECT event_date AS d,
+                COUNT(*) AS orderCount,
+                SUM(CASE WHEN is_success = 1 THEN 1 ELSE 0 END) AS successCount,
+                COUNT(DISTINCT CASE WHEN is_success = 1 THEN user_account END) AS withdrawUsers,
+                COALESCE(SUM(CASE WHEN is_success = 1 THEN actual_money ELSE 0 END), 0) AS totalWithdraw
+         FROM withdraws
+         WHERE event_date >= ? AND event_date <= ?
+         GROUP BY event_date`
+      )
+      .all(startDate, endDate)
+
+    const opReportRows = this.dailyOp.getRange(startDate, endDate)
+    const opReportMap = new Map(opReportRows.map((r) => [r.reportDate, r]))
+
+    const dateSet = new Set<string>()
+    for (const r of regRows) if (r.d) dateSet.add(String(r.d))
+    for (const r of firstDepRows) if (r.d) dateSet.add(String(r.d))
+    for (const r of rechargeDayRows) if (r.d) dateSet.add(String(r.d))
+    for (const r of withdrawDayRows) if (r.d) dateSet.add(String(r.d))
+    for (const r of opReportRows) if (r.reportDate) dateSet.add(r.reportDate)
+
+    const regMap = new Map(regRows.map((r) => [String(r.d), r]))
+    const fdMap = new Map(firstDepRows.map((r) => [String(r.d), r]))
+    const rcMap = new Map(rechargeDayRows.map((r) => [String(r.d), r]))
+    const wdMap = new Map(withdrawDayRows.map((r) => [String(r.d), r]))
+
+    const dailyOps = Array.from(dateSet)
+      .sort((a, b) => b.localeCompare(a))
+      .map((d) => {
+        const totalDeposit = Number(Number(rcMap.get(d)?.totalDeposit ?? 0).toFixed(2))
+        const totalWithdraw = Number(Number(wdMap.get(d)?.totalWithdraw ?? 0).toFixed(2))
+        const diff = Number((totalDeposit - totalWithdraw).toFixed(2))
+        const op = opReportMap.get(d)
+        return {
+          reportDate: d,
+          registerCount: Number(regMap.get(d)?.registerCount ?? 0),
+          firstDepositCount: Number(fdMap.get(d)?.firstDepositCount ?? 0),
+          firstDepositAmount: Number(Number(fdMap.get(d)?.firstDepositAmount ?? 0).toFixed(2)),
+          depositUsers: Number(rcMap.get(d)?.depositUsers ?? 0),
+          depositOrders: Number(rcMap.get(d)?.successCount ?? 0),
+          totalDeposit,
+          withdrawUsers: Number(wdMap.get(d)?.withdrawUsers ?? 0),
+          withdrawOrders: Number(wdMap.get(d)?.successCount ?? 0),
+          totalWithdraw,
+          depositWithdrawDiff: diff,
+          surplusRate: totalDeposit > 0 ? diff / totalDeposit : 0,
+          hasDailyOpReport: Boolean(op),
+          currencyDesc: op?.currencyDesc || '印尼盾',
+          accountBalance: op?.accountBalance ?? 0,
+          balanceChange: op?.balanceChange ?? 0,
+          channelLinkUniqueIpCount: op?.channelUniqueIp ?? 0,
+          newAgents: op?.newAgents ?? 0,
+          bigPlayers: op?.bigPlayers ?? 0,
+          loginMembers: op?.loginMembers ?? 0,
+          transferDeposit: op?.transferDeposit ?? 0,
+          transferWithdraw: op?.transferWithdraw ?? 0,
+          manualAdd: op?.manualAdd ?? 0,
+          manualSub: op?.manualSub ?? 0,
+          gameBetMembers: op?.gameBetMembers ?? 0,
+          gameEffectiveBet: op?.gameEffectiveBet ?? 0,
+          gameKillRate: op?.gameKillRate || '0.00%',
+          gameProfitLoss: op?.gameProfitLoss ?? 0,
+          gameBetSettlementNo: op?.gameBetSettlementNo ?? 0,
+          gameCapital: op?.gameCapital ?? 0,
+          betToDepositRatio: op?.betToDepositRatio ?? 0,
+          commission: op?.commission ?? 0,
+          giftTotal: op?.giftTotal ?? 0,
+          activityRewards: op?.activityRewards ?? 0,
+          vipBackwater: op?.vipBackwater ?? 0,
+          vipRewards: op?.vipRewards ?? 0,
+          rechargeGift: op?.rechargeGift ?? 0,
+          firstRechargeAndRegisterUserCount: op?.firstRechargeAndRegisterCount ?? 0,
+          rawUpdateTime: op?.rawUpdateTime || '',
+        }
+      })
+
+    // 2. 数据分类（按日 + colKey 聚合，6-53/6-52 独立成键 653/652；参与人数与领取人数按 user_id 去重）
+    const rewardRows: any[] = this.db
+      .prepare(
+        `SELECT event_date AS d,
+                CASE
+                  WHEN task_type = 6 AND task_son_type = 53 THEN 653
+                  WHEN task_type = 6 AND task_son_type = 52 THEN 652
+                  ELSE task_type
+                END AS colKey,
+                COUNT(DISTINCT NULLIF(COALESCE(NULLIF(user_id, ''), user_account), '')) AS participantCount,
+                COUNT(DISTINCT CASE WHEN is_claimed = 1 THEN NULLIF(COALESCE(NULLIF(user_id, ''), user_account), '') END) AS claimedCount,
+                COALESCE(SUM(prize_amount), 0) AS prizeAmount
+         FROM rewards
+         WHERE event_date >= ? AND event_date <= ?
+         GROUP BY event_date, colKey`
+      )
+      .all(startDate, endDate)
+
+    const catByDate = new Map<
+      string,
+      Record<number, { prizeAmount: number; claimedCount: number; participantCount: number }>
+    >()
+    for (const r of rewardRows) {
+      const d = String(r.d || '')
+      if (!d) continue
+      if (!catByDate.has(d)) catByDate.set(d, {})
+      const bucket = catByDate.get(d)!
+      const colKey = Number(r.colKey ?? 0)
+      bucket[colKey] = {
+        prizeAmount: Number(Number(r.prizeAmount ?? 0).toFixed(2)),
+        claimedCount: Number(r.claimedCount ?? 0),
+        participantCount: Number(r.participantCount ?? 0),
+      }
+    }
+
+    // 合并本地 patrons 表的当日「手动开启 (op_type=1)」预设养客总额作为 taskType=15「养客」（人数按 userId 去重）
+    const patronDayRows: any[] = this.db
+      .prepare(
+        `SELECT event_date AS d,
+                COUNT(DISTINCT NULLIF(COALESCE(NULLIF(account3d_id, ''), NULLIF(user_id, ''), user_account), '')) AS cnt,
+                COALESCE(SUM(preset_amount), 0) AS presetTotal
+         FROM patrons
+         WHERE op_type = 1 AND event_date >= ? AND event_date <= ?
+         GROUP BY event_date`
+      )
+      .all(startDate, endDate)
+
+    for (const pr of patronDayRows) {
+      const d = String(pr.d || '')
+      if (!d) continue
+      if (!catByDate.has(d)) catByDate.set(d, {})
+      const bucket = catByDate.get(d)!
+      const cnt = Number(pr.cnt ?? 0)
+      bucket[15] = {
+        prizeAmount: Number(Number(pr.presetTotal ?? 0).toFixed(2)),
+        claimedCount: cnt,
+        participantCount: cnt,
+      }
+    }
+
+    const dataCategories = Array.from(catByDate.entries())
+      .sort((a, b) => b[0].localeCompare(a[0]))
+      .map(([reportDate, tasks]) => {
+        const totalAmount = Number(
+          Object.values(tasks)
+            .reduce((s, v) => s + v.prizeAmount, 0)
+            .toFixed(2)
+        )
+        return { reportDate, totalAmount, tasks }
+      })
+
+    // 3. 4 大充值渠道按日聚合（与 Tab3 报表四对齐）
+    const chRows: any[] = this.db
+      .prepare(
+        `SELECT event_date AS d,
+                tripartite_id AS tripartiteId,
+                channel_name AS channelName,
+                COUNT(*) AS orderCount,
+                COALESCE(SUM(order_money), 0) AS orderAmount,
+                SUM(CASE WHEN is_success = 1 THEN 1 ELSE 0 END) AS successCount,
+                COALESCE(SUM(CASE WHEN is_success = 1 THEN actual_money ELSE 0 END), 0) AS successAmount
+         FROM recharges
+         WHERE event_date >= ? AND event_date <= ?
+         GROUP BY event_date, tripartite_id, channel_name`
+      )
+      .all(startDate, endDate)
+
+    const DEFAULT_CHANNELS = [
+      { tripartiteId: '1000017', channelName: 'BANKPAY' },
+      { tripartiteId: '1000016', channelName: 'TARSPAY' },
+      { tripartiteId: '1000015', channelName: 'YPAY' },
+      { tripartiteId: '1000013', channelName: 'Cas9' },
+    ]
+    const chDates = new Set<string>()
+    for (const r of chRows) if (r.d) chDates.add(String(r.d))
+
+    const rechargeChannels = Array.from(chDates)
+      .sort((a, b) => b.localeCompare(a))
+      .map((reportDate) => {
+        const dayRows = chRows.filter((r) => String(r.d) === reportDate)
+        const channels = DEFAULT_CHANNELS.map((def) => {
+          const matched = dayRows.filter(
+            (r) =>
+              String(r.tripartiteId) === def.tripartiteId ||
+              String(r.channelName).toUpperCase() === def.channelName.toUpperCase()
+          )
+          const orderCount = matched.reduce((s, r) => s + Number(r.orderCount ?? 0), 0)
+          const orderAmount = Number(
+            matched.reduce((s, r) => s + Number(r.orderAmount ?? 0), 0).toFixed(2)
+          )
+          const successCount = matched.reduce((s, r) => s + Number(r.successCount ?? 0), 0)
+          const successAmount = Number(
+            matched.reduce((s, r) => s + Number(r.successAmount ?? 0), 0).toFixed(2)
+          )
+          return {
+            tripartiteId: def.tripartiteId,
+            channelName: def.channelName,
+            orderCount,
+            orderAmount,
+            successCount,
+            successAmount,
+            successRate: orderCount > 0 ? successCount / orderCount : 0,
+          }
+        })
+        return { reportDate, channels }
+      })
+
+    // 首充养客统计直接读每日快照（每天 12:00 后生成昨天的数据，之后不再变动）
+    const firstDepositPatron = this.patronSnapshots.getRange(startDate, endDate)
+
+    const newUserGiftCohort = this.getNewUserGiftCohort(startDate, endDate)
+
+    return { dailyOps, dataCategories, rechargeChannels, firstDepositPatron, newUserGiftCohort }
+  }
+
+  /**
+   * 新人赠送六存效果（按首存日期分组，实时计算，随用户后续充值持续变化）：
+   * - 新人赠送 = rewards 中「任务中心-新人福利充值」（task_type=9），每人最多 5 次，在触发它的那笔充值后约 1 秒生成；
+   *   并非每笔充值都触发（如金额不达标），所以「第 n 次赠送」不一定对应第 n 存
+   * - 只算首存当天发放（创建）的新人赠送，之后几天发的不计入领赠送人数和分阶段漏斗的赠送列
+   * - 统计对象 = 当天首存且当天至少触发过 1 次新人赠送的会员；第 n 存 = recharges 成功订单按时间排第 n 笔
+   * - 赠送结束后的效果：五存→六存转化；领满 5 次赠送后是否还有新的充值
+   */
+  public getNewUserGiftCohort(startDate: string, endDate: string) {
+    const MAX_STAGE = 6
+    const FULL_GIFT_TIMES = 5
+
+    const cohortUsers: any[] = this.db
+      .prepare(
+        `SELECT user_id, substr(first_recharge_time, 1, 10) AS d
+         FROM users
+         WHERE first_recharge_ts > 0 AND first_recharge_time != ''
+           AND substr(first_recharge_time, 1, 10) >= ? AND substr(first_recharge_time, 1, 10) <= ?`
+      )
+      .all(startDate, endDate)
+    const dateOf = new Map<string, string>()
+    for (const u of cohortUsers) if (u.user_id) dateOf.set(String(u.user_id), String(u.d))
+
+    // 赠送只取首存当天发放的；充值发生在首存当天及以后，按 event_date >= startDate 收窄扫描范围
+    const giftsByUser = new Map<string, { amount: number; claimed: boolean; ts: number }[]>()
+    const giftRows: any[] = this.db
+      .prepare(
+        `SELECT user_id, prize_amount, is_claimed, event_ts, event_date
+         FROM rewards
+         WHERE event_date >= ? AND event_date <= ? AND task_type = 9 AND task_name LIKE '%新人福利充值%'
+         ORDER BY event_ts ASC, record_key ASC`
+      )
+      .all(startDate, endDate)
+    for (const g of giftRows) {
+      const uid = String(g.user_id || '')
+      if (dateOf.get(uid) !== String(g.event_date)) continue
+      const arr = giftsByUser.get(uid) || []
+      arr.push({ amount: Number(g.prize_amount ?? 0), claimed: Number(g.is_claimed) === 1, ts: Number(g.event_ts ?? 0) })
+      giftsByUser.set(uid, arr)
+    }
+
+    const depsByUser = new Map<string, { amount: number; ts: number }[]>()
+    const depRows: any[] = this.db
+      .prepare(
+        `SELECT user_id, actual_money, event_ts
+         FROM recharges
+         WHERE event_date >= ? AND is_success = 1
+         ORDER BY event_ts ASC, order_key ASC`
+      )
+      .all(startDate)
+    for (const r of depRows) {
+      const uid = String(r.user_id || '')
+      if (!giftsByUser.has(uid)) continue
+      const arr = depsByUser.get(uid) || []
+      arr.push({ amount: Number(r.actual_money ?? 0), ts: Number(r.event_ts ?? 0) })
+      depsByUser.set(uid, arr)
+    }
+
+    const newStages = () =>
+      Array.from({ length: MAX_STAGE }, (_, i) => ({
+        stage: i + 1,
+        depositUsers: 0,
+        depositAmount: 0,
+        giftUsers: 0,
+        giftClaimedUsers: 0,
+        giftClaimedAmount: 0,
+      }))
+    const byDate = new Map<
+      string,
+      { firstDepositCount: number; giftUserCount: number; fullGiftUsers: number; fullGiftThenDepositUsers: number; stages: ReturnType<typeof newStages> }
+    >()
+    const bucket = (d: string) => {
+      let b = byDate.get(d)
+      if (!b) {
+        b = { firstDepositCount: 0, giftUserCount: 0, fullGiftUsers: 0, fullGiftThenDepositUsers: 0, stages: newStages() }
+        byDate.set(d, b)
+      }
+      return b
+    }
+
+    for (const [uid, d] of dateOf) {
+      const b = bucket(d)
+      b.firstDepositCount++
+      const gifts = giftsByUser.get(uid)
+      if (!gifts) continue
+      b.giftUserCount++
+      gifts.forEach((g, i) => {
+        const st = b.stages[Math.min(i, MAX_STAGE - 1)]
+        st.giftUsers++
+        if (g.claimed) {
+          st.giftClaimedUsers++
+          st.giftClaimedAmount += g.amount
+        }
+      })
+      const deps = depsByUser.get(uid) || []
+      deps.forEach((dp, i) => {
+        const st = b.stages[Math.min(i, MAX_STAGE - 1)]
+        if (i < MAX_STAGE) st.depositUsers++
+        st.depositAmount += dp.amount
+      })
+      if (gifts.length >= FULL_GIFT_TIMES) {
+        b.fullGiftUsers++
+        const lastGiftTs = gifts[FULL_GIFT_TIMES - 1].ts
+        if (deps.some((dp) => dp.ts > lastGiftTs)) b.fullGiftThenDepositUsers++
+      }
+    }
+
+    const today = new Date(Date.now() + 7 * 3600 * 1000).toISOString().slice(0, 10)
+    return Array.from(byDate.entries())
+      .sort((x, y) => y[0].localeCompare(x[0]))
+      .map(([d, b]) => {
+        const stages = b.stages.map((st) => ({
+          ...st,
+          depositAmount: Number(st.depositAmount.toFixed(2)),
+          giftClaimedAmount: Number(st.giftClaimedAmount.toFixed(2)),
+        }))
+        return {
+          targetDate: d,
+          daysSince: Math.max(0, Math.round((Date.parse(today) - Date.parse(d)) / 86400000)),
+          firstDepositCount: b.firstDepositCount,
+          giftUserCount: b.giftUserCount,
+          stages,
+          fullGiftUsers: b.fullGiftUsers,
+          fullGiftThenDepositUsers: b.fullGiftThenDepositUsers,
+          giftClaimedAmount: Number(stages.reduce((s, x) => s + x.giftClaimedAmount, 0).toFixed(2)),
+          totalDepositAmount: Number(stages.reduce((s, x) => s + x.depositAmount, 0).toFixed(2)),
+          // 六存及以上的充值
+          afterGiftDepositAmount: stages[MAX_STAGE - 1].depositAmount,
+        }
+      })
+  }
+
+  /**
+   * 新人赠送六存效果 - 某首存日的会员明细（点击「首存人数」查看）：
+   * 优惠发布 = 首存当天发放过「新人福利充值」赠送（与 getNewUserGiftCohort 口径一致）；存数 = 全部成功充值笔数
+   */
+  public getNewUserGiftCohortUsers(day: string) {
+    const users: any[] = this.db
+      .prepare(
+        `SELECT user_id, account, register_time, register_channel, first_recharge_time, first_recharge_amount
+         FROM users
+         WHERE first_recharge_ts > 0 AND substr(first_recharge_time, 1, 10) = ?
+         ORDER BY first_recharge_time ASC`
+      )
+      .all(day)
+    if (users.length === 0) return []
+    const ids = new Set(users.map((u) => String(u.user_id)))
+
+    // 按时间排序，第 n 条即「第 n 次赠送」（与分阶段漏斗同口径）
+    const gifts = new Map<string, { count: number; claimedCount: number; claimedAmount: number; claims: boolean[] }>()
+    const giftRows: any[] = this.db
+      .prepare(
+        `SELECT user_id, prize_amount, is_claimed FROM rewards
+         WHERE event_date = ? AND task_type = 9 AND task_name LIKE '%新人福利充值%'
+         ORDER BY event_ts ASC, record_key ASC`
+      )
+      .all(day)
+    for (const g of giftRows) {
+      const uid = String(g.user_id || '')
+      if (!ids.has(uid)) continue
+      const it = gifts.get(uid) || { count: 0, claimedCount: 0, claimedAmount: 0, claims: [] }
+      it.count++
+      it.claims.push(Number(g.is_claimed) === 1)
+      if (Number(g.is_claimed) === 1) {
+        it.claimedCount++
+        it.claimedAmount += Number(g.prize_amount ?? 0)
+      }
+      gifts.set(uid, it)
+    }
+
+    const deps = new Map<string, { count: number; amount: number; lastTime: string }>()
+    const depRows: any[] = this.db
+      .prepare(
+        `SELECT user_id, actual_money, create_time FROM recharges
+         WHERE event_date >= ? AND is_success = 1
+         ORDER BY event_ts ASC`
+      )
+      .all(day)
+    for (const r of depRows) {
+      const uid = String(r.user_id || '')
+      if (!ids.has(uid)) continue
+      const it = deps.get(uid) || { count: 0, amount: 0, lastTime: '' }
+      it.count++
+      it.amount += Number(r.actual_money ?? 0)
+      it.lastTime = String(r.create_time || '')
+      deps.set(uid, it)
+    }
+
+    return users.map((u) => {
+      const uid = String(u.user_id)
+      const g = gifts.get(uid)
+      const d = deps.get(uid)
+      return {
+        userId: uid,
+        account: String(u.account || ''),
+        registerTime: String(u.register_time || ''),
+        registerChannel: String(u.register_channel || ''),
+        firstRechargeTime: String(u.first_recharge_time || ''),
+        firstRechargeAmount: Number(u.first_recharge_amount ?? 0),
+        giftCount: g?.count ?? 0,
+        giftClaimedCount: g?.claimedCount ?? 0,
+        giftClaimedAmount: Number((g?.claimedAmount ?? 0).toFixed(2)),
+        // 第 1、2、3… 次赠送是否已领
+        giftClaims: g?.claims ?? [],
+        // 与 getNewUserGiftCohort 同口径：本地成功充值笔数（缺充值记录时为 0）
+        depositCount: d?.count ?? 0,
+        totalDeposit: Number((d?.amount ?? 0).toFixed(2)),
+        lastDepositTime: d?.lastTime || '',
+      }
+    })
+  }
+
+  /**
+   * 为 [startDate, upToDate] 内还没有快照的日期生成首充养客统计快照，已有快照的日期不重算、不覆盖。
+   * 各日期的指标互相独立，按区间一次计算后只取缺失日期写入。返回新写入的日期
+   */
+  public ensureFirstDepositPatronSnapshots(startDate: string, upToDate: string): string[] {
+    if (startDate > upToDate) return []
+    const existing = this.patronSnapshots.getDates(startDate, upToDate)
+    const missing: string[] = []
+    for (let d = startDate; d <= upToDate; d = nextDate(d)) {
+      if (!existing.has(d)) missing.push(d)
+    }
+    if (missing.length === 0) return []
+    const missingSet = new Set(missing)
+    const items = this.getFirstDepositPatronAnalysis(missing[0], upToDate).filter((it) =>
+      missingSet.has(it.targetDate)
+    )
+    this.patronSnapshots.insertMissing(items)
+    return items.map((it) => it.targetDate)
+  }
+
+  /**
+   * 纯本地 SQLite 计算「首充养客统计分析」（与 Tab3 FirstDepositPatronCard 同口径，毫秒级响应，无需远程拉取）：
+   * - 首充人数/首充名单：users 表（first_recharge_time 当日，全渠道）
+   * - 养客记录：patrons 表（UTC+7 event_date 当日，按 save_ts 排序）；进养客表的人数即养客人数。
+   *   手动开启金额：当日首充会员同 ID 第 1 次计首存养客、第 2+ 次计二存养客；不在当日首充会员里的直接计二存养客
+   * - 二存后首提明细：recharges + withdraws 本地成功流水直接比对时间
+   * - 盈利表：充值来自 recharges、有效投注来自 daily_op_reports、活动彩金来自 rewards（已排除测试层级）
+   */
+  public getFirstDepositPatronAnalysis(startDate: string, endDate: string) {
+    // 1. 拉取区间内每日首充会员
+    const firstDepUsers: any[] = this.db
+      .prepare(
+        `SELECT user_id, account, channel_source, register_channel, register_source,
+                register_time, first_recharge_time, first_recharge_amount,
+                recharge_count, withdraw_count, total_recharge, total_withdraw,
+                net_diff, balance, last_login_time,
+                substr(first_recharge_time, 1, 10) AS fd_date
+         FROM users
+         WHERE first_recharge_time != ''
+           AND substr(first_recharge_time, 1, 10) >= ?
+           AND substr(first_recharge_time, 1, 10) <= ?`
+      )
+      .all(startDate, endDate)
+
+    // 2. 拉取区间内养客记录（按 save_ts 升序）
+    const patronRows: any[] = this.db
+      .prepare(
+        `SELECT record_key, account3d_id, user_account, op_type, patron_type, patron_type_text,
+                preset_amount, gift_amount, save_ts, event_date, save_time
+         FROM patrons
+         WHERE event_date >= ? AND event_date <= ?
+         ORDER BY save_ts ASC, record_key ASC`
+      )
+      .all(startDate, endDate)
+
+    // 3. 拉取区间内每日充值成功总额、活动彩金总额（已排除测试层级）、有效投注
+    const depDayRows: any[] = this.db
+      .prepare(
+        `SELECT event_date AS d,
+                COALESCE(SUM(CASE WHEN is_success = 1 THEN actual_money ELSE 0 END), 0) AS totalDeposit
+         FROM recharges
+         WHERE event_date >= ? AND event_date <= ?
+         GROUP BY event_date`
+      )
+      .all(startDate, endDate)
+
+    const rewardDayRows: any[] = this.db
+      .prepare(
+        `SELECT event_date AS d, COALESCE(SUM(prize_amount), 0) AS totalPrize
+         FROM rewards
+         WHERE event_date >= ? AND event_date <= ?
+         GROUP BY event_date`
+      )
+      .all(startDate, endDate)
+
+    const opDayRows = this.dailyOp.getRange(startDate, endDate)
+
+    const depMap = new Map(depDayRows.map((r) => [String(r.d), Number(r.totalDeposit ?? 0)]))
+    const rwMap = new Map(rewardDayRows.map((r) => [String(r.d), Number(r.totalPrize ?? 0)]))
+    const opMap = new Map(opDayRows.map((r) => [r.reportDate, r]))
+
+    const usersByDate = new Map<string, any[]>()
+    for (const u of firstDepUsers) {
+      const d = String(u.fd_date || '')
+      if (!d) continue
+      const arr = usersByDate.get(d) || []
+      arr.push(u)
+      usersByDate.set(d, arr)
+    }
+
+    const patronsByDate = new Map<string, any[]>()
+    for (const p of patronRows) {
+      const d = String(p.event_date || '')
+      if (!d) continue
+      const arr = patronsByDate.get(d) || []
+      arr.push(p)
+      patronsByDate.set(d, arr)
+    }
+
+    const dateSet = new Set<string>()
+    for (const d of usersByDate.keys()) dateSet.add(d)
+    for (const d of patronsByDate.keys()) dateSet.add(d)
+    for (const d of depMap.keys()) dateSet.add(d)
+
+    const recStmt = this.db.prepare(
+      `SELECT actual_money, complete_time, create_time, event_ts
+       FROM recharges
+       WHERE is_success = 1 AND (user_account = ? OR (user_id != '' AND user_id = ?))
+       ORDER BY event_ts ASC
+       LIMIT 3`
+    )
+    const wdStmt = this.db.prepare(
+      `SELECT actual_money, complete_time, create_time, event_ts
+       FROM withdraws
+       WHERE is_success = 1 AND (user_account = ? OR (user_id != '' AND user_id = ?))
+       ORDER BY event_ts ASC
+       LIMIT 1`
+    )
+
+    const results: any[] = []
+    for (const targetDate of Array.from(dateSet).sort((a, b) => b.localeCompare(a))) {
+      const dayUsers = usersByDate.get(targetDate) || []
+      const dayPatrons = patronsByDate.get(targetDate) || []
+      const firstDepositCount = dayUsers.length
+
+      const firstDepositUserIds = new Set(dayUsers.map((u) => String(u.user_id || '').trim()))
+
+      // 养客索引（account3d_id -> 优先 op_type=1）
+      const patronUserMap = new Map<string, any>()
+      for (const p of dayPatrons) {
+        const uid = String(p.account3d_id || '').trim()
+        if (!uid) continue
+        const prev = patronUserMap.get(uid)
+        if (!prev || (Number(prev.op_type) !== 1 && Number(p.op_type) === 1)) {
+          patronUserMap.set(uid, p)
+        }
+      }
+
+      // 手动开启 (op_type=1) 汇总：当日首充会员同 ID 第 1 次计首存养客，第 2+ 次及非当日首充会员计二存养客
+      let presetGiftAmountTotal = 0
+      let secondDepositPatronAmountTotal = 0
+      const manualOpenCountByUser = new Map<string, number>()
+      for (const p of dayPatrons) {
+        if (Number(p.op_type) !== 1) continue
+        const uid = String(p.account3d_id || '').trim()
+        const preset = Number(p.preset_amount ?? 0)
+        if (!uid || !firstDepositUserIds.has(uid)) {
+          secondDepositPatronAmountTotal += preset
+          continue
+        }
+        const occ = (manualOpenCountByUser.get(uid) || 0) + 1
+        manualOpenCountByUser.set(uid, occ)
+        if (occ === 1) presetGiftAmountTotal += preset
+        else secondDepositPatronAmountTotal += preset
+      }
+
+      const matchedUsers: { user: any; patron: any }[] = []
+      const unmatchedFirstDepositUsers: any[] = []
+
+      for (const u of dayUsers) {
+        const uid = String(u.user_id || '').trim()
+        const patron = patronUserMap.get(uid)
+        if (patron) {
+          matchedUsers.push({ user: u, patron })
+        } else {
+          unmatchedFirstDepositUsers.push({
+            seq: unmatchedFirstDepositUsers.length + 1,
+            userId: uid,
+            account: String(u.account || '-'),
+            registerSource: String(u.channel_source || u.register_source || '-'),
+            registerChannelName: String(u.register_channel || u.channel_source || '-'),
+            userTierName: '-',
+            regTime: String(u.register_time || '-'),
+            firstRechargeTime: String(u.first_recharge_time || '-'),
+            firstRechargeMoney: Number(u.first_recharge_amount ?? 0).toFixed(2),
+            rechargeTimes: Number(u.recharge_count ?? 0),
+            withdrawTimes: Number(u.withdraw_count ?? 0),
+            totalRecharge: Number(u.total_recharge ?? 0).toFixed(2),
+            totalWithdraw: Number(u.total_withdraw ?? 0).toFixed(2),
+            totalRechargeSubWithdraw: Number(u.net_diff ?? 0).toFixed(2),
+            totalBet: '0.00',
+            totalBalance: Number(u.balance ?? 0).toFixed(2),
+            lastActiveTime: String(u.last_login_time || '-'),
+          })
+        }
+      }
+
+      const patronMatchedCount = matchedUsers.length
+      let withdrawCount = 0
+      let withdrawRedepositCount = 0
+      let deposit2Count = 0
+      let deposit3Count = 0
+      const deposit2ThenWithdrawUsers: any[] = []
+
+      for (const { user: u, patron } of matchedUsers) {
+        const rc = Number(u.recharge_count ?? 0)
+        const wc = Number(u.withdraw_count ?? 0)
+        if (wc >= 1) withdrawCount++
+        if (wc >= 1 && rc >= 2) withdrawRedepositCount++
+        if (rc >= 2) deposit2Count++
+        if (rc >= 3) deposit3Count++
+
+        if (rc >= 2 && wc >= 1) {
+          const acct = String(u.account || '')
+          const uid = String(u.user_id || '')
+          const recs: any[] = recStmt.all(acct, uid)
+          const firstWd: any = wdStmt.get(acct, uid)
+          if (recs.length >= 2 && firstWd) {
+            const secondRec = recs[1]
+            const secTs = Number(secondRec.event_ts ?? 0)
+            const wdTs = Number(firstWd.event_ts ?? 0)
+            if (secTs > 0 && wdTs >= secTs) {
+              deposit2ThenWithdrawUsers.push({
+                seq: deposit2ThenWithdrawUsers.length + 1,
+                userId: uid,
+                account: acct,
+                channelSource: String(u.register_channel || u.channel_source || '-'),
+                regTime: String(u.register_time || '-'),
+                firstRechargeTime: String(u.first_recharge_time || '-'),
+                firstRechargeMoney: Number(u.first_recharge_amount ?? 0).toFixed(2),
+                secondRechargeTime: String(secondRec.complete_time || secondRec.create_time || '-'),
+                secondRechargeMoney: Number(secondRec.actual_money ?? 0).toFixed(2),
+                firstWithdrawTime: String(firstWd.complete_time || firstWd.create_time || '-'),
+                firstWithdrawMoney: Number(firstWd.actual_money ?? 0).toFixed(2),
+                rechargeTimes: rc,
+                withdrawTimes: wc,
+                totalRecharge: Number(u.total_recharge ?? 0).toFixed(2),
+                totalWithdraw: Number(u.total_withdraw ?? 0).toFixed(2),
+                patronSpeed: String(patron.patron_type_text || '-'),
+              })
+            }
+          }
+        }
+      }
+
+      const d2wCount = deposit2ThenWithdrawUsers.length
+      const d2wRatio =
+        firstDepositCount > 0 ? Number((d2wCount / firstDepositCount).toFixed(4)) : 0
+
+      const metrics = {
+        withdrawCount,
+        withdrawRatio:
+          patronMatchedCount > 0 ? Number((withdrawCount / patronMatchedCount).toFixed(4)) : 0,
+        withdrawRedepositCount,
+        withdrawRedepositRatio:
+          withdrawCount > 0 ? Number((withdrawRedepositCount / withdrawCount).toFixed(4)) : 0,
+        deposit2Count,
+        deposit2Ratio:
+          patronMatchedCount > 0 ? Number((deposit2Count / patronMatchedCount).toFixed(4)) : 0,
+        deposit2ThenFirstWithdrawCount: d2wCount,
+        deposit2ThenFirstWithdrawRatio: d2wRatio,
+        deposit3Count,
+        deposit3Ratio:
+          patronMatchedCount > 0 ? Number((deposit3Count / patronMatchedCount).toFixed(4)) : 0,
+      }
+
+      const totalDepositAmount = Number((depMap.get(targetDate) ?? 0).toFixed(2))
+      const opRow = opMap.get(targetDate)
+      const totalBetAmount = Number((opRow?.gameEffectiveBet ?? 0).toFixed(2))
+      // 活动彩金优先使用「日运营报表 gift_total − 测试层级彩金 test_gift_total」，缺失日运营报表时回退本地 rewards
+      const activityPrizeAmount = opRow
+        ? Math.max(0, Number((opRow.giftTotal - Number(opRow.testGiftTotal ?? 0)).toFixed(2)))
+        : Number((rwMap.get(targetDate) ?? 0).toFixed(2))
+      const patronQuotaAmount = Number(
+        (presetGiftAmountTotal + secondDepositPatronAmountTotal).toFixed(2)
+      )
+      const turnoverMultiple = totalDepositAmount > 0 ? totalBetAmount / totalDepositAmount : 0
+      const gameProfitAmount = Number((totalBetAmount * 0.04).toFixed(2))
+      const actualProfitAmount = Number(
+        (gameProfitAmount - activityPrizeAmount - patronQuotaAmount).toFixed(2)
+      )
+      const profitRate = totalDepositAmount > 0 ? actualProfitAmount / totalDepositAmount : 0
+
+      results.push({
+        targetDate,
+        firstDepositCount,
+        registerTotalCount: firstDepositCount,
+        patronManualOpenCount: patronMatchedCount,
+        patronTotalCount: patronUserMap.size,
+        presetGiftAmountTotal: Number(presetGiftAmountTotal.toFixed(2)),
+        secondDepositPatronAmountTotal: Number(secondDepositPatronAmountTotal.toFixed(2)),
+        deposit2ThenFirstWithdrawCount: d2wCount,
+        deposit2ThenFirstWithdrawRatio: d2wRatio,
+        byRegisterOnly: metrics,
+        profitSummary: {
+          targetDate,
+          totalDepositAmount,
+          totalBetAmount,
+          turnoverMultiple: Number(turnoverMultiple.toFixed(2)),
+          activityPrizeAmount,
+          patronQuotaAmount,
+          secondPatronQuotaAmount: Number(secondDepositPatronAmountTotal.toFixed(2)),
+          gameProfitAmount,
+          actualProfitAmount,
+          profitRate,
+        },
+        deposit2ThenWithdrawUsers,
+        unmatchedFirstDepositUsers,
+      })
+    }
+
+    return results
+  }
+}
+
+function nextDate(dateStr: string): string {
+  return new Date(Date.parse(`${dateStr}T00:00:00Z`) + 86400 * 1000).toISOString().slice(0, 10)
+}

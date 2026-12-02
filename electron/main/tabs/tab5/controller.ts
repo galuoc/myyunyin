@@ -1,0 +1,3217 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { app, dialog, session, type WebContentsView } from 'electron'
+import { readConfig, writeConfig, type Tab5SitePersistedConfig } from '../../core/configStore'
+import { PARTITION_NAME } from '../../core/cookieStore'
+import { getTab1SiteProfile, type Tab1SiteId, type Tab1SiteProfile } from '../tab1/config'
+import { executeTab2EncryptedRequest } from '../tab2/transportCrypto'
+import {
+  TAB5_BACKFILL_PAGES_PER_TICK,
+  TAB5_DEFAULT_SYNC_WINDOW_DAYS,
+  TAB5_PAGE_DELAY_MS,
+  TAB5_PATRON_DEFAULT_AGENT_ID,
+  TAB5_RETENTION_DAYS,
+  TAB5_SOURCE_CONCURRENCY,
+  TAB5_SYNC_INTERVAL_MS,
+  TAB5_SYNC_SOURCES,
+  type Tab5SyncSource,
+} from './config'
+import {
+  Tab5Database,
+  type Tab5DailyOpReportRecord,
+  type Tab5PatronRecord,
+  type Tab5RechargeRecord,
+  type Tab5ResyncTask,
+  type Tab5RewardRecord,
+  type Tab5SyncStateRow,
+  type Tab5UserRecord,
+  type Tab5WithdrawRecord,
+} from './database'
+import { streamParseUserReportExcel } from './userExcelImporter'
+import type { Tab5AiContext } from './aiAnalyst'
+
+export interface Tab5SyncLogItem {
+  timeText: string
+  ok: boolean
+  message: string
+}
+
+export interface Tab5SiteSyncSummary {
+  siteId: Tab1SiteId
+  shortLabel: string
+  isAutoSyncEnabled: boolean
+  isSyncing: boolean
+  lastSyncTimeText: string
+  totalRows: number
+}
+
+export interface Tab5StatePayload {
+  siteId: Tab1SiteId
+  siteLabel: string
+  agentId: number
+  otherSiteSummary?: Tab5SiteSyncSummary
+  isAutoSyncEnabled: boolean
+  isSyncing: boolean
+  resyncingSource: Tab5SyncSource | ''
+  statusText: string
+  lastSyncTimeText: string
+  nextSyncAt: number
+  retentionDays: number
+  windowStartDate: string
+  windowEndDate: string
+  dbPath: string
+  dbSizeBytes: number
+  tableCounts: Record<Tab5SyncSource, number>
+  // 同步窗口内的本地条数（口径与远端 totalRemote 一致，用于判断数据是否缺漏）
+  windowCounts: Record<Tab5SyncSource, number>
+  dailyOpCount: number
+  // 渠道统计 channel_stats：按天同步，没有远端总数，用本地覆盖的日期范围与缺失天数判断完整性
+  channelStats: {
+    count: number
+    dayCount: number
+    minDate: string
+    maxDate: string
+    missingDays: number
+    isSyncing: boolean
+    lastSyncText: string
+    lastError: string
+  }
+  dailyOpSyncTime: string
+  dailyOpLastSyncText: string
+  isSyncingDailyOp: boolean
+  syncStates: Record<Tab5SyncSource, Tab5SyncStateRow>
+  // 未完成的按日期段重同步（停止/报错/关闭应用时保留）
+  pendingResyncs: Partial<Record<Tab5SyncSource, Tab5ResyncTask>>
+  logs: Tab5SyncLogItem[]
+}
+
+// rewards 对账 / 重同步按「天 × 大类 taskType」分桶拉取（单天总数会超过接口 offset 上限）
+const REWARD_SPLIT_TYPES = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+// 增量翻页判断：当前页最后 N 条都已入库（优惠明细还要求状态无变化）即认为已追平，不再翻下一页
+const INCREMENTAL_TAIL_ROWS = 20
+// /rewardRecord/list 后端 offset 硬上限：offset >= 10000 时始终返回 offset=10000 那一页，单次查询最多只能翻到 10000 条
+const REWARD_OFFSET_CAP = 10000
+
+// 渠道统计（/register/channel/static/list）：单页上限，一天的渠道数远小于它，一次拿完
+const CHANNEL_STATS_PAGE_SIZE = 500
+// 后台约 00:24 (UTC+7) 生成前一天的最终数据，过了这个时间再刷新最近几天
+const CHANNEL_STATS_REFRESH_TIME = '00:40'
+const CHANNEL_STATS_REFRESH_DAYS = 3
+// 首次补拉的历史天数，以及每轮最多补几天（避免拖慢同步周期）
+const CHANNEL_STATS_BACKFILL_DAYS = 150
+const CHANNEL_STATS_BACKFILL_PER_CYCLE = 30
+
+// 首充养客统计快照生成时间 (UTC+7)：过了这个时间才生成昨天的快照
+const PATRON_SNAPSHOT_TIME = '12:00'
+// 首充养客统计快照从这一天开始记录（2026-11-30 12:00 生成第一份），更早的日期不补
+const PATRON_SNAPSHOT_START_DATE = '2026-11-29'
+
+function getUtc7HHMM(): string {
+  const d = new Date(Date.now() + 7 * 3600 * 1000)
+  const hh = String(d.getUTCHours()).padStart(2, '0')
+  const mm = String(d.getUTCMinutes()).padStart(2, '0')
+  return `${hh}:${mm}`
+}
+
+function getUtc7DateString(offsetDays = 0): string {
+  const utc7Ms = Date.now() + 7 * 3600 * 1000 + offsetDays * 86400 * 1000
+  const d = new Date(utc7Ms)
+  const yyyy = d.getUTCFullYear()
+  const mm = String(d.getUTCMonth() + 1).padStart(2, '0')
+  const dd = String(d.getUTCDate()).padStart(2, '0')
+  return `${yyyy}-${mm}-${dd}`
+}
+
+function addDaysToDate(dateStr: string, deltaDays: number): string {
+  const ms = Date.parse(`${dateStr}T00:00:00Z`)
+  if (!Number.isFinite(ms)) return dateStr
+  const d = new Date(ms + deltaDays * 86400 * 1000)
+  const yyyy = d.getUTCFullYear()
+  const mm = String(d.getUTCMonth() + 1).padStart(2, '0')
+  const dd = String(d.getUTCDate()).padStart(2, '0')
+  return `${yyyy}-${mm}-${dd}`
+}
+
+function formatNowTimeText(): string {
+  const now = new Date()
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`
+}
+
+function parseMoney(val: any, decimals = 2): number {
+  if (val === null || val === undefined || val === '') return 0
+  if (typeof val === 'number') return Number.isFinite(val) ? Number(val.toFixed(decimals)) : 0
+  const cleaned = String(val).replace(/[,%\s]/g, '')
+  const n = Number(cleaned)
+  return Number.isFinite(n) ? Number(n.toFixed(decimals)) : 0
+}
+
+function parseTimestampMs(raw: any): number {
+  if (raw === null || raw === undefined || raw === '') return 0
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    if (raw > 1e12) return Math.floor(raw)
+    if (raw > 1e9) return Math.floor(raw * 1000)
+    return 0
+  }
+  const str = String(raw).trim()
+  if (!str) return 0
+  if (/^\d{13}$/.test(str)) return Number(str)
+  if (/^\d{10}$/.test(str)) return Number(str) * 1000
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(str)) {
+    const parsed = Date.parse(str.slice(0, 19).replace(' ', 'T') + '+07:00')
+    if (Number.isFinite(parsed)) return parsed
+  }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(str)) {
+    const parsed = Date.parse(str + 'T00:00:00+07:00')
+    if (Number.isFinite(parsed)) return parsed
+  }
+  const fallback = Date.parse(str)
+  return Number.isFinite(fallback) ? fallback : 0
+}
+
+function formatDateFromTsOrText(ts: number, rawText?: any): string {
+  const text = String(rawText || '').trim()
+  const m = /^(\d{4}-\d{2}-\d{2})/.exec(text)
+  if (m) return m[1]
+  if (ts > 0) {
+    const d = new Date(ts + 7 * 3600 * 1000)
+    const yyyy = d.getUTCFullYear()
+    const mm = String(d.getUTCMonth() + 1).padStart(2, '0')
+    const dd = String(d.getUTCDate()).padStart(2, '0')
+    return `${yyyy}-${mm}-${dd}`
+  }
+  return ''
+}
+
+function formatTimeText(raw: any, ts: number): string {
+  const text = String(raw ?? '').trim()
+  if (text && !/^\d{10,13}$/.test(text)) return text
+  if (ts > 0) {
+    const d = new Date(ts + 7 * 3600 * 1000)
+    const pad = (n: number) => String(n).padStart(2, '0')
+    return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(
+      d.getUTCHours()
+    )}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`
+  }
+  return ''
+}
+
+export class Tab5Controller {
+  public readonly siteProfile: Tab1SiteProfile
+  private notifyRenderer: (channel: string, payload: any) => void
+  private tab1ViewGetter: () => WebContentsView | null
+  private tokenResolver: () => Promise<string>
+  private onStateChanged?: (siteId: Tab1SiteId) => void
+  private otherSiteSummaryGetter?: () => Tab5SiteSyncSummary | undefined
+  private db: Tab5Database
+
+  private isAutoSyncEnabled = false
+  private isSyncing = false
+  private resyncingSource: Tab5SyncSource | '' = ''
+  private shouldStopCurrentCycle = false
+  private syncTimer: NodeJS.Timeout | null = null
+  private startupTimer: NodeJS.Timeout | null = null
+  private dailyOpScheduleTimer: NodeJS.Timeout | null = null
+  private nextSyncAt = 0
+  private retentionDays = TAB5_RETENTION_DAYS
+  private dailyOpSyncTime = '00:30'
+  private dailyOpLastSyncDate = ''
+  private dailyOpLastSyncText = '尚未同步'
+  private isSyncingDailyOp = false
+  private statusText = '待启动（点击「启动定时拉取」每 1 分钟自动同步）'
+  private lastSyncTimeText = '尚未同步'
+  private logs: Tab5SyncLogItem[] = []
+  private activeSourceStatus = new Map<Tab5SyncSource, string>()
+  // 自动对账缓存：区间 -> 上次对账完成时的远端 total，远端不变则跳过，避免本地多出记录时反复重拉
+  private autoReconcileCache = new Map<string, number>()
+  // 渠道统计：已刷新最近几天的日期；本次运行中已尝试补拉过的历史日期（远端没数据的日期不重复请求）
+  private channelStatsRefreshedDay = ''
+  private channelStatsBackfillTried = new Set<string>()
+  private isSyncingChannelStats = false
+  private stopChannelStats = false
+  private channelStatsLastSyncText = '尚未同步'
+  private channelStatsLastError = ''
+
+  private updateSourceStatus(source: Tab5SyncSource, text: string): void {
+    if (text) {
+      this.activeSourceStatus.set(source, text)
+    } else {
+      this.activeSourceStatus.delete(source)
+    }
+    if (this.activeSourceStatus.size > 0) {
+      this.statusText = `并发${TAB5_SOURCE_CONCURRENCY}: ${Array.from(
+        this.activeSourceStatus.values()
+      ).join(' | ')}`
+    }
+    this.broadcastState()
+  }
+
+  private readSiteConfig(): Tab5SitePersistedConfig {
+    const persisted = readConfig()
+    if (this.siteProfile.id === '201') {
+      return {
+        autoSyncEnabled: persisted.tab5AutoSyncEnabled,
+        retentionDays: persisted.tab5RetentionDays,
+        dailyOpSyncTime: persisted.tab5DailyOpSyncTime,
+        dailyOpLastSyncDate: persisted.tab5DailyOpLastSyncDate,
+        dailyOpLastSyncText: persisted.tab5DailyOpLastSyncText,
+      }
+    }
+    const siteCfg = persisted.tab5SiteConfigs?.[this.siteProfile.id] || {}
+    return {
+      // 默认跟随主站自动同步开关，确保双库后台同时同步
+      autoSyncEnabled:
+        typeof siteCfg.autoSyncEnabled === 'boolean'
+          ? siteCfg.autoSyncEnabled
+          : persisted.tab5AutoSyncEnabled === true,
+      retentionDays: siteCfg.retentionDays,
+      dailyOpSyncTime: siteCfg.dailyOpSyncTime || persisted.tab5DailyOpSyncTime,
+      dailyOpLastSyncDate: siteCfg.dailyOpLastSyncDate,
+      dailyOpLastSyncText: siteCfg.dailyOpLastSyncText,
+    }
+  }
+
+  private writeSiteConfig(patch: Partial<Tab5SitePersistedConfig>): void {
+    if (this.siteProfile.id === '201') {
+      const mapped: Record<string, any> = {}
+      if (patch.autoSyncEnabled !== undefined) mapped.tab5AutoSyncEnabled = patch.autoSyncEnabled
+      if (patch.retentionDays !== undefined) mapped.tab5RetentionDays = patch.retentionDays
+      if (patch.dailyOpSyncTime !== undefined) mapped.tab5DailyOpSyncTime = patch.dailyOpSyncTime
+      if (patch.dailyOpLastSyncDate !== undefined) {
+        mapped.tab5DailyOpLastSyncDate = patch.dailyOpLastSyncDate
+      }
+      if (patch.dailyOpLastSyncText !== undefined) {
+        mapped.tab5DailyOpLastSyncText = patch.dailyOpLastSyncText
+      }
+      writeConfig(mapped)
+      return
+    }
+    const persisted = readConfig()
+    const nextMap = { ...(persisted.tab5SiteConfigs || {}) }
+    nextMap[this.siteProfile.id] = {
+      ...(nextMap[this.siteProfile.id] || {}),
+      ...patch,
+    }
+    writeConfig({ tab5SiteConfigs: nextMap })
+  }
+
+  constructor(
+    notifyRenderer: (channel: string, payload: any) => void,
+    tab1ViewGetter: () => WebContentsView | null,
+    tokenResolver?: () => Promise<string>,
+    options?: {
+      siteProfile?: Tab1SiteProfile
+      onStateChanged?: (siteId: Tab1SiteId) => void
+      otherSiteSummaryGetter?: () => Tab5SiteSyncSummary | undefined
+    }
+  ) {
+    this.siteProfile = options?.siteProfile || getTab1SiteProfile('201')
+    this.notifyRenderer = notifyRenderer
+    this.tab1ViewGetter = tab1ViewGetter
+    this.tokenResolver = tokenResolver || (async () => '')
+    this.onStateChanged = options?.onStateChanged
+    this.otherSiteSummaryGetter = options?.otherSiteSummaryGetter
+    const dbPath = path.join(app.getPath('userData'), this.siteProfile.dbFileName)
+    this.db = new Tab5Database(dbPath)
+
+    const siteCfg = this.readSiteConfig()
+    if (
+      typeof siteCfg.dailyOpSyncTime === 'string' &&
+      /^([01]\d|2[0-3]):([0-5]\d)$/.test(siteCfg.dailyOpSyncTime)
+    ) {
+      this.dailyOpSyncTime = siteCfg.dailyOpSyncTime
+    }
+    if (typeof siteCfg.dailyOpLastSyncDate === 'string') {
+      this.dailyOpLastSyncDate = siteCfg.dailyOpLastSyncDate
+    }
+    if (typeof siteCfg.dailyOpLastSyncText === 'string' && siteCfg.dailyOpLastSyncText) {
+      this.dailyOpLastSyncText = siteCfg.dailyOpLastSyncText
+    }
+    if (
+      typeof siteCfg.retentionDays === 'number' &&
+      Number.isFinite(siteCfg.retentionDays) &&
+      siteCfg.retentionDays >= 0
+    ) {
+      this.retentionDays = Math.floor(siteCfg.retentionDays)
+    }
+    this.startDailyOpScheduler()
+    if (siteCfg.autoSyncEnabled === true) {
+      const startupDelayMs = this.siteProfile.id === '201' ? 5000 : 8000
+      this.isAutoSyncEnabled = true
+      this.statusText = `已恢复上次启动状态，${Math.round(startupDelayMs / 1000)} 秒后自动继续同步...`
+      this.nextSyncAt = Date.now() + startupDelayMs
+      this.pushLog(true, `[${this.siteProfile.id}站点] 检测到已开启定时拉取，即将自动恢复同步`)
+      this.startupTimer = setTimeout(() => {
+        this.startupTimer = null
+        if (!this.isAutoSyncEnabled) return
+        this.nextSyncAt = Date.now() + TAB5_SYNC_INTERVAL_MS
+        void this.runSyncCycle('auto_start')
+        this.syncTimer = setInterval(() => {
+          if (!this.isAutoSyncEnabled) return
+          this.nextSyncAt = Date.now() + TAB5_SYNC_INTERVAL_MS
+          void this.runSyncCycle('timer')
+        }, TAB5_SYNC_INTERVAL_MS)
+      }, startupDelayMs)
+    }
+  }
+
+  public getSiteSummary(): Tab5SiteSyncSummary {
+    const c = this.db.maintenance.getCounts()
+    const totalRows =
+      (c.users || 0) + (c.recharges || 0) + (c.withdraws || 0) + (c.rewards || 0) + (c.patrons || 0)
+    return {
+      siteId: this.siteProfile.id,
+      shortLabel: this.siteProfile.shortLabel,
+      isAutoSyncEnabled: this.isAutoSyncEnabled,
+      isSyncing: this.isSyncing,
+      lastSyncTimeText: this.lastSyncTimeText,
+      totalRows,
+    }
+  }
+
+  private getSyncWindowDays(): number {
+    return this.retentionDays > 0 ? this.retentionDays : TAB5_DEFAULT_SYNC_WINDOW_DAYS
+  }
+
+  public getPayload(): Tab5StatePayload {
+    const winDays = this.getSyncWindowDays()
+    const windowStartDate = getUtc7DateString(-winDays)
+    const windowEndDate = getUtc7DateString(0)
+    return {
+      siteId: this.siteProfile.id,
+      siteLabel: this.siteProfile.label,
+      agentId: this.siteProfile.agentId,
+      otherSiteSummary: this.otherSiteSummaryGetter?.(),
+      isAutoSyncEnabled: this.isAutoSyncEnabled,
+      isSyncing: this.isSyncing,
+      resyncingSource: this.resyncingSource,
+      statusText: this.statusText,
+      lastSyncTimeText: this.lastSyncTimeText,
+      nextSyncAt: this.nextSyncAt,
+      retentionDays: this.retentionDays,
+      windowStartDate,
+      windowEndDate,
+      dbPath: this.db.dbPath,
+      dbSizeBytes: this.db.maintenance.getDbSizeBytes(),
+      tableCounts: this.db.maintenance.getCounts(),
+      windowCounts: this.db.maintenance.getWindowCounts(windowStartDate, windowEndDate),
+      dailyOpCount: this.db.dailyOp.count(),
+      channelStats: this.getChannelStatsStatus(),
+      dailyOpSyncTime: this.dailyOpSyncTime,
+      dailyOpLastSyncText: this.dailyOpLastSyncText,
+      isSyncingDailyOp: this.isSyncingDailyOp,
+      syncStates: this.db.syncState.getAll(),
+      pendingResyncs: this.db.resyncTasks.getAll(),
+      logs: this.logs,
+    }
+  }
+
+  public setRetentionDays(days: number): Tab5StatePayload {
+    const parsed = Number(days)
+    const nextDays = Number.isFinite(parsed) && parsed > 0 ? Math.min(3650, Math.floor(parsed)) : 0
+    this.retentionDays = nextDays
+    this.writeSiteConfig({ retentionDays: nextDays })
+    this.pushLog(
+      true,
+      nextDays === 0
+        ? '已设置数据保留策略：永久保存（不自动删除历史数据）'
+        : `已设置数据保留策略：充提/优惠保留近 ${nextDays} 天（会员永久保存）`
+    )
+    this.broadcastState()
+    return this.getPayload()
+  }
+
+  private startDailyOpScheduler(): void {
+    if (this.dailyOpScheduleTimer) {
+      clearInterval(this.dailyOpScheduleTimer)
+      this.dailyOpScheduleTimer = null
+    }
+    this.dailyOpScheduleTimer = setInterval(() => {
+      if (this.isSyncingDailyOp) return
+      const today = getUtc7DateString(0)
+      const nowHHMM = getUtc7HHMM()
+      if (nowHHMM >= this.dailyOpSyncTime && this.dailyOpLastSyncDate !== today) {
+        void this.syncDailyOpReports({ triggerLabel: `定时 ${this.dailyOpSyncTime}` })
+      }
+    }, 30 * 1000)
+  }
+
+  public setDailyOpSyncTime(timeStr: string): Tab5StatePayload {
+    const cleaned = String(timeStr || '').trim()
+    if (!/^([01]\d|2[0-3]):([0-5]\d)$/.test(cleaned)) {
+      throw new Error('同步时间格式必须为 HH:MM（例如 00:30）')
+    }
+    this.dailyOpSyncTime = cleaned
+    this.writeSiteConfig({ dailyOpSyncTime: cleaned })
+    this.pushLog(true, `已更新日运营报表每日自动同步时间为 ${cleaned} (UTC+7)`)
+    this.broadcastState()
+    return this.getPayload()
+  }
+
+  public async syncDailyOpReports(input?: {
+    startDate?: string
+    endDate?: string
+    triggerLabel?: string
+  }): Promise<{ ok: boolean; count: number; startDate: string; endDate: string; error?: string; state: Tab5StatePayload }> {
+    const today = getUtc7DateString(0)
+    const existingCount = this.db.dailyOp.count()
+    const isScheduled = Boolean(input?.triggerLabel && input.triggerLabel.startsWith('定时'))
+    const defaultLookback = existingCount === 0 ? -89 : isScheduled ? -3 : -29
+    const startDate =
+      input?.startDate && /^\d{4}-\d{2}-\d{2}$/.test(input.startDate)
+        ? input.startDate
+        : getUtc7DateString(defaultLookback)
+    const endDate =
+      input?.endDate && /^\d{4}-\d{2}-\d{2}$/.test(input.endDate) ? input.endDate : today
+    const triggerLabel = input?.triggerLabel || '手动同步'
+
+    if (this.isSyncingDailyOp) {
+      return { ok: false, count: 0, startDate, endDate, error: '正在同步日运营报表，请稍候', state: this.getPayload() }
+    }
+
+    this.isSyncingDailyOp = true
+    this.broadcastState()
+
+    try {
+      const ts = Date.now()
+      const opUrl = `/report/operationalStatic/dailyOperationReport/list?offset=0&limit=120&currencyType=&startTime=${encodeURIComponent(
+        startDate
+      )}&endTime=${encodeURIComponent(endDate)}&_=${ts}`
+      const retUrl = `/report/retentionStatic/rechargeRetention/list?offset=0&limit=120&currencyType=0&startTime=${encodeURIComponent(
+        startDate
+      )}&endTime=${encodeURIComponent(endDate)}&_=${ts + 1}`
+
+      const [opResp, retResp] = await Promise.all([
+        this.requestTab1Json({ pathnameAndSearch: opUrl, method: 'GET' }),
+        this.requestTab1Json({ pathnameAndSearch: retUrl, method: 'GET' }),
+      ])
+
+      if (!opResp || opResp.code !== 200) {
+        throw new Error(opResp?.msg || '日运营统计报表接口请求失败，请确认窗口 1 已登录')
+      }
+
+      const opList: any[] = Array.isArray(opResp.data?.list) ? opResp.data.list : []
+      const retList: any[] =
+        retResp && retResp.code === 200 && Array.isArray(retResp.data?.list)
+          ? retResp.data.list
+          : []
+
+      const retentionMap = new Map<string, number>()
+      for (const r of retList) {
+        const d = String(r?.statisticDate || '').trim()
+        if (d) {
+          const cnt = Math.round(parseMoney(r?.firstRechargeAndRegisterUserCount ?? 0))
+          retentionMap.set(d, cnt)
+        }
+      }
+
+      // 并发探测每日测试层级彩金总额 (testTierFilter=1 仅测试层级, limit=1 轻量请求)
+      const testGiftMap = new Map<string, number>()
+      const validDates = opList
+        .map((row) => String(row?.reportDate || '').trim())
+        .filter(Boolean)
+      let probeCursor = 0
+      const probeWorker = async () => {
+        while (probeCursor < validDates.length) {
+          const d = validDates[probeCursor++]
+          try {
+            const url = `/rewardRecord/list?offset=0&limit=1&startTime=${encodeURIComponent(
+              d
+            )}&endTime=${encodeURIComponent(
+              d
+            )}&searchType=2&searchValue=&taskType=&currency=&taskSonType=&isGet=&timeType=2&testTierFilter=1&_=${Date.now()}`
+            const resp = await this.requestTab1Json({ pathnameAndSearch: url, method: 'GET' }).catch(
+              () => null
+            )
+            if (resp && resp.code === 200) {
+              testGiftMap.set(d, parseMoney(resp.data?.totalPrizeNumFormat ?? 0))
+            }
+          } catch { }
+        }
+      }
+      await Promise.all(
+        Array.from({ length: Math.min(4, Math.max(1, validDates.length)) }, () => probeWorker())
+      )
+
+      const records: Tab5DailyOpReportRecord[] = []
+      for (const row of opList) {
+        const reportDate = String(row?.reportDate || '').trim()
+        if (!reportDate) continue
+        records.push({
+          reportDate,
+          currencyDesc: String(row.currencyDesc ?? '印尼盾'),
+          accountBalance: parseMoney(row.accountBalance),
+          balanceChange: parseMoney(row.balanceChange),
+          channelUniqueIp: Math.round(parseMoney(row.channelLinkUniqueIpCount)),
+          newAgents: Math.round(parseMoney(row.newAgents)),
+          bigPlayers: Math.round(parseMoney(row.bigPlayers)),
+          newMembersRegistered: Math.round(parseMoney(row.newMembersRegistered)),
+          firstDepositMembers: Math.round(parseMoney(row.firstDepositMembers)),
+          loginMembers: Math.round(parseMoney(row.loginMembers)),
+          depositMembers: Math.round(parseMoney(row.depositMembers)),
+          depositTimes: Math.round(parseMoney(row.depositTimes)),
+          withdrawMembers: Math.round(parseMoney(row.withdrawMembers)),
+          withdrawTimes: Math.round(parseMoney(row.withdrawTimes)),
+          firstDepositAmount: parseMoney(row.firstDepositAmount),
+          totalDeposit: parseMoney(row.totalDeposit),
+          transferDeposit: parseMoney(row.transferDeposit),
+          thirdPartyDeposit: parseMoney(row.thirdPartyDeposit),
+          totalWithdraw: parseMoney(row.totalWithdraw),
+          transferWithdraw: parseMoney(row.transferWithdraw),
+          depositWithdrawDiff: parseMoney(row.depositWithdrawDiff),
+          manualAdd: parseMoney(row.manualAdd),
+          manualSub: parseMoney(row.manualSub),
+          gameBetMembers: Math.round(parseMoney(row.gameBetMembers)),
+          gameEffectiveBet: parseMoney(row.gameEffectiveBet),
+          gameKillRate: String(row.gameKillRate ?? '0.00%'),
+          gameProfitLoss: parseMoney(row.gameProfitLoss),
+          gameBetSettlementNo: parseMoney(row.gameBetSettlementNo),
+          gameCapital: parseMoney(row.gameCapital),
+          betToDepositRatio: parseMoney(row.betToDepositRatio),
+          commission: parseMoney(row.commission),
+          giftTotal: parseMoney(row.giftTotal),
+          testGiftTotal: testGiftMap.get(reportDate) ?? 0,
+          activityRewards: parseMoney(row.activityRewards),
+          vipBackwater: parseMoney(row.vipBackwater),
+          vipRewards: parseMoney(row.vipRewards),
+          rechargeGift: parseMoney(row.rechargeGift),
+          firstRechargeAndRegisterCount: retentionMap.get(reportDate) ?? 0,
+          rawUpdateTime: String(row.updateTime ?? ''),
+        })
+      }
+
+      const upserted = this.db.dailyOp.upsert(records)
+      this.dailyOpLastSyncDate = today
+      this.dailyOpLastSyncText = `${today} ${formatNowTimeText()} (${upserted}天)`
+      this.writeSiteConfig({
+        dailyOpLastSyncDate: this.dailyOpLastSyncDate,
+        dailyOpLastSyncText: this.dailyOpLastSyncText,
+      })
+      this.pushLog(
+        true,
+        `[日运营报表·${triggerLabel}] 同步 ${startDate} ~ ${endDate} 成功，入库 ${upserted} 天（含活跃/投注/盈亏/留存）`
+      )
+      return { ok: true, count: upserted, startDate, endDate, state: this.getPayload() }
+    } catch (err: any) {
+      const msg = err?.message || '同步日运营报表失败'
+      this.pushLog(false, `[日运营报表·${triggerLabel}] 失败: ${msg}`)
+      return { ok: false, count: 0, startDate, endDate, error: msg, state: this.getPayload() }
+    } finally {
+      this.isSyncingDailyOp = false
+      this.broadcastState()
+    }
+  }
+
+  public broadcastState(): void {
+    if (this.onStateChanged) {
+      this.onStateChanged(this.siteProfile.id)
+      return
+    }
+    this.notifyRenderer('tab5:state-updated', this.getPayload())
+  }
+
+  private pushLog(ok: boolean, message: string): void {
+    this.logs.unshift({
+      timeText: formatNowTimeText(),
+      ok,
+      message,
+    })
+    if (this.logs.length > 40) {
+      this.logs = this.logs.slice(0, 40)
+    }
+  }
+
+  public setAutoSyncEnabled(enabled: boolean): Tab5StatePayload {
+    this.isAutoSyncEnabled = Boolean(enabled)
+    this.writeSiteConfig({ autoSyncEnabled: this.isAutoSyncEnabled })
+    if (this.startupTimer) {
+      clearTimeout(this.startupTimer)
+      this.startupTimer = null
+    }
+    if (this.syncTimer) {
+      clearInterval(this.syncTimer)
+      this.syncTimer = null
+    }
+
+    if (this.isAutoSyncEnabled) {
+      this.shouldStopCurrentCycle = false
+      this.statusText = '定时拉取已启动（每 1 分钟同步一次），正在发起首轮拉取...'
+      this.nextSyncAt = Date.now() + TAB5_SYNC_INTERVAL_MS
+      this.pushLog(true, '已启动每 1 分钟定时同步（保留近 3 个月数据）')
+      this.broadcastState()
+
+      void this.runSyncCycle('auto_start')
+
+      this.syncTimer = setInterval(() => {
+        if (!this.isAutoSyncEnabled) return
+        this.nextSyncAt = Date.now() + TAB5_SYNC_INTERVAL_MS
+        void this.runSyncCycle('timer')
+      }, TAB5_SYNC_INTERVAL_MS)
+    } else {
+      this.shouldStopCurrentCycle = true
+      this.nextSyncAt = 0
+      this.statusText = this.isSyncing
+        ? '已停止定时拉取，正在等待当前页完成后退出...'
+        : '定时拉取已停止'
+      this.pushLog(true, '已停止定时同步')
+      this.broadcastState()
+    }
+
+    return this.getPayload()
+  }
+
+  public async triggerSyncNow(): Promise<Tab5StatePayload> {
+    this.shouldStopCurrentCycle = false
+    await this.runSyncCycle('manual')
+    return this.getPayload()
+  }
+
+  public resetBackfill(source?: Tab5SyncSource): Tab5StatePayload {
+    this.db.syncState.resetBackfill(source)
+    this.pushLog(
+      true,
+      source ? `已重置 [${source}] 近 3 个月从尾页回溯进度` : '已重置全部 5 表近 3 个月从尾页回溯进度'
+    )
+    this.statusText = '已重置回溯进度，下次同步将从最后一页往前拉取近 3 个月数据'
+    this.broadcastState()
+    return this.getPayload()
+  }
+
+  public clearTable(source: Tab5SyncSource): Tab5StatePayload {
+    if (this.isSyncing) {
+      this.pushLog(false, `当前正在同步中，请先停止同步再清理 [${source}]`)
+      this.broadcastState()
+      return this.getPayload()
+    }
+    const cfg = TAB5_SYNC_SOURCES.find((c) => c.source === source)
+    const label = cfg?.label || source
+    const deleted = this.db.maintenance.clear(source)
+    this.statusText = `已清空 [${label}] 本地数据 (${deleted} 条)，可点击「重同步」重新拉取`
+    this.pushLog(true, `已清空 [${label}] 本地数据，共删除 ${deleted} 条并重置回溯进度`)
+    this.broadcastState()
+    return this.getPayload()
+  }
+
+  public stopSync(): Tab5StatePayload {
+    this.shouldStopCurrentCycle = true
+    this.stopChannelStats = true
+    if (this.isSyncing) {
+      this.statusText = '正在停止当前同步任务，请等待当前页完成...'
+      this.pushLog(true, '已请求停止当前同步任务')
+      this.broadcastState()
+    }
+    return this.getPayload()
+  }
+
+  public async resyncSingleSource(
+    source: Tab5SyncSource,
+    resetBackfill = true,
+    customStartDate?: string,
+    customEndDate?: string,
+    resumePending = false
+  ): Promise<Tab5StatePayload> {
+    const cfg = TAB5_SYNC_SOURCES.find((c) => c.source === source)
+    if (!cfg) return this.getPayload()
+    if (this.isSyncing) {
+      this.pushLog(false, `当前正在同步中，请稍后再单独重同步 [${cfg.label}]`)
+      this.broadcastState()
+      return this.getPayload()
+    }
+
+    // 继续上次未完成的按日期段重同步：从断点日期续拉到原结束日期
+    const pending = resumePending ? this.db.resyncTasks.get(source) : null
+    if (pending) {
+      customStartDate = pending.resumeDate
+      customEndDate = pending.endDate
+    }
+
+    // 优惠明细已没有分页回溯，「全部近 90 天」也按日期段逐天重同步（可断点续拉）
+    const hasCustomRange =
+      source === 'rewards' ||
+      Boolean(customStartDate && /^\d{4}-\d{2}-\d{2}$/.test(customStartDate))
+    const winDays = this.getSyncWindowDays()
+    const endDate =
+      customEndDate && /^\d{4}-\d{2}-\d{2}$/.test(customEndDate)
+        ? customEndDate
+        : getUtc7DateString(0)
+    const startDate =
+      customStartDate && /^\d{4}-\d{2}-\d{2}$/.test(customStartDate)
+        ? customStartDate
+        : getUtc7DateString(-winDays)
+
+    if (!hasCustomRange && resetBackfill) {
+      this.db.syncState.resetBackfill(source)
+    }
+    if (hasCustomRange) {
+      this.db.resyncTasks.save({
+        source,
+        startDate: pending ? pending.startDate : startDate,
+        endDate,
+        resumeDate: startDate,
+      })
+    }
+
+    this.isSyncing = true
+    this.resyncingSource = source
+    this.shouldStopCurrentCycle = false
+    this.activeSourceStatus.clear()
+    this.statusText = `正在单独重新同步 [${cfg.label}] (${startDate} ~ ${endDate})...`
+    this.broadcastState()
+
+    try {
+      let res: { netAdded: number; localTotal: number; progressText: string }
+      if (hasCustomRange) {
+        res = await this.resyncSourceInDateRange(
+          cfg.source,
+          cfg.label,
+          cfg.pageSize,
+          startDate,
+          endDate
+        )
+      } else {
+        res = await this.syncSingleSource(cfg.source, cfg.label, cfg.pageSize, startDate, endDate)
+      }
+      this.lastSyncTimeText = formatNowTimeText()
+      const stoppedNote = this.shouldStopCurrentCycle ? '（已手动停止，下次点「重同步」可继续）' : ''
+      const msg = `[单表重同步·${cfg.label} ${startDate}~${endDate}] +${res.netAdded} (库存 ${res.localTotal} · ${res.progressText})${stoppedNote}`
+      this.statusText = msg
+      this.pushLog(true, msg)
+    } catch (err: any) {
+      const errMsg = err?.message || '请求失败'
+      this.db.syncState.update(cfg.source, {
+        lastSyncAt: Date.now(),
+        lastError: errMsg,
+      })
+      const msg = `[单表重同步·${cfg.label}] 失败: ${errMsg}${hasCustomRange ? '（下次点「重同步」可从中断日期继续）' : ''}`
+      this.statusText = msg
+      this.pushLog(false, msg)
+    } finally {
+      this.activeSourceStatus.clear()
+      this.resyncingSource = ''
+      this.isSyncing = false
+      this.broadcastState()
+    }
+
+    return this.getPayload()
+  }
+
+  /**
+   * 按日期段重同步：逐天拉取，每完成一天把断点推进到下一天（resync_tasks），全部完成后清除断点
+   */
+  private async resyncSourceInDateRange(
+    source: Tab5SyncSource,
+    label: string,
+    pageSize: number,
+    startDate: string,
+    endDate: string
+  ): Promise<{ netAdded: number; localTotal: number; progressText: string }> {
+    const beforeCount = this.db.maintenance.getCounts()[source]
+    let fetchedPages = 0
+
+    let curDay = startDate
+    while (curDay <= endDate && !this.shouldStopCurrentCycle) {
+      fetchedPages += await this.resyncSourceOneDay(source, label, pageSize, curDay)
+      if (this.shouldStopCurrentCycle) break
+      curDay = addDaysToDate(curDay, 1)
+      this.db.resyncTasks.updateResumeDate(source, curDay)
+    }
+    if (curDay > endDate) this.db.resyncTasks.clear(source)
+
+    const afterCount = this.db.maintenance.getCounts()[source]
+    this.db.syncState.update(source, {
+      syncedRows: afterCount,
+      lastSyncAt: Date.now(),
+      lastError: '',
+    })
+    return {
+      netAdded: Math.max(0, afterCount - beforeCount),
+      localTotal: afterCount,
+      progressText:
+        curDay > endDate ? `共拉取 ${fetchedPages} 页` : `共拉取 ${fetchedPages} 页，停在 ${curDay}`,
+    }
+  }
+
+  /**
+   * 重同步单天，返回请求页数。正序翻页：远端按 id 倒序且同步期间有新数据插入表头，倒序翻页会在页边界漏单，正序只会重复
+   */
+  private async resyncSourceOneDay(
+    source: Tab5SyncSource,
+    label: string,
+    pageSize: number,
+    day: string
+  ): Promise<number> {
+    let fetchedPages = 0
+    if (source === 'rewards') {
+      this.updateSourceStatus('rewards', `[${label}] ${day} 探测总数`)
+      const probe = await this.fetchSourcePage('rewards', 1, 1, day, day, 1, '', '', false, 2)
+      fetchedPages++
+      if (probe.total <= 0) return fetchedPages
+      const localKeys = this.db.maintenance.getAllKeys('rewards')
+      for (const tType of REWARD_SPLIT_TYPES) {
+        if (this.shouldStopCurrentCycle) break
+        const tProbe = await this.fetchSourcePage('rewards', 1, 1, day, day, 1, tType, '', false, 2)
+        fetchedPages++
+        if (tProbe.total <= 0) continue
+        const bucket = await this.syncRewardBucket(label, day, tType, tProbe.total, localKeys, true, false)
+        fetchedPages += bucket.requests
+      }
+      return fetchedPages
+    }
+
+    this.updateSourceStatus(source, `[${label}] ${day} 第1页`)
+    const p1 = await this.fetchSourcePage(source, 1, pageSize, day, day)
+    this.mapAndUpsert(source, p1.rows)
+    fetchedPages++
+    const step = p1.rows.length > 0 ? Math.min(pageSize, p1.rows.length) : pageSize
+    const totalPages = Math.max(1, Math.ceil(p1.total / step))
+    for (let p = 2; p <= totalPages && !this.shouldStopCurrentCycle; p++) {
+      this.updateSourceStatus(source, `[${label}] ${day} 第${p}/${totalPages}页`)
+      const pRes = await this.fetchSourcePage(source, p, pageSize, day, day, step)
+      this.mapAndUpsert(source, pRes.rows)
+      fetchedPages++
+    }
+    return fetchedPages
+  }
+
+  /**
+   * 通过系统原生文件选择器导入一个或多个会员报表 .xlsx 文件（流式解压分批入库，支持十万级大表）
+   */
+  public async importUsersExcelDialog(): Promise<{
+    ok: boolean
+    canceled?: boolean
+    importedFiles: { fileName: string; rows: number }[]
+    totalImported: number
+    localTotalAfter: number
+    elapsedMs: number
+    error?: string
+  }> {
+    const picked = await dialog.showOpenDialog({
+      title: '选择会员报表 Excel 文件（支持同时多选）',
+      properties: ['openFile', 'multiSelections'],
+      filters: [{ name: 'Excel 文件', extensions: ['xlsx'] }],
+    })
+    if (picked.canceled || !picked.filePaths || picked.filePaths.length === 0) {
+      return {
+        ok: true,
+        canceled: true,
+        importedFiles: [],
+        totalImported: 0,
+        localTotalAfter: this.db.maintenance.getCounts().users,
+        elapsedMs: 0,
+      }
+    }
+
+    const t0 = Date.now()
+    const importedFiles: { fileName: string; rows: number }[] = []
+    let totalImported = 0
+
+    try {
+      for (let i = 0; i < picked.filePaths.length; i++) {
+        const fp = picked.filePaths[i]
+        let fileMtimeMs = Date.now()
+        try {
+          fileMtimeMs = fs.statSync(fp).mtimeMs || Date.now()
+        } catch { }
+        const res = await streamParseUserReportExcel(
+          fp,
+          (batch) => {
+            this.db.users.upsert(batch, fileMtimeMs)
+          },
+          ({ fileName, parsedRows }) => {
+            this.statusText = `正在导入会员报表 (${i + 1}/${picked.filePaths.length}) ${fileName}：已写入 ${parsedRows.toLocaleString()} 条...`
+            this.broadcastState()
+          }
+        )
+        importedFiles.push({ fileName: res.fileName, rows: res.totalParsed })
+        totalImported += res.totalParsed
+      }
+
+      // 导入完成后自动用本地充值表补全缺失的首充时间，并将历史回溯标记完成
+      const filledFirstCount = this.db.users.backfillMissingFirstRechargeTimes()
+      const localAfter = this.db.maintenance.getCounts().users
+      const curState = this.db.syncState.get('users')
+      this.db.syncState.update('users', {
+        backfillDone: true,
+        nextPage: 0,
+        totalRemote: Math.max(curState.totalRemote, localAfter),
+        syncedRows: localAfter,
+        lastSyncAt: Date.now(),
+        lastError: '',
+        windowStartDate: 'EXCEL_IMPORTED',
+      })
+
+      const elapsedMs = Date.now() - t0
+      const fileDesc = importedFiles.map((f) => `${f.fileName}(${f.rows})`).join(' + ')
+      const firstNote = filledFirstCount > 0 ? `，自动补全首充时间 ${filledFirstCount.toLocaleString()} 人` : ''
+      const msg = `[导入会员Excel] 完成：${fileDesc}，共写入 ${totalImported.toLocaleString()} 条${firstNote}（当前会员库 ${localAfter.toLocaleString()} 条，耗时 ${(elapsedMs / 1000).toFixed(1)}s），已切换为仅增量同步`
+      this.statusText = msg
+      this.pushLog(true, msg)
+      this.broadcastState()
+
+      return {
+        ok: true,
+        importedFiles,
+        totalImported,
+        localTotalAfter: localAfter,
+        elapsedMs,
+      }
+    } catch (err: any) {
+      const msg = err?.message || '导入会员 Excel 失败'
+      this.statusText = `[导入会员Excel] 失败: ${msg}`
+      this.pushLog(false, this.statusText)
+      this.broadcastState()
+      return {
+        ok: false,
+        importedFiles,
+        totalImported,
+        localTotalAfter: this.db.maintenance.getCounts().users,
+        elapsedMs: Date.now() - t0,
+        error: msg,
+      }
+    }
+  }
+
+  /**
+   * 基于 ID 有序性的二分跳页定位缺漏 ID（O(k log N) 次请求即可在数百页中秒级定位），并自动补齐入库
+   */
+  public async checkMissingIds(
+    source: Tab5SyncSource,
+    autoRepair = true,
+    customStartDate?: string,
+    customEndDate?: string
+  ): Promise<{
+    ok: boolean
+    source: Tab5SyncSource
+    remoteTotal: number
+    localBefore: number
+    localAfter: number
+    missingCount: number
+    repairedCount: number
+    localOnlyCount: number
+    scannedPages: number
+    totalPages: number
+    missingItems: {
+      key: string
+      account: string
+      amount: number
+      status: string
+      createTime: string
+      completeTime: string
+      page: number
+    }[]
+    error?: string
+  }> {
+    const cfg = TAB5_SYNC_SOURCES.find((s) => s.source === source)
+    if (!cfg) {
+      return {
+        ok: false,
+        source,
+        remoteTotal: 0,
+        localBefore: 0,
+        localAfter: 0,
+        missingCount: 0,
+        repairedCount: 0,
+        localOnlyCount: 0,
+        scannedPages: 0,
+        totalPages: 0,
+        missingItems: [],
+        error: `未知数据源: ${source}`,
+      }
+    }
+
+    const defaultStart = getUtc7DateString(-this.getSyncWindowDays())
+    const defaultEnd = getUtc7DateString(0)
+    const isCustomRange = Boolean(
+      customStartDate && /^\d{4}-\d{2}-\d{2}$/.test(customStartDate)
+    )
+    const startDate =
+      customStartDate && /^\d{4}-\d{2}-\d{2}$/.test(customStartDate)
+        ? customStartDate
+        : defaultStart
+    const endDate =
+      customEndDate && /^\d{4}-\d{2}-\d{2}$/.test(customEndDate) ? customEndDate : defaultEnd
+
+    this.shouldStopCurrentCycle = false
+    if (source === 'rewards' || source === 'users') {
+      return this.checkMissingByDateRange(source, autoRepair, startDate, endDate)
+    }
+    const localKeys = this.db.maintenance.getAllKeys(source)
+    const localBefore = localKeys.size
+    const missingRawRows: any[] = []
+    const missingItems: {
+      key: string
+      account: string
+      amount: number
+      status: string
+      createTime: string
+      completeTime: string
+      page: number
+    }[] = []
+
+    const extractRowMeta = (raw: any, page: number) => {
+      if (source === 'patrons') {
+        const account3dId = String(raw?.account3d_id ?? '').trim()
+        const opType = Number(raw?.op_type ?? 0) || 0
+        const saveSec = Number(raw?.save_time_stamp ?? 0) || 0
+        const saveTs = saveSec > 1e12 ? saveSec : saveSec * 1000
+        const rawId = String(raw?.id ?? '').trim()
+        const key = `${rawId}_${account3dId}_${opType}_${saveSec}`
+        return {
+          key,
+          account: String(raw?.account3d ?? account3dId),
+          amount: Number((Number(raw?.amount ?? 0) / 10000).toFixed(2)),
+          status: String(raw?.op_type ?? ''),
+          createTime: formatTimeText('', saveTs),
+          completeTime: '',
+          page,
+        }
+      }
+      const key = String(raw?.id ?? raw?.orderNo ?? raw?.orderId ?? raw?.tradeNo ?? '').trim()
+      return {
+        key,
+        account: String(raw?.userAccount ?? raw?.account ?? ''),
+        amount: parseMoney(
+          raw?.withdrawMoney ??
+          raw?.withdrawOrderMoney ??
+          raw?.rechargeMoney ??
+          raw?.rechargeOrderMoney ??
+          raw?.actualMoney
+        ),
+        status: String(raw?.orderStatusFormatter ?? raw?.orderStatus ?? ''),
+        createTime: String(raw?.createTime ?? raw?.createTimeFormatter ?? ''),
+        completeTime: String(raw?.completeTime ?? raw?.completeTimeFormatter ?? ''),
+        page,
+      }
+    }
+
+    const getNumericId = (raw: any): number => {
+      const k = extractRowMeta(raw, 0).key
+      const n = Number(k)
+      return Number.isFinite(n) ? n : 0
+    }
+
+    try {
+      let scannedPages = 0
+      const visitedPages = new Set<number>()
+
+      const fetchAndScanPage = async (page: number) => {
+        visitedPages.add(page)
+        scannedPages++
+        const res = await this.fetchSourcePage(source, page, cfg.pageSize, startDate, endDate)
+        let newlyFoundOnPage = 0
+        for (const r of res.rows) {
+          const meta = extractRowMeta(r, page)
+          if (!meta.key) continue
+          if (!localKeys.has(meta.key)) {
+            localKeys.add(meta.key)
+            missingRawRows.push(r)
+            newlyFoundOnPage++
+            if (missingItems.length < 200) {
+              missingItems.push(meta)
+            }
+          }
+        }
+        return { res, newlyFoundOnPage }
+      }
+
+      this.statusText = `正在二分定位 [${cfg.label}] (${startDate} ~ ${endDate}) 缺漏 ID（读取首尾页）...`
+      this.broadcastState()
+
+      const p1Wrap = await fetchAndScanPage(1)
+      const remoteTotal = p1Wrap.res.total
+      const actualStep =
+        p1Wrap.res.rows.length > 0 ? Math.min(cfg.pageSize, p1Wrap.res.rows.length) : cfg.pageSize
+      const totalPages = Math.max(1, Math.ceil(remoteTotal / actualStep))
+
+      let lastWrap = p1Wrap
+      if (totalPages > 1 && !this.shouldStopCurrentCycle) {
+        lastWrap = await fetchAndScanPage(totalPages)
+      }
+
+      const maxRemoteId = p1Wrap.res.rows.length > 0 ? getNumericId(p1Wrap.res.rows[0]) : 0
+      const minRemoteId =
+        lastWrap.res.rows.length > 0
+          ? getNumericId(lastWrap.res.rows[lastWrap.res.rows.length - 1])
+          : 0
+
+      // 判断远端是否为按数值 ID 严格降序排列（满足二分跳页条件）
+      const p1FirstId = maxRemoteId
+      const p1LastId =
+        p1Wrap.res.rows.length > 0
+          ? getNumericId(p1Wrap.res.rows[p1Wrap.res.rows.length - 1])
+          : 0
+      const canBinarySearch =
+        totalPages > 2 &&
+        maxRemoteId > 0 &&
+        minRemoteId > 0 &&
+        maxRemoteId > minRemoteId &&
+        p1FirstId >= p1LastId
+
+      if (canBinarySearch) {
+        // 提取本地落在 [minRemoteId, maxRemoteId] 区间内的数值 ID，按降序排列用于 O(log M) 计数
+        const localNumsDesc: number[] = []
+        for (const k of this.db.maintenance.getAllKeys(source)) {
+          const n = Number(k)
+          if (Number.isFinite(n) && n >= minRemoteId && n <= maxRemoteId) {
+            localNumsDesc.push(n)
+          }
+        }
+        localNumsDesc.sort((a, b) => b - a)
+
+        // 二分计算 localNumsDesc 中严格大于 targetId 的元素个数
+        const countLocalGreater = (targetId: number): number => {
+          let l = 0
+          let r = localNumsDesc.length
+          while (l < r) {
+            const m = (l + r) >>> 1
+            if (localNumsDesc[m] > targetId) l = m + 1
+            else r = m
+          }
+          return l
+        }
+
+        // 计算整个 [1 .. totalPages] 区间内本地总共缺漏了多少条
+        const totalMissingInWindow = Math.max(0, remoteTotal - localNumsDesc.length)
+        const MAX_BINARY_REQUESTS = 80
+
+        // 递归二分定位：仅深入存在缺漏的子区间 [lo .. hi]
+        const binaryLocate = async (
+          lo: number,
+          hi: number,
+          missingInSubRange: number,
+          missingBeforeLo: number
+        ): Promise<void> => {
+          if (
+            this.shouldStopCurrentCycle ||
+            lo > hi ||
+            missingInSubRange <= 0 ||
+            scannedPages >= MAX_BINARY_REQUESTS
+          ) {
+            return
+          }
+
+          const mid = (lo + hi) >>> 1
+          if (visitedPages.has(mid)) return
+
+          this.statusText = `正在二分跳页定位 [${cfg.label}] (${startDate}~${endDate}) 第 ${mid}/${totalPages} 页 (已查 ${scannedPages} 页，找到 ${missingRawRows.length} 条)...`
+          this.broadcastState()
+
+          const midWrap = await fetchAndScanPage(mid)
+          if (this.shouldStopCurrentCycle) return
+          const rows = midWrap.res.rows
+          if (rows.length === 0) return
+
+          const firstIdOnMid = getNumericId(rows[0])
+          const expectedBeforeMid = (mid - 1) * actualStep
+          const localBeforeMid = countLocalGreater(firstIdOnMid)
+          // 区间 [1 .. mid-1] 累计缺漏数
+          const totalMissingBeforeMid = Math.max(0, expectedBeforeMid - localBeforeMid)
+          // 左半边 [lo .. mid-1] 的缺漏数
+          const missingLeft = Math.max(0, totalMissingBeforeMid - missingBeforeLo)
+          // 右半边 [mid+1 .. hi] 的缺漏数
+          const missingRight = Math.max(0, missingInSubRange - missingLeft - midWrap.newlyFoundOnPage)
+
+          if (missingLeft > 0 && !this.shouldStopCurrentCycle) {
+            await binaryLocate(lo, mid - 1, missingLeft, missingBeforeLo)
+          }
+          if (missingRight > 0 && !this.shouldStopCurrentCycle) {
+            await binaryLocate(
+              mid + 1,
+              hi,
+              missingRight,
+              missingBeforeLo + missingLeft + midWrap.newlyFoundOnPage
+            )
+          }
+        }
+
+        const remainingMissing = Math.max(0, totalMissingInWindow - missingRawRows.length)
+        if (remainingMissing > 0 && !this.shouldStopCurrentCycle) {
+          await binaryLocate(2, totalPages - 1, remainingMissing, p1Wrap.newlyFoundOnPage)
+        }
+      }
+
+      let repairedCount = 0
+      if (autoRepair && missingRawRows.length > 0) {
+        repairedCount = this.mapAndUpsert(source, missingRawRows)
+      }
+
+      const localAfter = this.db.maintenance.getCounts()[source]
+      const localOnlyCount = Math.max(0, localAfter - remoteTotal)
+      this.db.syncState.update(source, {
+        ...(isCustomRange ? {} : { totalRemote: remoteTotal }),
+        syncedRows: localAfter,
+        lastSyncAt: Date.now(),
+      })
+
+      const stoppedTag = this.shouldStopCurrentCycle ? '（已手动停止）' : ''
+      const msg = `[二分查缺漏] ${cfg.label} (${startDate}~${endDate}): 仅请求 ${scannedPages}/${totalPages} 页 · 区间远端 ${remoteTotal} / 本地 ${localBefore}→${localAfter} / 发现缺漏 ${missingRawRows.length} 条${repairedCount > 0 ? `（已自动补齐 ${repairedCount} 条）` : ''
+        }${stoppedTag}`
+      this.statusText = msg
+      this.pushLog(true, msg)
+      this.broadcastState()
+
+      return {
+        ok: true,
+        source,
+        remoteTotal,
+        localBefore,
+        localAfter,
+        missingCount: missingRawRows.length,
+        repairedCount,
+        localOnlyCount,
+        scannedPages,
+        totalPages,
+        missingItems,
+      }
+    } catch (err: any) {
+      const msg = err?.message || '核对缺漏失败'
+      this.statusText = `[二分查缺漏] ${cfg.label} 失败: ${msg}`
+      this.pushLog(false, this.statusText)
+      this.broadcastState()
+      return {
+        ok: false,
+        source,
+        remoteTotal: 0,
+        localBefore,
+        localAfter: this.db.maintenance.getCounts()[source],
+        missingCount: 0,
+        repairedCount: 0,
+        localOnlyCount: 0,
+        scannedPages: 0,
+        totalPages: 0,
+        missingItems: [],
+        error: msg,
+      }
+    }
+  }
+
+  private async requestTab1Json(options: {
+    pathnameAndSearch: string
+    method: 'GET' | 'POST'
+    body?: any
+  }): Promise<any> {
+    const allowedOrigin = this.siteProfile.allowedOrigin
+    const view = this.tab1ViewGetter()
+    const wc = view && !view.webContents.isDestroyed() ? view.webContents : null
+    const currentUrl = wc?.getURL() || ''
+
+    if (wc && currentUrl.startsWith(allowedOrigin)) {
+      try {
+        const res = await wc.executeJavaScript(
+          `(async function() {
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(), 45000);
+            try {
+              const resp = await fetch(${JSON.stringify(options.pathnameAndSearch)}, {
+                method: ${JSON.stringify(options.method)},
+                credentials: 'include',
+                signal: ctrl.signal,
+                headers: {
+                  'accept': 'application/json, text/javascript, */*; q=0.01',
+                  'accept-language': 'zh-CN',
+                  'content-type': ${JSON.stringify(
+            options.method === 'POST'
+              ? 'application/json'
+              : 'application/x-www-form-urlencoded'
+          )},
+                  'lang': 'zh-CN',
+                  'x-requested-with': 'XMLHttpRequest'
+                },
+                body: ${options.method === 'POST' && options.body !== undefined
+            ? JSON.stringify(JSON.stringify(options.body))
+            : 'undefined'
+          }
+              });
+              return await resp.json();
+            } finally {
+              clearTimeout(timer);
+            }
+          })()`,
+          true
+        )
+        if (res && typeof res === 'object') {
+          return res
+        }
+      } catch {
+        // fallback to session cookie fetch
+      }
+    }
+
+    const ses = session.fromPartition(PARTITION_NAME)
+    const cookies = await ses.cookies.get({ url: allowedOrigin })
+    const cookieHeader = cookies.map((c) => `${c.name}=${c.value}`).join('; ')
+    if (!cookieHeader) {
+      throw new Error(`站点 ${this.siteProfile.id} 尚未登录，无法获取 Cookie（请切换至该站点登录一次）`)
+    }
+
+    const controller = new AbortController()
+    const timeout = setTimeout(() => controller.abort(), 45000)
+    try {
+      const resp = await fetch(`${allowedOrigin}${options.pathnameAndSearch}`, {
+        method: options.method,
+        signal: controller.signal,
+        headers: {
+          accept: 'application/json, text/javascript, */*; q=0.01',
+          'accept-language': 'zh-CN',
+          'content-type':
+            options.method === 'POST' ? 'application/json' : 'application/x-www-form-urlencoded',
+          cookie: cookieHeader,
+          lang: 'zh-CN',
+          'x-requested-with': 'XMLHttpRequest',
+        },
+        body:
+          options.method === 'POST' && options.body !== undefined
+            ? JSON.stringify(options.body)
+            : undefined,
+      })
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status}`)
+      }
+      return await resp.json()
+    } finally {
+      clearTimeout(timeout)
+    }
+  }
+
+  private async fetchSourcePage(
+    source: Tab5SyncSource,
+    pageNumber: number,
+    pageSize: number,
+    startDate: string,
+    endDate: string,
+    offsetStep?: number,
+    extraTaskType?: number | '',
+    extraIsGet?: number | '',
+    sortByGetTimeDesc = false,
+    rewardTimeType: 1 | 2 = 1
+  ): Promise<{ total: number; rows: any[] }> {
+    const step = offsetStep && offsetStep > 0 ? offsetStep : pageSize
+    const offset = (pageNumber - 1) * step
+
+    try {
+      if (source === 'users') {
+        const resp = await this.requestTab1Json({
+          pathnameAndSearch: '/user/list',
+          method: 'POST',
+          body: {
+            offset,
+            limit: pageSize,
+            // 后台会员列表按注册时间筛选的参数名是 registerStartTime/registerEndTime，传 startTime/endTime 会被忽略并返回全部会员
+            registerStartTime: startDate,
+            registerEndTime: endDate,
+            account: '',
+            currency: '',
+            registerSource: '',
+            channelSource: '',
+            firstRecharge: '',
+            rechargeDaysType: -1,
+            registerChannel: '',
+            videoBuy: null,
+            testTierFilter: '2',
+            pageSize,
+            pageNumber,
+          },
+        })
+        if (!resp || resp.code !== 200) {
+          throw new Error(resp?.msg || `/user/list 第 ${pageNumber} 页请求失败`)
+        }
+        return {
+          total: Number(resp.data?.total ?? 0),
+          rows: Array.isArray(resp.data?.result) ? resp.data.result : [],
+        }
+      }
+
+      if (source === 'recharges') {
+        const resp = await this.requestTab1Json({
+          pathnameAndSearch: '/transferMoney/list',
+          method: 'POST',
+          body: {
+            offset,
+            limit: pageSize,
+            userAccount: '',
+            orderStatus: '',
+            startTime: `${startDate} 00:00:00`,
+            endTime: `${endDate} 23:59:59`,
+            timeSearchType: '2',
+            tripartiteId: null,
+            orderIndex: '',
+            rechargeOrderMoney: '',
+            testTierFilter: '2',
+            pageNumber,
+            pageSize,
+          },
+        })
+        if (!resp || resp.code !== 200) {
+          throw new Error(resp?.msg || `/transferMoney/list 第 ${pageNumber} 页请求失败`)
+        }
+        return {
+          total: Number(resp.data?.total ?? 0),
+          rows: Array.isArray(resp.data?.result) ? resp.data.result : [],
+        }
+      }
+
+      if (source === 'withdraws') {
+        const qs = `/withdraw/list?offset=${offset}&limit=${pageSize}&userAccount=&orderStatus=&startTime=${encodeURIComponent(
+          `${startDate} 00:00:00`
+        )}&endTime=${encodeURIComponent(
+          `${endDate} 23:59:59`
+        )}&timeSearchType=2&tripartiteId=&financeAuditWithdrawType=&withdrawOrderMoney=&testTierFilter=2&pageNumber=${pageNumber}&pageSize=${pageSize}&_=${Date.now()}`
+        const resp = await this.requestTab1Json({
+          pathnameAndSearch: qs,
+          method: 'GET',
+        })
+        if (!resp || resp.code !== 200) {
+          throw new Error(resp?.msg || `/withdraw/list 第 ${pageNumber} 页请求失败`)
+        }
+        return {
+          total: Number(resp.data?.total ?? 0),
+          rows: Array.isArray(resp.data?.result) ? resp.data.result : [],
+        }
+      }
+
+      if (source === 'patrons') {
+        const token = await this.tokenResolver()
+        if (!token) {
+          throw new Error('窗口 2 尚未登录或未获取到 Token，无法拉取养客记录')
+        }
+        const startTs = Math.floor(Date.parse(`${startDate}T00:00:00+07:00`) / 1000)
+        const endTs = Math.floor(Date.parse(`${endDate}T23:59:59+07:00`) / 1000)
+        const queryParams: Record<string, any> = {
+          page: pageNumber,
+          size: pageSize,
+          agent_id: this.siteProfile.agentId,
+          type: 14,
+          start_time: startTs,
+          end_time: endTs,
+        }
+        let res = await executeTab2EncryptedRequest({
+          url: '/v2/user/getUserPatronControlLogList',
+          method: 'GET',
+          params: queryParams,
+          token,
+        })
+        for (
+          let retry = 1;
+          !res.ok && (res.status === 403 || res.status === 429 || res.status === 0) && retry <= 2;
+          retry++
+        ) {
+          await new Promise((r) => setTimeout(r, 400 * retry))
+          res = await executeTab2EncryptedRequest({
+            url: '/v2/user/getUserPatronControlLogList',
+            method: 'GET',
+            params: queryParams,
+            token,
+          })
+        }
+        if (!res.ok) {
+          throw new Error(res.error || `/v2/user/getUserPatronControlLogList 第 ${pageNumber} 页 HTTP ${res.status} 失败`)
+        }
+        const body = res.decryptedData
+        if (!body || (body.code !== 1 && body.code !== 200 && body.code !== 0)) {
+          throw new Error(body?.msg || '窗口 2 养客接口返回异常或 Token 已过期')
+        }
+        return {
+          total: Number(body?.data?.total ?? 0),
+          rows: Array.isArray(body?.data?.list) ? body.data.list : [],
+        }
+      }
+
+      const taskTypeParam =
+        extraTaskType !== undefined && extraTaskType !== '' ? String(extraTaskType) : ''
+      const isGetParam =
+        extraIsGet !== undefined && extraIsGet !== '' ? String(extraIsGet) : ''
+      // timeType=1 按领取时间筛选（只含已领取记录，用于同步领取状态）；timeType=2 为按创建时间筛选
+      const qs = `/rewardRecord/list?offset=${offset}&limit=${pageSize}&startTime=${encodeURIComponent(
+        startDate
+      )}&endTime=${encodeURIComponent(
+        endDate
+      )}&searchType=2&searchValue=&taskType=${encodeURIComponent(
+        taskTypeParam
+      )}&currency=&taskSonType=&isGet=${encodeURIComponent(
+        isGetParam
+      )}&timeType=${rewardTimeType}&testTierFilter=2${
+        // 默认按记录 id 倒序；按领取时间倒序时新领取的记录（无论哪天创建）总在最前面，用于每分钟增量
+        sortByGetTimeDesc ? '&sortField=getTime&sortDirection=desc' : ''
+      }&_=${Date.now()}`
+      const resp = await this.requestTab1Json({
+        pathnameAndSearch: qs,
+        method: 'GET',
+      })
+      if (!resp || resp.code !== 200) {
+        throw new Error(resp?.msg || `/rewardRecord/list 第 ${pageNumber} 页请求失败`)
+      }
+      return {
+        total: Number(resp.data?.total ?? 0),
+        rows: Array.isArray(resp.data?.list) ? resp.data.list : [],
+      }
+    } finally {
+      // 每次请求完成后统一停顿 100ms (TAB5_PAGE_DELAY_MS)，避免高频刷爆服务器
+      if (TAB5_PAGE_DELAY_MS > 0 && !this.shouldStopCurrentCycle) {
+        await new Promise((r) => setTimeout(r, TAB5_PAGE_DELAY_MS))
+      }
+    }
+  }
+
+  /**
+   * 原始行的本地主键，与 mapAndUpsert 中各表主键规则一致；不会入库的行（测试层级会员）返回 ''
+   */
+  private rawRowKey(source: Tab5SyncSource, raw: any): string {
+    if (source === 'users') {
+      const tierName = String(raw?.userTierName ?? raw?.tierName ?? '').trim()
+      if (tierName.includes('测试')) return ''
+      return String(raw?.userId ?? raw?.id ?? '').trim()
+    }
+    if (source === 'recharges') {
+      return String(raw?.id ?? raw?.orderNo ?? raw?.orderId ?? raw?.tradeNo ?? raw?.thirdOrderNo ?? '').trim()
+    }
+    if (source === 'withdraws') {
+      return String(raw?.id ?? raw?.orderNo ?? raw?.orderId ?? raw?.tradeNo ?? '').trim()
+    }
+    if (source === 'patrons') {
+      const account3dId = String(raw?.account3d_id ?? '').trim()
+      const opType = Number(raw?.op_type ?? 0) || 0
+      const saveSec = Number(raw?.save_time_stamp ?? 0) || 0
+      return `${String(raw?.id ?? '').trim()}_${account3dId}_${opType}_${saveSec}`
+    }
+    return String(raw?.id ?? raw?.recordId ?? raw?.orderNo ?? '').trim()
+  }
+
+  /**
+   * 当前页最后 20 条中是否有本地还没有的记录（必须在写入前调用）。都已存在说明已追平，不必翻下一页
+   */
+  private tailHasNewRows(source: Tab5SyncSource, rawRows: any[]): boolean {
+    const tailKeys = rawRows
+      .slice(-INCREMENTAL_TAIL_ROWS)
+      .map((r) => this.rawRowKey(source, r))
+      .filter(Boolean)
+    if (tailKeys.length === 0) return false
+    const existing = this.db.maintenance.filterExistingKeys(source, tailKeys)
+    return tailKeys.some((k) => !existing.has(k))
+  }
+
+  private mapAndUpsert(source: Tab5SyncSource, rawRows: any[]): number {
+    if (!rawRows || rawRows.length === 0) return 0
+
+    if (source === 'users') {
+      const records: Tab5UserRecord[] = []
+      for (const u of rawRows) {
+        const tierName = String(u?.userTierName ?? u?.tierName ?? '').trim()
+        if (tierName.includes('测试')) continue
+        const userId = String(u?.userId ?? u?.id ?? '').trim()
+        const account = String(u?.account ?? u?.userAccount ?? '').trim()
+        if (!userId && !account) continue
+        const regRaw =
+          u?.regTime ?? u?.registerTime ?? u?.createTime ?? u?.registerTimeFormatter ?? ''
+        const regTs = parseTimestampMs(regRaw)
+        const firstRaw = u?.firstRechargeTime ?? u?.firstRechargeTimeFormatter ?? ''
+        const firstTs = parseTimestampMs(firstRaw)
+        const loginRaw = u?.lastActiveTime ?? u?.lastLoginTime ?? u?.loginTime ?? ''
+        const lastActiveTs = parseTimestampMs(loginRaw)
+        const totalRecharge = parseMoney(u?.totalRecharge ?? u?.rechargeMoney ?? u?.rechargeAmount)
+        const totalWithdraw = parseMoney(u?.totalWithdraw ?? u?.withdrawMoney ?? u?.withdrawAmount)
+        const netDiff =
+          u?.totalRechargeSubWithdraw !== undefined && u?.totalRechargeSubWithdraw !== null && u?.totalRechargeSubWithdraw !== ''
+            ? parseMoney(u.totalRechargeSubWithdraw)
+            : Number((totalRecharge - totalWithdraw).toFixed(2))
+        records.push({
+          userId: userId || account,
+          account,
+          channelSource: String(u?.channelSource ?? '').trim(),
+          registerChannel: String(u?.registerChannelName ?? u?.registerChannel ?? '').trim(),
+          registerSource: String(u?.registerSource ?? u?.registerSourceFormatter ?? '').trim(),
+          vipLevel: Number(u?.vipLevel ?? u?.vip ?? 0) || 0,
+          currency: String(u?.currency ?? u?.currencyDesc ?? '').trim(),
+          balance: parseMoney(u?.totalBalance ?? u?.balance ?? u?.accountBalance ?? u?.money),
+          totalRecharge,
+          totalWithdraw,
+          netDiff,
+          rechargeCount: Number(u?.rechargeTimes ?? u?.rechargeCount ?? 0) || 0,
+          withdrawCount: Number(u?.withdrawTimes ?? u?.withdrawCount ?? 0) || 0,
+          firstRechargeAmount: parseMoney(u?.firstRechargeMoney ?? u?.firstRechargeAmount),
+          firstRechargeTime: formatTimeText(firstRaw, firstTs),
+          firstRechargeTs: firstTs,
+          registerTime: formatTimeText(regRaw, regTs),
+          registerTs: regTs,
+          registerDate: formatDateFromTsOrText(regTs, regRaw),
+          lastLoginTime: formatTimeText(loginRaw, lastActiveTs),
+          lastActiveTs,
+          parentAccount: String(u?.parentAccount ?? u?.inviteAccount ?? '').trim(),
+          agentAccount: String(u?.agentAccount ?? u?.topAgentAccount ?? '').trim(),
+          remark: String(u?.remark ?? '').trim(),
+        })
+      }
+      return this.db.users.upsert(records).insertedOrUpdated
+    }
+
+    if (source === 'recharges') {
+      const records: Tab5RechargeRecord[] = []
+      for (const r of rawRows) {
+        // 注意：orderIndex 是「第几次充值」序号，绝对不能用作订单主键！
+        const orderKey = String(
+          r?.id ?? r?.orderNo ?? r?.orderId ?? r?.tradeNo ?? r?.thirdOrderNo ?? ''
+        ).trim()
+        if (!orderKey) continue
+        const status = Number(r?.orderStatus ?? 0) || 0
+        const statusText = String(r?.orderStatusFormatter ?? r?.orderStatusName ?? status).trim()
+        const isSuccess = status === 2 || status === 13 || statusText.includes('成功') ? 1 : 0
+        const createRaw = r?.createTime ?? r?.createTimeFormatter ?? r?.placeTime ?? ''
+        const createTs = parseTimestampMs(createRaw)
+        const completeRaw = r?.completeTime ?? r?.completeTimeFormatter ?? r?.callbackTime ?? ''
+        const completeTs = parseTimestampMs(completeRaw)
+        const eventTs = completeTs || createTs
+        const orderMoney = parseMoney(
+          r?.rechargeOrderMoney ?? r?.rechargeOrderMoneyFormatter ?? r?.orderMoney
+        )
+        const actualMoney = parseMoney(
+          r?.rechargeMoney ?? r?.rechargeMoneyFormatter ?? r?.actualMoney ?? orderMoney
+        )
+        records.push({
+          orderKey,
+          orderNo: String(r?.rechargeOrderNumber ?? r?.orderNo ?? '').trim(),
+          userId: String(r?.userId ?? '').trim(),
+          userAccount: String(r?.userAccount ?? r?.account ?? '').trim(),
+          orderStatus: status,
+          orderStatusText: statusText,
+          isSuccess,
+          tripartiteId: String(r?.tripartiteId ?? '').trim(),
+          channelName: String(
+            r?.tripartiteName ?? r?.channelName ?? r?.payChannelName ?? r?.tripartiteId ?? ''
+          ).trim(),
+          orderMoney,
+          actualMoney: actualMoney || orderMoney,
+          currency: String(r?.currency ?? r?.currencyDesc ?? '').trim(),
+          createTime: formatTimeText(createRaw, createTs),
+          createTs,
+          completeTime: formatTimeText(completeRaw, completeTs),
+          completeTs,
+          eventTs,
+          eventDate: formatDateFromTsOrText(eventTs, completeRaw || createRaw),
+        })
+      }
+      const res = this.db.orders.upsertRecharges(records)
+      // 仅对新增成功单、或状态/金额发生变更（含 0→1 待支付转成功 与 1→0 冲正/撤销）的会员触发幂等重算
+      if (res.affectedAccounts.length > 0 || res.affectedUserIds.length > 0) {
+        this.db.users.recomputeStats(res.affectedAccounts, res.affectedUserIds)
+      }
+      return res.insertedOrUpdated
+    }
+
+    if (source === 'withdraws') {
+      const records: Tab5WithdrawRecord[] = []
+      for (const w of rawRows) {
+        const orderKey = String(
+          w?.id ?? w?.orderNo ?? w?.orderId ?? w?.tradeNo ?? ''
+        ).trim()
+        if (!orderKey) continue
+        const status = Number(w?.orderStatus ?? 0) || 0
+        const statusText = String(w?.orderStatusFormatter ?? w?.orderStatusName ?? status).trim()
+        const isRejectedOrFailed =
+          statusText.includes('拒绝') ||
+          statusText.includes('取消') ||
+          statusText.includes('失败') ||
+          statusText.includes('超时')
+        const isSuccess =
+          !isRejectedOrFailed &&
+            (status === 9 ||
+              statusText.includes('成功') ||
+              statusText.includes('已出款') ||
+              statusText.includes('已打款'))
+            ? 1
+            : 0
+        const createRaw = w?.createTime ?? w?.createTimeFormatter ?? w?.applyTime ?? ''
+        const createTs = parseTimestampMs(createRaw)
+        const completeRaw = w?.completeTime ?? w?.completeTimeFormatter ?? w?.auditTime ?? ''
+        const completeTs = parseTimestampMs(completeRaw)
+        const eventTs = completeTs || createTs
+        const orderMoney = parseMoney(
+          w?.withdrawOrderMoney ?? w?.withdrawOrderMoneyFormatter ?? w?.orderMoney
+        )
+        const actualMoney = parseMoney(
+          w?.withdrawMoney ?? w?.actualMoney ?? w?.realMoney ?? orderMoney
+        )
+        records.push({
+          orderKey,
+          orderNo: String(w?.withdrawOrderNumber ?? w?.orderNo ?? '').trim(),
+          userId: String(w?.userId ?? '').trim(),
+          userAccount: String(w?.userAccount ?? w?.account ?? '').trim(),
+          orderStatus: status,
+          orderStatusText: statusText,
+          isSuccess,
+          tripartiteId: String(w?.tripartiteId ?? '').trim(),
+          channelName: String(
+            w?.tripartiteName ?? w?.channelName ?? w?.bankName ?? w?.tripartiteId ?? ''
+          ).trim(),
+          withdrawType: String(
+            w?.financeAuditWithdrawTypeFormatter ?? w?.withdrawType ?? ''
+          ).trim(),
+          orderMoney,
+          actualMoney: actualMoney || orderMoney,
+          fee: parseMoney(w?.fee ?? w?.withdrawFee ?? w?.serviceFee),
+          currency: String(w?.currency ?? w?.currencyDesc ?? '').trim(),
+          createTime: formatTimeText(createRaw, createTs),
+          createTs,
+          completeTime: formatTimeText(completeRaw, completeTs),
+          completeTs,
+          eventTs,
+          eventDate: formatDateFromTsOrText(eventTs, completeRaw || createRaw),
+        })
+      }
+      const res = this.db.orders.upsertWithdraws(records)
+      // 仅对新增成功单、或状态/金额发生变更（含 0→1 审核通过出款 与 1→0 退单/驳回）的会员触发幂等重算
+      if (res.affectedAccounts.length > 0 || res.affectedUserIds.length > 0) {
+        this.db.users.recomputeStats(res.affectedAccounts, res.affectedUserIds)
+      }
+      return res.insertedOrUpdated
+    }
+
+    if (source === 'patrons') {
+      const OP_MAP: Record<number, string> = {
+        0: '自动开启',
+        1: '手动开启',
+        2: '手动关闭',
+        3: '达成条件关闭',
+        4: '超时关闭',
+      }
+      const SPEED_MAP: Record<number, string> = {
+        0: '快速养客',
+        1: '慢速养客',
+        2: '极速养客',
+      }
+      const records: Tab5PatronRecord[] = []
+      for (const item of rawRows) {
+        const account3dId = String(item?.account3d_id ?? '').trim()
+        const userAccount = String(item?.account3d ?? '').trim()
+        const opType = Number(item?.op_type ?? 0) || 0
+        const patronType = Number(item?.patron_type ?? 0) || 0
+        const saveSec = Number(item?.save_time_stamp ?? 0) || 0
+        const saveTs = saveSec > 1e12 ? saveSec : saveSec * 1000
+        // 窗口 2 养客 id 为 18 位雪花整数，JSON.parse 会因超出 Number.MAX_SAFE_INTEGER 丢失末两位精度导致主键碰撞覆盖，
+        // 必须拼接 account3dId + opType + saveSec 构成唯一复合主键
+        const rawId = String(item?.id ?? '').trim()
+        const recordKey = `${rawId}_${account3dId}_${opType}_${saveSec}`
+        if (!recordKey) continue
+        records.push({
+          recordKey,
+          agentId: Number(item?.agent_id ?? this.siteProfile.agentId) || 0,
+          agentName: String(item?.agent_name ?? '').trim(),
+          account3dId,
+          userAccount,
+          userId: String(item?.user_id ?? '').trim(),
+          opType,
+          opTypeText: OP_MAP[opType] || `状态${opType}`,
+          patronType,
+          patronTypeText: SPEED_MAP[patronType] || `类型${patronType}`,
+          presetAmount: Number((Number(item?.amount ?? 0) / 10000).toFixed(2)),
+          giftAmount: Number((Number(item?.patron_gift_amount ?? 0) / 10000).toFixed(2)),
+          betCount: Number(item?.patron_bet_count ?? 0) || 0,
+          successBetCount: Number(item?.patron_success_bet_count ?? 0) || 0,
+          currency: String(item?.currency_name ?? 'IDR').trim(),
+          saveTs,
+          eventDate: formatDateFromTsOrText(saveTs),
+          saveTime: formatTimeText('', saveTs),
+        })
+      }
+      return this.db.patrons.upsert(records).insertedOrUpdated
+    }
+
+    return this.db.rewards.upsert(this.mapRewardRecords(rawRows)).insertedOrUpdated
+  }
+
+  /**
+   * 把 /rewardRecord/list 原始行映射为本地 rewards 记录
+   */
+  private mapRewardRecords(rawRows: any[]): Tab5RewardRecord[] {
+    const TASK_TYPE_NAME_TO_ID: Record<string, number> = {
+      VIP领取: 2,
+      推荐位: 3,
+      任务领取: 4,
+      下注奖励: 5,
+      活动领取: 6,
+      代理佣金: 7,
+      返水领取: 8,
+      '任务中心-新人': 9,
+      '任务中心-每日': 10,
+      '任务中心-每周': 11,
+      利息宝: 12,
+      公告: 13,
+      APP下载奖励: 14,
+    }
+    const pickStr = (...vals: any[]): string => {
+      for (const v of vals) {
+        if (typeof v === 'string' && v.trim()) return v.trim()
+        if (typeof v === 'number' && Number.isFinite(v)) return String(v)
+      }
+      return ''
+    }
+
+    const records: Tab5RewardRecord[] = []
+    for (const rw of rawRows) {
+      const userAccount = String(rw?.userAccount ?? rw?.account ?? '').trim()
+      const rawTypeStr = pickStr(rw?.taskType)
+      const rawSonStr = pickStr(rw?.taskSonType)
+      const taskType =
+        (Number(rw?.taskType) > 0 ? Number(rw?.taskType) : TASK_TYPE_NAME_TO_ID[rawTypeStr]) || 0
+      const taskSonType =
+        Number(rw?.taskSonType) > 0
+          ? Number(rw?.taskSonType)
+          : rawSonStr.includes('天降宝箱') || rawSonStr.includes('神秘彩金宝箱')
+            ? 53
+            : rawSonStr.includes('超级加倍')
+              ? 52
+              : 0
+      const createRaw = rw?.createTime ?? rw?.createTimeFormatter ?? rw?.rewardTime ?? ''
+      const createTs = parseTimestampMs(createRaw)
+      const getRaw = rw?.getTime ?? rw?.getTimeFormatter ?? ''
+      const getTs = parseTimestampMs(getRaw)
+      const eventTs = createTs || getTs
+      const prizeAmount = parseMoney(
+        rw?.prizeNum ?? rw?.prizeAmount ?? rw?.rewardMoney ?? rw?.money,
+        4
+      )
+      const recordKey =
+        String(rw?.id ?? rw?.recordId ?? rw?.orderNo ?? '').trim() ||
+        `${userAccount}_${taskType}_${taskSonType}_${eventTs}_${prizeAmount}`
+      if (!recordKey) continue
+      const actName = pickStr(rw?.activityNameFormat, rw?.activityName, rw?.taskName)
+      const taskNameParts = [rawTypeStr, rawSonStr, actName].filter(Boolean)
+      records.push({
+        recordKey,
+        userId: String(rw?.userId ?? '').trim(),
+        userAccount,
+        taskType,
+        taskSonType,
+        taskName: Array.from(new Set(taskNameParts)).join(' / '),
+        prizeAmount,
+        isClaimed: Boolean(rw?.getTime) || rw?.isGet === '已领取' || Number(rw?.isGet) === 1 ? 1 : 0,
+        getTime: formatTimeText(getRaw, getTs),
+        createTime: formatTimeText(createRaw, createTs),
+        eventTs,
+        eventDate: formatDateFromTsOrText(eventTs, createRaw || getRaw),
+        currency: pickStr(rw?.userCurrencyDesc, rw?.currency, rw?.currencyDesc),
+      })
+    }
+    return records
+  }
+
+  /**
+   * 日期区间对账：远端与本地条数不一致时二分缩小日期区间，定位到具体某天后交给 onDay 补齐。
+   * 相等的区间整段跳过，请求次数约 O(问题天数 × log 天数)；maxDays 限制本次最多处理几个问题日
+   */
+  private async bisectMismatchedDays(
+    startDate: string,
+    endDate: string,
+    remoteCount: (s: string, e: string) => Promise<number>,
+    localCount: (s: string, e: string) => number,
+    onDay: (day: string) => Promise<void>,
+    budget: { requests: number; daysLeft: number },
+    knownRemote?: number
+  ): Promise<number> {
+    if (this.shouldStopCurrentCycle || budget.daysLeft <= 0) return knownRemote ?? 0
+    let remote = knownRemote
+    if (remote === undefined) {
+      remote = await remoteCount(startDate, endDate)
+      budget.requests++
+    }
+    const local = localCount(startDate, endDate)
+    if (remote === local) return remote
+    if (startDate === endDate) {
+      // 本地多于远端（如会员后来被划入测试层级）无需补拉，仅远端多于本地时才处理
+      if (remote > local) {
+        budget.daysLeft--
+        await onDay(startDate)
+      }
+      return remote
+    }
+    const span = Math.round((Date.parse(`${endDate}T00:00:00Z`) - Date.parse(`${startDate}T00:00:00Z`)) / 86400000)
+    const mid = addDaysToDate(startDate, Math.floor(span / 2))
+    const leftRemote = await remoteCount(startDate, mid)
+    budget.requests++
+    await this.bisectMismatchedDays(startDate, mid, remoteCount, localCount, onDay, budget, leftRemote)
+    await this.bisectMismatchedDays(
+      addDaysToDate(mid, 1),
+      endDate,
+      remoteCount,
+      localCount,
+      onDay,
+      budget,
+      Math.max(0, remote - leftRemote)
+    )
+    return remote
+  }
+
+  /**
+   * 正序（第 1 页 → 末页）按创建时间（timeType=2，含未领取）拉取 rewards 某创建日（tType 为 '' 时整天不分大类，否则为该大类）的记录，按 id 找出本地缺漏记录。
+   * - 远端按 id 倒序：同步期间新创建的记录插在表头，正序翻页遇到插入只会重复、不会漏
+   * - 后端 offset 硬上限 10000（超过后始终返回 offset=10000 那一页）
+   * - stopWhenCaughtUp：本地该桶条数追平远端即停止翻页（增量用）；否则整桶拉完（查缺补漏用）
+   */
+  private async syncRewardBucket(
+    label: string,
+    day: string,
+    tType: number | '',
+    remoteTotal: number,
+    localKeys: Set<string>,
+    autoRepair: boolean,
+    stopWhenCaughtUp: boolean
+  ): Promise<{ missingRows: any[]; requests: number }> {
+    const pageSize = 100
+    const bucketName = tType === '' ? '全天' : `大类${tType}`
+    const localBucketCount = () =>
+      tType === ''
+        ? this.db.rewards.countByCreateDay(day, day)
+        : this.db.rewards.countByCreateDayTaskType(day).get(tType) || 0
+    if (remoteTotal > REWARD_OFFSET_CAP) {
+      this.pushLog(
+        false,
+        `[${label}] ${day} ${bucketName} 共 ${remoteTotal} 条，超过接口 offset 上限 ${REWARD_OFFSET_CAP}，超出部分无法拉取`
+      )
+    }
+    const totalPages = Math.min(
+      Math.ceil(remoteTotal / pageSize),
+      Math.floor(REWARD_OFFSET_CAP / pageSize)
+    )
+    const localBefore = localBucketCount()
+    const missingRows: any[] = []
+    let requests = 0
+    for (let p = 1; p <= totalPages && !this.shouldStopCurrentCycle; p++) {
+      this.updateSourceStatus('rewards', `[${label}] ${day} ${bucketName} 第${p}/${totalPages}页`)
+      const res = await this.fetchSourcePage('rewards', p, pageSize, day, day, pageSize, tType, '', false, 2)
+      requests++
+      if (res.rows.length === 0) break
+      for (const r of res.rows) {
+        const key = String(r?.id ?? r?.recordId ?? r?.orderNo ?? '').trim()
+        if (!key || localKeys.has(key)) continue
+        localKeys.add(key)
+        missingRows.push(r)
+      }
+      // 整页入库：已存在的记录领取状态有变化也会一起刷新
+      if (autoRepair) this.mapAndUpsert('rewards', res.rows)
+      if (stopWhenCaughtUp) {
+        const localNow = autoRepair ? localBucketCount() : localBefore + missingRows.length
+        if (localNow >= remoteTotal) break
+      }
+    }
+    return { missingRows, requests }
+  }
+
+  /**
+   * rewards 单日对账（按创建日，含未领取）：先比按天总数，不一致再按大类比，只拉数量对不上的大类
+   */
+  private async reconcileRewardsDay(
+    label: string,
+    day: string,
+    localKeys: Set<string>,
+    autoRepair: boolean,
+    stopWhenCaughtUp: boolean
+  ): Promise<{ remoteTotal: number; localCount: number; missingRows: any[]; requests: number }> {
+    this.updateSourceStatus('rewards', `[${label}] 对账 ${day}`)
+    const probe = await this.fetchSourcePage('rewards', 1, 1, day, day, 1, '', '', false, 2)
+    let requests = 1
+    const localCount = this.db.rewards.countByCreateDay(day, day)
+    const missingRows: any[] = []
+    if (probe.total <= localCount) {
+      return { remoteTotal: probe.total, localCount, missingRows, requests }
+    }
+    const localByType = this.db.rewards.countByCreateDayTaskType(day)
+    let remoteTypeSum = 0
+    for (const tType of REWARD_SPLIT_TYPES) {
+      if (this.shouldStopCurrentCycle) break
+      const tProbe = await this.fetchSourcePage('rewards', 1, 1, day, day, 1, tType, '', false, 2)
+      requests++
+      remoteTypeSum += tProbe.total
+      if (tProbe.total <= (localByType.get(tType) || 0)) continue
+      const res = await this.syncRewardBucket(
+        label,
+        day,
+        tType,
+        tProbe.total,
+        localKeys,
+        autoRepair,
+        stopWhenCaughtUp
+      )
+      requests += res.requests
+      missingRows.push(...res.missingRows)
+    }
+    if (!this.shouldStopCurrentCycle && remoteTypeSum < probe.total) {
+      this.pushLog(
+        false,
+        `[${label}] ${day} 远端按天 ${probe.total} 条，大类 ${REWARD_SPLIT_TYPES[0]}~${REWARD_SPLIT_TYPES[REWARD_SPLIT_TYPES.length - 1]
+        } 合计仅 ${remoteTypeSum} 条，存在未覆盖的大类，请检查 REWARD_SPLIT_TYPES`
+      )
+    }
+    return { remoteTotal: probe.total, localCount, missingRows, requests }
+  }
+
+  /**
+   * users 单日补齐：正序拉完该注册日全部会员，按 userId 找出本地缺漏
+   */
+  private async reconcileUsersDay(
+    label: string,
+    day: string,
+    localKeys: Set<string>,
+    autoRepair: boolean
+  ): Promise<{ missingRows: any[]; requests: number }> {
+    const pageSize = 100
+    const missingRows: any[] = []
+    let requests = 0
+    let totalPages = 1
+    for (let p = 1; p <= totalPages && !this.shouldStopCurrentCycle; p++) {
+      this.updateSourceStatus('users', `[${label}] 补齐 ${day} 第${p}/${totalPages}页`)
+      const res = await this.fetchSourcePage('users', p, pageSize, day, day)
+      requests++
+      totalPages = Math.max(1, Math.ceil(res.total / pageSize))
+      if (res.rows.length === 0) break
+      for (const u of res.rows) {
+        const key = String(u?.userId ?? u?.id ?? '').trim()
+        if (!key || localKeys.has(key)) continue
+        localKeys.add(key)
+        missingRows.push(u)
+      }
+      if (autoRepair) this.mapAndUpsert('users', res.rows)
+    }
+    return { missingRows, requests }
+  }
+
+  /**
+   * 按日期区间二分对账 rewards（创建日）/ users（注册日），定位问题日后补齐
+   */
+  private async reconcileByDateRange(
+    source: 'rewards' | 'users',
+    startDate: string,
+    endDate: string,
+    autoRepair: boolean,
+    stopWhenCaughtUp: boolean,
+    maxDays = Infinity
+  ): Promise<{ remoteTotal: number; missingRows: any[]; requests: number; completed: boolean }> {
+    const label = source === 'rewards' ? '优惠明细' : '会员列表'
+    const localKeys = this.db.maintenance.getAllKeys(source)
+    const missingRows: any[] = []
+    const budget = { requests: 0, daysLeft: maxDays }
+    const remoteTotal = await this.bisectMismatchedDays(
+      startDate,
+      endDate,
+      async (s, e) => {
+        this.updateSourceStatus(source, `[${label}] 对账 ${s}~${e}`)
+        return (await this.fetchSourcePage(source, 1, 1, s, e, 1, '', '', false, 2)).total
+      },
+      (s, e) =>
+        source === 'rewards' ? this.db.rewards.countByCreateDay(s, e) : this.db.users.countByRegisterDay(s, e),
+      async (day) => {
+        const res =
+          source === 'rewards'
+            ? await this.reconcileRewardsDay(label, day, localKeys, autoRepair, stopWhenCaughtUp)
+            : await this.reconcileUsersDay(label, day, localKeys, autoRepair)
+        budget.requests += res.requests
+        missingRows.push(...res.missingRows)
+        if (res.missingRows.length > 0) {
+          this.pushLog(true, `[${label}] ${day} 发现缺漏 ${res.missingRows.length} 条${autoRepair ? '，已补齐' : ''}`)
+        }
+      },
+      budget
+    )
+    return {
+      remoteTotal,
+      missingRows,
+      requests: budget.requests,
+      completed: !this.shouldStopCurrentCycle && budget.daysLeft > 0,
+    }
+  }
+
+  /**
+   * 定时同步中的自动对账：最近 7 天（不含今天，已结束的日期远端条数不会再变）。
+   * 远端总数与上次对账完成时相同则直接跳过（仅 1 次请求）；每次最多补 1 个问题日，避免拖慢同步周期
+   */
+  private async autoReconcileRecent(source: 'rewards' | 'users', endDate: string): Promise<void> {
+    const end = addDaysToDate(endDate, -1)
+    const start = addDaysToDate(endDate, -7)
+    const cacheKey = `${source}:${start}~${end}`
+    try {
+      const probe = await this.fetchSourcePage(source, 1, 1, start, end, 1, '', '', false, 2)
+      if (this.autoReconcileCache.get(cacheKey) === probe.total) return
+      const res = await this.reconcileByDateRange(source, start, end, true, true, 1)
+      if (res.completed) this.autoReconcileCache.set(cacheKey, probe.total)
+    } catch (err: any) {
+      this.pushLog(false, `[${source}] 自动对账 ${start}~${end} 失败: ${err?.message || err}`)
+    }
+  }
+
+  /**
+   * 查缺补漏（rewards / users）：日期区间二分对账，替代旧的 ID 二分跳页
+   * （rewards 接口 offset 上限 10000 无法跳页；users 本地主键 userId 与远端排序无关，无法按 ID 二分）
+   */
+  private async checkMissingByDateRange(
+    source: 'rewards' | 'users',
+    autoRepair: boolean,
+    startDate: string,
+    endDate: string
+  ): Promise<Awaited<ReturnType<Tab5Controller['checkMissingIds']>>> {
+    const label = source === 'rewards' ? '优惠明细' : '会员列表'
+    const localCount = () =>
+      source === 'rewards'
+        ? this.db.rewards.countByCreateDay(startDate, endDate)
+        : this.db.users.countByRegisterDay(startDate, endDate)
+    const localBefore = localCount()
+    this.statusText = `正在按日期二分对账 [${label}] (${startDate} ~ ${endDate})...`
+    this.broadcastState()
+    try {
+      const res = await this.reconcileByDateRange(source, startDate, endDate, autoRepair, false)
+      const localAfter = localCount()
+      const repairedCount = autoRepair ? res.missingRows.length : 0
+      this.db.syncState.update(source, {
+        syncedRows: this.db.maintenance.getCounts()[source],
+        lastSyncAt: Date.now(),
+      })
+      const stoppedTag = this.shouldStopCurrentCycle ? '（已手动停止）' : ''
+      const msg = `[日期二分对账] ${label} (${startDate}~${endDate}): 请求 ${res.requests} 次 · 区间远端 ${res.remoteTotal} / 本地 ${localBefore}→${localAfter} / 发现缺漏 ${res.missingRows.length} 条${repairedCount > 0 ? `（已自动补齐 ${repairedCount} 条）` : ''
+        }${stoppedTag}`
+      this.statusText = msg
+      this.pushLog(true, msg)
+      this.activeSourceStatus.delete(source)
+      this.broadcastState()
+      return {
+        ok: true,
+        source,
+        remoteTotal: res.remoteTotal,
+        localBefore,
+        localAfter,
+        missingCount: res.missingRows.length,
+        repairedCount,
+        localOnlyCount: Math.max(0, localAfter - res.remoteTotal),
+        scannedPages: res.requests,
+        totalPages: Math.ceil(res.remoteTotal / 100),
+        missingItems: res.missingRows.slice(0, 200).map((raw) =>
+          source === 'rewards'
+            ? {
+              key: String(raw?.id ?? ''),
+              account: String(raw?.userAccount ?? raw?.account ?? ''),
+              amount: parseMoney(raw?.prizeNum ?? raw?.prizeAmount ?? raw?.rewardMoney),
+              status: raw?.getTime ? '已领取' : '未领取',
+              createTime: String(raw?.createTime ?? ''),
+              completeTime: String(raw?.getTime ?? ''),
+              page: 0,
+            }
+            : {
+              key: String(raw?.userId ?? raw?.id ?? ''),
+              account: String(raw?.account ?? raw?.userAccount ?? ''),
+              amount: parseMoney(raw?.totalRecharge ?? raw?.rechargeMoney),
+              status: String(raw?.channelSource ?? '-'),
+              createTime: String(raw?.regTime ?? raw?.registerTime ?? ''),
+              completeTime: String(raw?.lastActiveTime ?? raw?.lastLoginTime ?? ''),
+              page: 0,
+            }
+        ),
+      }
+    } catch (err: any) {
+      const msg = err?.message || '核对缺漏失败'
+      this.statusText = `[日期二分对账] ${label} 失败: ${msg}`
+      this.pushLog(false, this.statusText)
+      this.activeSourceStatus.delete(source)
+      this.broadcastState()
+      return {
+        ok: false,
+        source,
+        remoteTotal: 0,
+        localBefore,
+        localAfter: localCount(),
+        missingCount: 0,
+        repairedCount: 0,
+        localOnlyCount: 0,
+        scannedPages: 0,
+        totalPages: 0,
+        missingItems: [],
+        error: msg,
+      }
+    }
+  }
+
+  /**
+   * 优惠明细每分钟增量（不分大类），两种时间口径：
+   * - 按创建时间（timeType=2，按 id 倒序）：含未领取记录，新创建的排在最前面
+   * - 按领取时间（timeType=1，按领取时间倒序）：只含已领取记录，新领取的记录无论哪天创建都排在最前面，用于更新领取状态
+   * 当前页最后 20 条中有新记录或状态更新（领取状态/领取时间/金额变化）才翻下一页，否则结束，平时 1 页即结束；
+   * 空窗超过 offset 上限（约 1 万条）时剩余缺口交给最近 7 天自动对账 / 查缺补漏。
+   */
+  private async syncRewardsIncremental(
+    label: string,
+    endDate: string,
+    timeType: 1 | 2
+  ): Promise<{ pages: number; inserted: number; changed: number }> {
+    const modeText = timeType === 2 ? '创建时间' : '领取时间'
+    const pageSize = 100
+    // 昨天 ~ 今天：跨零点时昨天深夜的领取也能翻到
+    const rangeStart = addDaysToDate(endDate, -1)
+    const maxPages = Math.floor(REWARD_OFFSET_CAP / pageSize)
+    let pages = 0
+    let inserted = 0
+    let changed = 0
+    let hitCap = true
+    while (pages < maxPages && !this.shouldStopCurrentCycle) {
+      const page = pages + 1
+      this.updateSourceStatus('rewards', `[${label}] 增量(${modeText})第${page}页`)
+      const res = await this.fetchSourcePage(
+        'rewards',
+        page,
+        pageSize,
+        rangeStart,
+        endDate,
+        pageSize,
+        '',
+        '',
+        timeType === 1,
+        timeType
+      )
+      pages++
+      const diff = this.db.rewards.upsert(this.mapRewardRecords(res.rows))
+      inserted += diff.inserted
+      changed += diff.changed
+      const tailChanged = res.rows
+        .slice(-INCREMENTAL_TAIL_ROWS)
+        .some((r) => diff.changedKeys.has(this.rawRowKey('rewards', r)))
+      if (res.rows.length < pageSize || page * pageSize >= res.total || !tailChanged) {
+        hitCap = false
+        break
+      }
+    }
+    if (hitCap && !this.shouldStopCurrentCycle) {
+      this.pushLog(
+        false,
+        `[${label}] 增量(${modeText})已翻到接口上限 ${maxPages} 页仍有新数据，剩余缺口由自动对账/查缺补漏补齐`
+      )
+    }
+    return { pages, inserted, changed }
+  }
+
+  /**
+   * 优惠明细定时同步（历史已回溯完成，不再做分页回溯）：
+   * 每分钟增量（先按创建时间、再按领取时间，不分大类）+ 最近 7 天自动对账（分大类）；更早的缺口用「查缺补漏」或「重同步」处理
+   */
+  private async syncRewardsByDay(
+    label: string,
+    startDate: string,
+    endDate: string
+  ): Promise<{ netAdded: number; localTotal: number; progressText: string }> {
+    const beforeCount = this.db.maintenance.getCounts().rewards
+    const state = this.db.syncState.get('rewards')
+
+    // 1. 近 90 天真实远端总数 (limit=1 轻量请求)
+    let realRemoteTotal = state.totalRemote
+    try {
+      const totalProbe = await this.fetchSourcePage('rewards', 1, 1, startDate, endDate)
+      if (totalProbe.total > 0) realRemoteTotal = totalProbe.total
+    } catch { }
+
+    // 2. 每分钟增量（不分大类）：先按创建时间拉（含未领取），再按领取时间查一遍更新领取状态；整页无新增/无状态更新即停
+    const incCreate = await this.syncRewardsIncremental(label, endDate, 2)
+    const incGet = this.shouldStopCurrentCycle
+      ? { pages: 0, inserted: 0, changed: 0 }
+      : await this.syncRewardsIncremental(label, endDate, 1)
+
+    // 3. 自动对账最近 7 天：同步中断/休眠一段时间后自动补齐空窗期（远端总数不变时仅 1 次请求）
+    if (!this.shouldStopCurrentCycle) {
+      await this.autoReconcileRecent('rewards', endDate)
+    }
+
+    const afterCount = this.db.maintenance.getCounts().rewards
+    this.db.syncState.update('rewards', {
+      backfillDone: true,
+      nextPage: 0,
+      totalRemote: realRemoteTotal || afterCount,
+      syncedRows: afterCount,
+      lastSyncAt: Date.now(),
+      lastError: '',
+      windowStartDate: startDate,
+    })
+    return {
+      netAdded: Math.max(0, afterCount - beforeCount),
+      localTotal: afterCount,
+      progressText: `增量 创建${incCreate.pages}页/领取${incGet.pages}页 +${incCreate.inserted + incGet.inserted}新 ${incCreate.changed + incGet.changed}更新`,
+    }
+  }
+
+  private async syncUsersByChunks(
+    label: string,
+    pageSize: number,
+    endDate: string
+  ): Promise<{ netAdded: number; localTotal: number; progressText: string }> {
+    const beforeCount = this.db.maintenance.getCounts().users
+    const state = this.db.syncState.get('users')
+
+    // 1. 先拉近 7 天第 1 页保证新注册会员实时入库且绝不超时
+    const recentStart = addDaysToDate(endDate, -7)
+    this.updateSourceStatus('users', `[${label}] 近7天增量第1页`)
+    const recentP1 = await this.fetchSourcePage('users', 1, pageSize, recentStart, endDate)
+    let tailNew = this.tailHasNewRows('users', recentP1.rows)
+    this.mapAndUpsert('users', recentP1.rows)
+
+    if (state.backfillDone) {
+      // 增量追平：当前页最后 20 条有本地没有的会员才翻下一页，都已入库即停止
+      const totalPages = Math.max(1, Math.ceil(recentP1.total / pageSize))
+      let catchupPage = 2
+      while (tailNew && catchupPage <= totalPages && !this.shouldStopCurrentCycle) {
+        this.updateSourceStatus('users', `[${label}] 增量追平第${catchupPage}页`)
+        const pRes = await this.fetchSourcePage('users', catchupPage, pageSize, recentStart, endDate)
+        if (pRes.rows.length === 0) break
+        tailNew = this.tailHasNewRows('users', pRes.rows)
+        this.mapAndUpsert('users', pRes.rows)
+        catchupPage++
+      }
+
+      // 自动对账最近 7 天注册会员：同步中断一段时间后自动补齐空窗期（远端总数不变时仅 1 次请求）
+      if (!this.shouldStopCurrentCycle) {
+        await this.autoReconcileRecent('users', endDate)
+      }
+
+      const afterCount = this.db.maintenance.getCounts().users
+      this.db.syncState.update('users', {
+        backfillDone: true,
+        nextPage: 0,
+        syncedRows: afterCount,
+        lastSyncAt: Date.now(),
+        lastError: '',
+      })
+      return {
+        netAdded: Math.max(0, afterCount - beforeCount),
+        localTotal: afterCount,
+        progressText: catchupPage > 2 ? `增量追平(${catchupPage - 1}页)` : '增量正常',
+      }
+    }
+
+    // 2. 按 30 天分段从新往旧回溯全量历史会员（永久保存），连续 2 个 30 天分段为 0 条则认为历史已拉完
+    let chunkIdx = 0
+    let emptyChunks = 0
+    // 断点格式 CHUNK:分段:空段数[:F]，:F 表示正序翻页断点；旧版倒序断点没有 :F，续拉时从该分段第 2 页重来
+    const m = /^CHUNK:(\d+):(\d+)(:F)?$/.exec(state.windowStartDate)
+    let curPage = 0
+    if (m) {
+      chunkIdx = Number(m[1]) || 0
+      emptyChunks = Number(m[2]) || 0
+      curPage = m[3] && state.nextPage > 0 ? state.nextPage : 0
+    }
+    let pagesBudget = TAB5_BACKFILL_PAGES_PER_TICK
+    let backfillDone = false
+    let latestRemoteTotal = Math.max(state.totalRemote, recentP1.total)
+
+    while (pagesBudget > 0 && !this.shouldStopCurrentCycle && chunkIdx < 36) {
+      const chunkEnd = addDaysToDate(endDate, -(chunkIdx * 30))
+      const chunkStart = addDaysToDate(chunkEnd, -29)
+
+      this.updateSourceStatus('users', `[${label}] ${chunkStart}~${chunkEnd}`)
+      const cP1 = await this.fetchSourcePage('users', 1, pageSize, chunkStart, chunkEnd)
+      if (cP1.total > latestRemoteTotal) latestRemoteTotal = cP1.total
+      this.mapAndUpsert('users', cP1.rows)
+      pagesBudget--
+
+      if (cP1.total <= 0) {
+        emptyChunks++
+        chunkIdx++
+        curPage = 0
+        if (emptyChunks >= 2) {
+          backfillDone = true
+          break
+        }
+        continue
+      }
+
+      emptyChunks = 0
+      const actualStep = cP1.rows.length > 0 ? Math.min(pageSize, cP1.rows.length) : pageSize
+      const chunkTotalPages = Math.max(1, Math.ceil(cP1.total / actualStep))
+
+      if (chunkTotalPages <= 1) {
+        chunkIdx++
+        curPage = 0
+        continue
+      }
+
+      // 正序翻页：远端按 id 倒序且有新会员插入表头，倒序翻页会在页边界漏单，正序只会重复
+      if (curPage < 2) curPage = 2
+
+      while (curPage <= chunkTotalPages && pagesBudget > 0 && !this.shouldStopCurrentCycle) {
+        this.updateSourceStatus(
+          'users',
+          `[${label}] ${chunkStart}~${chunkEnd} 第${curPage}/${chunkTotalPages}页`
+        )
+        const pRes = await this.fetchSourcePage('users', curPage, pageSize, chunkStart, chunkEnd)
+        this.mapAndUpsert('users', pRes.rows)
+        curPage++
+        pagesBudget--
+        // 每拉完一页立即持久化断点，防止中途报错或关闭应用丢失进度
+        this.db.syncState.update('users', {
+          backfillDone: false,
+          nextPage: curPage,
+          totalRemote: latestRemoteTotal,
+          syncedRows: this.db.maintenance.getCounts().users,
+          lastSyncAt: Date.now(),
+          lastError: '',
+          windowStartDate: `CHUNK:${chunkIdx}:${emptyChunks}:F`,
+        })
+      }
+
+      if (curPage > chunkTotalPages) {
+        chunkIdx++
+        curPage = 0
+      }
+    }
+
+    if (chunkIdx >= 36) backfillDone = true
+    const afterCount = this.db.maintenance.getCounts().users
+    this.db.syncState.update('users', {
+      backfillDone,
+      nextPage: backfillDone ? 0 : curPage,
+      totalRemote: Math.max(latestRemoteTotal, afterCount),
+      syncedRows: afterCount,
+      lastSyncAt: Date.now(),
+      lastError: '',
+      windowStartDate: backfillDone ? 'ALL_DONE' : `CHUNK:${chunkIdx}:${emptyChunks}:F`,
+    })
+    return {
+      netAdded: Math.max(0, afterCount - beforeCount),
+      localTotal: afterCount,
+      progressText: backfillDone ? '全量完成' : `第${chunkIdx + 1}段第${curPage || 1}页`,
+    }
+  }
+
+  private async syncSingleSource(
+    source: Tab5SyncSource,
+    label: string,
+    pageSize: number,
+    startDate: string,
+    endDate: string
+  ): Promise<{ netAdded: number; localTotal: number; progressText: string }> {
+    if (source === 'rewards') {
+      return this.syncRewardsByDay(label, startDate, endDate)
+    }
+    if (source === 'users') {
+      const res = await this.syncUsersByChunks(label, pageSize, endDate)
+      // 远端总数统一按同步窗口内注册的会员统计，与面板「本地（窗口内）」口径一致
+      if (!this.shouldStopCurrentCycle) {
+        const probe = await this.fetchSourcePage('users', 1, 1, startDate, endDate)
+        this.db.syncState.update('users', { totalRemote: probe.total })
+      }
+      return res
+    }
+
+    const beforeCount = this.db.maintenance.getCounts()[source]
+    const state = this.db.syncState.get(source)
+
+    // 1. 先拉第 1 页：获取当前 90 天总条数 total，并同步最新增量数据
+    this.updateSourceStatus(source, `[${label}] 第1页增量`)
+
+    const page1 = await this.fetchSourcePage(source, 1, pageSize, startDate, endDate)
+    const page1TailNew = this.tailHasNewRows(source, page1.rows)
+    this.mapAndUpsert(source, page1.rows)
+    const totalRemote = page1.total
+    const actualStep = page1.rows.length > 0 ? Math.min(pageSize, page1.rows.length) : pageSize
+    const totalPages = Math.max(1, Math.ceil(totalRemote / actualStep))
+
+    // 2. 判断是「从最后一页往前历史回溯」还是「常规增量」
+    if (!state.backfillDone) {
+      let cursorPage: number
+      if (state.nextPage > 0 && state.windowStartDate === startDate) {
+        // 续拉时无论远端总数是否变化，至少多回退 1 页（把上次最后一页再拉一遍）；若总数增长则额外按增长页数补偿，彻底杜绝页边界漏单
+        const addedRemote = Math.max(0, totalRemote - state.totalRemote)
+        const shiftPages = Math.max(1, addedRemote > 0 ? Math.ceil(addedRemote / actualStep) + 1 : 1)
+        cursorPage = Math.min(totalPages, state.nextPage + shiftPages)
+      } else {
+        cursorPage = totalPages
+      }
+
+      if (cursorPage <= 1) {
+        const afterCount = this.db.maintenance.getCounts()[source]
+        this.db.syncState.update(source, {
+          backfillDone: true,
+          nextPage: 0,
+          totalRemote,
+          syncedRows: afterCount,
+          lastSyncAt: Date.now(),
+          lastError: '',
+          windowStartDate: startDate,
+        })
+        return {
+          netAdded: Math.max(0, afterCount - beforeCount),
+          localTotal: afterCount,
+          progressText: '回溯完成',
+        }
+      }
+
+      let pagesThisTick = 0
+      while (
+        cursorPage >= 2 &&
+        pagesThisTick < TAB5_BACKFILL_PAGES_PER_TICK &&
+        !this.shouldStopCurrentCycle
+      ) {
+        this.updateSourceStatus(source, `[${label}] 第${cursorPage}/${totalPages}页`)
+
+        const pageRes = await this.fetchSourcePage(source, cursorPage, pageSize, startDate, endDate)
+        this.mapAndUpsert(source, pageRes.rows)
+        cursorPage--
+        pagesThisTick++
+        // 每拉完一页立即持久化断点，防止中途报错或关闭应用丢失进度
+        this.db.syncState.update(source, {
+          backfillDone: cursorPage <= 1,
+          nextPage: cursorPage <= 1 ? 0 : cursorPage,
+          totalRemote,
+          syncedRows: this.db.maintenance.getCounts()[source],
+          lastSyncAt: Date.now(),
+          lastError: '',
+          windowStartDate: startDate,
+        })
+      }
+
+      const backfillDone = cursorPage <= 1
+      const nextPage = backfillDone ? 0 : cursorPage
+      const afterCount = this.db.maintenance.getCounts()[source]
+      this.db.syncState.update(source, {
+        backfillDone,
+        nextPage,
+        totalRemote,
+        syncedRows: afterCount,
+        lastSyncAt: Date.now(),
+        lastError: '',
+        windowStartDate: startDate,
+      })
+      return {
+        netAdded: Math.max(0, afterCount - beforeCount),
+        localTotal: afterCount,
+        progressText: backfillDone ? '回溯完成' : `回溯至第${nextPage}页`,
+      }
+    }
+
+    // 已完成回溯：增量追平——当前页最后 20 条有本地没有的记录才翻下一页，都已入库即停止
+    // （未完成订单的状态变化由 recheckStalePendingOrders 单独复查）
+    let tailNew = page1TailNew
+    let catchupPage = 2
+    while (tailNew && catchupPage <= totalPages && !this.shouldStopCurrentCycle) {
+      this.updateSourceStatus(source, `[${label}] 增量追平第${catchupPage}页`)
+      const pageRes = await this.fetchSourcePage(source, catchupPage, pageSize, startDate, endDate)
+      if (pageRes.rows.length === 0) break
+      tailNew = this.tailHasNewRows(source, pageRes.rows)
+      this.mapAndUpsert(source, pageRes.rows)
+      catchupPage++
+    }
+
+    const afterCount = this.db.maintenance.getCounts()[source]
+    this.db.syncState.update(source, {
+      backfillDone: true,
+      nextPage: 0,
+      totalRemote,
+      syncedRows: afterCount,
+      lastSyncAt: Date.now(),
+      lastError: '',
+      windowStartDate: startDate,
+    })
+    return {
+      netAdded: Math.max(0, afterCount - beforeCount),
+      localTotal: afterCount,
+      progressText: catchupPage > 2 ? `增量追平(${catchupPage - 1}页)` : '增量正常',
+    }
+  }
+
+  /**
+   * 复查本地超过 20 分钟仍处于「支付中 / 审核中 / 补单中」的充值与提现单：
+   * - 优先按 rechargeOrderNumber / withdrawOrderNumber 精准单笔查询（无订单号的旧记录回退按 userAccount 查询）
+   * - 查到新状态后自动更新明细表并联动幂等重算会员表（首充/总充/总提/次数/充提差）
+   */
+  private async recheckStalePendingOrders(): Promise<{ checked: number; updated: number }> {
+    let checked = 0
+    let updated = 0
+
+    for (const source of ['recharges', 'withdraws'] as const) {
+      if (this.shouldStopCurrentCycle) break
+      const staleList = this.db.orders.getStalePending(source, 20 * 60 * 1000, 10 * 60 * 1000, 15)
+      if (staleList.length === 0) continue
+
+      const label = source === 'recharges' ? '充值' : '提现'
+      this.statusText = `正在复查超过 20 分钟仍为支付中的${label}单 (${staleList.length} 笔)...`
+      this.broadcastState()
+
+      for (const item of staleList) {
+        if (this.shouldStopCurrentCycle) break
+        checked++
+        try {
+          let rows: any[] = []
+          if (source === 'recharges') {
+            const body: Record<string, any> = {
+              offset: 0,
+              limit: 10,
+              orderStatus: '',
+              startTime: '',
+              endTime: '',
+              timeSearchType: '2',
+              tripartiteId: null,
+              orderIndex: '',
+              rechargeOrderMoney: '',
+              testTierFilter: '2',
+              pageNumber: 1,
+              pageSize: 10,
+            }
+            if (item.orderNo) {
+              body.rechargeOrderNumber = item.orderNo
+            } else if (item.userAccount) {
+              body.userAccount = item.userAccount
+            } else {
+              this.db.orders.touchUpdatedAt(source, item.orderKey)
+              continue
+            }
+            const resp = await this.requestTab1Json({
+              pathnameAndSearch: '/transferMoney/list',
+              method: 'POST',
+              body,
+            })
+            if (resp && resp.code === 200 && Array.isArray(resp.data?.result)) {
+              rows = resp.data.result
+            }
+          } else {
+            let qs = ''
+            if (item.orderNo) {
+              qs = `/withdraw/list?offset=0&limit=10&withdrawOrderNumber=${encodeURIComponent(
+                item.orderNo
+              )}&orderStatus=&startTime=&endTime=&timeSearchType=2&tripartiteId=&financeAuditWithdrawType=&withdrawOrderMoney=&testTierFilter=2&pageNumber=1&pageSize=10&_=${Date.now()}`
+            } else if (item.userAccount) {
+              qs = `/withdraw/list?offset=0&limit=10&userAccount=${encodeURIComponent(
+                item.userAccount
+              )}&orderStatus=&startTime=&endTime=&timeSearchType=2&tripartiteId=&financeAuditWithdrawType=&withdrawOrderMoney=&testTierFilter=2&pageNumber=1&pageSize=10&_=${Date.now()}`
+            } else {
+              this.db.orders.touchUpdatedAt(source, item.orderKey)
+              continue
+            }
+            const resp = await this.requestTab1Json({
+              pathnameAndSearch: qs,
+              method: 'GET',
+            })
+            if (resp && resp.code === 200 && Array.isArray(resp.data?.result)) {
+              rows = resp.data.result
+            }
+          }
+
+          if (rows.length > 0) {
+            this.mapAndUpsert(source, rows)
+            updated++
+          } else {
+            this.db.orders.touchUpdatedAt(source, item.orderKey)
+          }
+        } catch {
+          this.db.orders.touchUpdatedAt(source, item.orderKey)
+        }
+        if (TAB5_PAGE_DELAY_MS > 0 && !this.shouldStopCurrentCycle) {
+          await new Promise((r) => setTimeout(r, TAB5_PAGE_DELAY_MS))
+        }
+      }
+    }
+
+    return { checked, updated }
+  }
+
+  public async runSyncCycle(trigger: 'auto_start' | 'timer' | 'manual'): Promise<void> {
+    if (this.isSyncing) return
+    this.isSyncing = true
+    this.shouldStopCurrentCycle = false
+
+    const startDate = getUtc7DateString(-this.getSyncWindowDays())
+    const endDate = getUtc7DateString(0)
+    const triggerLabel =
+      trigger === 'manual' ? '手动同步' : trigger === 'auto_start' ? '启动首轮' : '定时同步'
+
+    const summaryParts: string[] = new Array(TAB5_SYNC_SOURCES.length).fill('')
+    let hasError = false
+    this.activeSourceStatus.clear()
+
+    try {
+      let nextSourceIdx = 0
+      const workerCount = Math.min(TAB5_SOURCE_CONCURRENCY, TAB5_SYNC_SOURCES.length)
+
+      const runWorker = async () => {
+        while (!this.shouldStopCurrentCycle) {
+          const idx = nextSourceIdx++
+          if (idx >= TAB5_SYNC_SOURCES.length) break
+          const cfg = TAB5_SYNC_SOURCES[idx]
+          this.updateSourceStatus(cfg.source, `[${cfg.label}] 启动中...`)
+          try {
+            const res = await this.syncSingleSource(
+              cfg.source,
+              cfg.label,
+              cfg.pageSize,
+              startDate,
+              endDate
+            )
+            summaryParts[idx] =
+              `${cfg.label} 新增+${res.netAdded}/共${res.localTotal}(${res.progressText})`
+          } catch (err: any) {
+            hasError = true
+            const msg = err?.message || '请求失败'
+            this.db.syncState.update(cfg.source, {
+              lastSyncAt: Date.now(),
+              lastError: msg,
+            })
+            summaryParts[idx] = `${cfg.label}:失败(${msg})`
+          } finally {
+            this.updateSourceStatus(cfg.source, '')
+          }
+        }
+      }
+
+      await Promise.all(Array.from({ length: workerCount }, () => runWorker()))
+
+      // 复查超过 20 分钟仍为「支付中」的充值与提现单，按订单号查最新状态并同步更新会员数据
+      let recheckNote = ''
+      if (!this.shouldStopCurrentCycle) {
+        const rc = await this.recheckStalePendingOrders()
+        if (rc.checked > 0) {
+          recheckNote = ` · 复查超时支付中 ${rc.checked} 笔(更新 ${rc.updated})`
+        }
+      }
+
+      // 仅当 retentionDays > 0 时清理超期充值、提现、优惠明细；为 0 则永久保存不删除
+      let pruneNote = ''
+      if (this.retentionDays > 0) {
+        const pruned = this.db.maintenance.pruneOlderThan(startDate)
+        const prunedTotal =
+          pruned.recharges + pruned.withdraws + pruned.rewards + pruned.patrons
+        if (prunedTotal > 0) {
+          pruneNote = ` · 已清理超过 ${this.retentionDays} 天数据 ${prunedTotal} 条`
+        }
+      }
+
+      if (!hasError && !this.shouldStopCurrentCycle) await this.generatePatronSnapshots()
+
+      let channelNote = ''
+      if (!this.shouldStopCurrentCycle) channelNote = await this.syncChannelStats()
+
+      this.lastSyncTimeText = formatNowTimeText()
+      const validParts = summaryParts.filter(Boolean)
+      const summary = `[${triggerLabel}·并发${workerCount}] ${validParts.join(' | ')}${recheckNote}${pruneNote}${channelNote}`
+      this.statusText = this.isAutoSyncEnabled
+        ? `${summary}（1 分钟后继续）`
+        : `${summary}（定时已停止）`
+      this.pushLog(!hasError, summary)
+    } catch (err: any) {
+      const msg = err?.message || '同步异常'
+      this.statusText = `[${triggerLabel}] 异常: ${msg}`
+      this.pushLog(false, this.statusText)
+    } finally {
+      this.isSyncing = false
+      this.broadcastState()
+    }
+  }
+
+  /**
+   * 首充养客统计快照：每天 12:00 (UTC+7) 后生成昨天的一份，已有快照不再变动；
+   * 不补历史日期（事后补算的二存/三存已不是当时的数字），错过的日期就空着。
+   * 放在同步轮次成功结束后执行，保证快照用的是刚同步完的数据；盈利表依赖当天日运营报表，没有就等下一轮。
+   * 每轮都按数据库判断昨天是否已有快照，缺了（如之前同步失败、快照被删）就在本轮立即补生成。
+   * 生成前整天重拉一遍昨天的充值/提现单：「支付超时」后被平台补单成功的订单不会被增量同步和超时复查覆盖，
+   * 不重拉的话充值总额会比日运营报表少
+   */
+  private async generatePatronSnapshots(): Promise<void> {
+    if (getUtc7HHMM() < PATRON_SNAPSHOT_TIME) return
+    const yesterday = getUtc7DateString(-1)
+    if (yesterday < PATRON_SNAPSHOT_START_DATE) return
+    if (this.db.patronSnapshots.getDates(yesterday, yesterday).size > 0) return
+    if (this.db.dailyOp.getRange(yesterday, yesterday).length === 0) return
+    try {
+      for (const cfg of TAB5_SYNC_SOURCES) {
+        if (cfg.source !== 'recharges' && cfg.source !== 'withdraws') continue
+        await this.resyncSourceOneDay(cfg.source, `快照前重拉${cfg.label}`, cfg.pageSize, yesterday)
+        this.updateSourceStatus(cfg.source, '')
+        if (this.shouldStopCurrentCycle) return
+      }
+      const created = this.db.report.ensureFirstDepositPatronSnapshots(yesterday, yesterday)
+      if (created.length > 0) this.pushLog(true, `已生成首充养客统计快照（${yesterday}）`)
+    } catch (err: any) {
+      this.pushLog(false, `生成首充养客统计快照失败: ${err?.message || err}`)
+    }
+  }
+
+  /** 拉取一天的渠道统计并写入渠道留存 / 转化两张表，返回写入行数 */
+  private async syncChannelStatsDay(day: string): Promise<number> {
+    const rows: any[] = []
+    let total = Infinity
+    for (let offset = 0; offset < total; offset += CHANNEL_STATS_PAGE_SIZE) {
+      const url = `/register/channel/static/list?offset=${offset}&limit=${CHANNEL_STATS_PAGE_SIZE}&currencyType=&startTime=${encodeURIComponent(
+        day
+      )}&endTime=${encodeURIComponent(
+        day
+      )}&channelId=&searchRangeFiled=&searchRangeMax=&searchRangeMin=&sortField=channelId&sortOrder=asc&_=${Date.now()}`
+      const resp = await this.requestTab1Json({ pathnameAndSearch: url, method: 'GET' })
+      if (!resp || resp.code !== 200) throw new Error(resp?.msg || '渠道统计接口请求失败，请确认窗口 1 已登录')
+      const list: any[] = Array.isArray(resp.data?.list) ? resp.data.list : []
+      total = Number(resp.data?.total ?? list.length)
+      rows.push(...list)
+      if (list.length === 0) break
+    }
+    return this.db.channelStats.upsertRaw(rows)
+  }
+
+  /**
+   * 渠道留存 / 转化统计同步：每轮刷新今天；每天 00:40 后刷新最近 3 天的最终数据；
+   * 近 150 天里本地缺失的日期分批补拉（每轮最多 30 天）。失败只记日志，不影响其他数据的同步
+   */
+  private async syncChannelStats(): Promise<string> {
+    // 手动重同步进行中，本轮跳过
+    if (this.isSyncingChannelStats) return ''
+    const today = getUtc7DateString(0)
+    const days = [today]
+    const needRefresh = this.channelStatsRefreshedDay !== today && getUtc7HHMM() >= CHANNEL_STATS_REFRESH_TIME
+    if (needRefresh) {
+      for (let i = 1; i <= CHANNEL_STATS_REFRESH_DAYS; i++) days.push(getUtc7DateString(-i))
+    }
+    const have = this.db.channelStats.getDates(getUtc7DateString(-CHANNEL_STATS_BACKFILL_DAYS), today)
+    let backfill = 0
+    for (let i = 1; i <= CHANNEL_STATS_BACKFILL_DAYS && backfill < CHANNEL_STATS_BACKFILL_PER_CYCLE; i++) {
+      const d = getUtc7DateString(-i)
+      if (have.has(d) || this.channelStatsBackfillTried.has(d) || days.includes(d)) continue
+      days.push(d)
+      backfill++
+    }
+
+    let written = 0
+    try {
+      for (const d of days) {
+        if (this.shouldStopCurrentCycle) break
+        written += await this.syncChannelStatsDay(d)
+        this.channelStatsBackfillTried.add(d)
+      }
+      if (needRefresh && !this.shouldStopCurrentCycle) this.channelStatsRefreshedDay = today
+      this.channelStatsLastSyncText = formatNowTimeText()
+      this.channelStatsLastError = ''
+    } catch (err: any) {
+      this.channelStatsLastError = err?.message || String(err)
+      this.pushLog(false, `同步渠道统计失败: ${this.channelStatsLastError}`)
+      return ' · 渠道统计失败'
+    }
+    return days.length > 1 ? ` · 渠道统计 ${days.length} 天 ${written} 行` : ''
+  }
+
+  private getChannelStatsStatus(): Tab5StatePayload['channelStats'] {
+    const sum = this.db.channelStats.summary()
+    // 缺失天数：本地最早日期到昨天之间没有数据的天数（今天的数据每轮都在刷新，不计入）
+    let missingDays = 0
+    const yesterday = getUtc7DateString(-1)
+    if (sum.minDate && sum.minDate <= yesterday) {
+      const have = this.db.channelStats.getDates(sum.minDate, yesterday)
+      for (let d = sum.minDate; d <= yesterday; d = addDaysToDate(d, 1)) {
+        if (!have.has(d)) missingDays++
+      }
+    }
+    return {
+      ...sum,
+      missingDays,
+      isSyncing: this.isSyncingChannelStats,
+      lastSyncText: this.channelStatsLastSyncText,
+      lastError: this.channelStatsLastError,
+    }
+  }
+
+  /** 手动按日期段重新拉取渠道统计（覆盖更新），可用「停止」中止 */
+  public async resyncChannelStats(startDate?: string, endDate?: string): Promise<Tab5StatePayload> {
+    if (this.isSyncingChannelStats) return this.getPayload()
+    const today = getUtc7DateString(0)
+    const end = endDate && /^\d{4}-\d{2}-\d{2}$/.test(endDate) && endDate <= today ? endDate : today
+    const start =
+      startDate && /^\d{4}-\d{2}-\d{2}$/.test(startDate) && startDate <= end
+        ? startDate
+        : getUtc7DateString(-CHANNEL_STATS_BACKFILL_DAYS)
+    this.isSyncingChannelStats = true
+    this.stopChannelStats = false
+    this.broadcastState()
+    let days = 0
+    let written = 0
+    try {
+      for (let d = end; d >= start && !this.stopChannelStats; d = addDaysToDate(d, -1)) {
+        written += await this.syncChannelStatsDay(d)
+        this.channelStatsBackfillTried.add(d)
+        days++
+        if (days % 10 === 0) this.broadcastState()
+      }
+      this.channelStatsLastSyncText = formatNowTimeText()
+      this.channelStatsLastError = ''
+      this.pushLog(
+        true,
+        `渠道统计重同步 ${start} ~ ${end}${this.stopChannelStats ? '（已停止）' : ''}：${days} 天 ${written} 行`
+      )
+    } catch (err: any) {
+      this.channelStatsLastError = err?.message || String(err)
+      this.pushLog(false, `渠道统计重同步失败: ${this.channelStatsLastError}`)
+    } finally {
+      this.isSyncingChannelStats = false
+      this.stopChannelStats = false
+      this.broadcastState()
+    }
+    return this.getPayload()
+  }
+
+  public clearChannelStats(): Tab5StatePayload {
+    if (this.isSyncingChannelStats) return this.getPayload()
+    this.db.channelStats.clear()
+    this.channelStatsBackfillTried.clear()
+    this.channelStatsRefreshedDay = ''
+    this.pushLog(true, '已清空渠道统计本地数据，下一轮同步会重新补拉近 150 天')
+    this.broadcastState()
+    return this.getPayload()
+  }
+
+  public async queryAnalytics(input: {
+    menu: 'overview' | 'daily' | 'channels' | 'rewards' | 'users' | 'orders' | 'compare' | 'sql' | 'ai' | 'local' | 'telegram'
+    startDate?: string
+    endDate?: string
+    sortBy?: 'recharge' | 'withdraw' | 'net' | 'reward'
+    keyword?: string
+    source?: Tab5SyncSource
+    page?: number
+    pageSize?: number
+    filters?: Record<string, any>
+  }) {
+    const endDate =
+      input.endDate && /^\d{4}-\d{2}-\d{2}$/.test(input.endDate)
+        ? input.endDate
+        : getUtc7DateString(0)
+    const startDate =
+      input.startDate && /^\d{4}-\d{2}-\d{2}$/.test(input.startDate)
+        ? input.startDate
+        : getUtc7DateString(-30)
+
+    const t0 = Date.now()
+    let data: any
+    switch (input.menu) {
+      case 'overview':
+        data = this.db.overview.getOverviewAnalytics(startDate, endDate)
+        break
+      case 'daily':
+        data = this.db.overview.getDailyTrends(startDate, endDate)
+        break
+      case 'channels':
+        data = this.db.channels.getChannelAnalysis(startDate, endDate, getUtc7DateString(0))
+        break
+      case 'rewards':
+        data = {
+          rows: this.db.ranking.getRewardAnalysis(startDate, endDate),
+          totalRecharge: this.db.ranking.getRechargeTotal(startDate, endDate),
+        }
+        break
+      case 'users':
+        data = this.db.ranking.getTopUsers({
+          startDate,
+          endDate,
+          sortBy: input.sortBy,
+          keyword: input.keyword,
+          limit: 150,
+        })
+        break
+      case 'orders':
+        if (
+          (input.source || 'recharges') === 'rewards' &&
+          input.filters?.testMode === 'onlyTest'
+        ) {
+          data = await this.queryRemoteTestRewards({
+            startDate,
+            endDate,
+            keyword: input.keyword,
+            page: input.page,
+            pageSize: input.pageSize,
+            filters: input.filters,
+          })
+        } else {
+          data = this.db.sql.queryRawRecords({
+            source: input.source || 'recharges',
+            startDate,
+            endDate,
+            keyword: input.keyword,
+            page: input.page,
+            pageSize: input.pageSize,
+            filters: input.filters,
+          })
+        }
+        break
+      case 'compare':
+        // 新人赠送六存效果：点击某天「首存人数」查看会员明细（Tab6 经共享服务也走这里）
+        data = input.filters?.giftCohortUsers
+          ? this.db.report.getNewUserGiftCohortUsers(startDate)
+          : this.db.report.getFourTabLocalSummary(startDate, endDate)
+        break
+      case 'sql':
+        data = { schema: this.db.sql.getSchemaInfo() }
+        break
+    }
+
+    return {
+      ok: true,
+      menu: input.menu,
+      startDate,
+      endDate,
+      queryMs: Date.now() - t0,
+      data,
+    }
+  }
+
+  private async queryRemoteTestRewards(input: {
+    startDate: string
+    endDate: string
+    keyword?: string
+    page?: number
+    pageSize?: number
+    filters?: Record<string, any>
+  }) {
+    const page = Math.max(1, Number(input.page) || 1)
+    const pageSize = Math.min(100, Math.max(10, Number(input.pageSize) || 50))
+    const offset = (page - 1) * pageSize
+    const f = input.filters || {}
+    const kw = String(input.keyword || '').trim()
+
+    let taskTypeParam = ''
+    let taskSonTypeParam = ''
+    if (f.taskType === '6-53') {
+      taskTypeParam = '6'
+      taskSonTypeParam = '53'
+    } else if (f.taskType === '6-52') {
+      taskTypeParam = '6'
+      taskSonTypeParam = '52'
+    } else if (f.taskType) {
+      taskTypeParam = String(f.taskType)
+    }
+
+    const qs = `/rewardRecord/list?offset=${offset}&limit=${pageSize}&startTime=${encodeURIComponent(
+      input.startDate
+    )}&endTime=${encodeURIComponent(
+      input.endDate
+    )}&searchType=2&searchValue=${encodeURIComponent(
+      kw
+    )}&taskType=${encodeURIComponent(taskTypeParam)}&currency=&taskSonType=${encodeURIComponent(
+      taskSonTypeParam
+    )}&isGet=&timeType=1&testTierFilter=1&_=${Date.now()}`
+
+    try {
+      const resp = await this.requestTab1Json({ pathnameAndSearch: qs, method: 'GET' })
+      if (!resp || resp.code !== 200) {
+        return {
+          total: 0,
+          summary: { labelA: '测试用户合计赠送', valA: 0, labelB: '本页合计', valB: 0 },
+          page,
+          pageSize,
+          rows: [],
+        }
+      }
+      const list: any[] = Array.isArray(resp.data?.list) ? resp.data.list : []
+      const total = Number(resp.data?.total ?? list.length)
+      const totalPrize = parseMoney(resp.data?.totalPrizeNumFormat ?? 0)
+      const minAmt =
+        f.minAmount !== undefined && f.minAmount !== '' && Number.isFinite(Number(f.minAmount))
+          ? Number(f.minAmount)
+          : null
+      const maxAmt =
+        f.maxAmount !== undefined && f.maxAmount !== '' && Number.isFinite(Number(f.maxAmount))
+          ? Number(f.maxAmount)
+          : null
+
+      const TASK_TYPE_NAME_TO_ID: Record<string, number> = {
+        VIP领取: 2,
+        推荐位: 3,
+        任务领取: 4,
+        下注奖励: 5,
+        活动领取: 6,
+        代理佣金: 7,
+        返水领取: 8,
+        '任务中心-新人': 9,
+        '任务中心-每日': 10,
+        '任务中心-每周': 11,
+        利息宝: 12,
+        公告: 13,
+        APP下载奖励: 14,
+      }
+
+      const mapped = list
+        .map((rw) => {
+          const rawType = String(rw?.taskType ?? '').trim()
+          const rawSon = String(rw?.taskSonType ?? '').trim()
+          const taskType =
+            (Number(rw?.taskType) > 0 ? Number(rw?.taskType) : TASK_TYPE_NAME_TO_ID[rawType]) || 0
+          const taskSonType =
+            Number(rw?.taskSonType) > 0
+              ? Number(rw?.taskSonType)
+              : rawSon.includes('天降宝箱') || rawSon.includes('神秘彩金宝箱')
+                ? 53
+                : rawSon.includes('超级加倍')
+                  ? 52
+                  : 0
+          const prize = parseMoney(rw?.prizeNum ?? rw?.prizeAmount ?? rw?.rewardMoney, 4)
+          const isClaimed =
+            Boolean(rw?.getTime) || rw?.isGet === '已领取' || Number(rw?.isGet) === 1 ? 1 : 0
+          const parts = [rawType, rawSon, String(rw?.taskName ?? rw?.activityName ?? '').trim()].filter(
+            Boolean
+          )
+          return {
+            record_key: String(rw?.id ?? rw?.recordId ?? Math.random()),
+            user_account: String(rw?.userAccount ?? rw?.account ?? ''),
+            task_type: taskType,
+            task_son_type: taskSonType,
+            task_name: parts.join(' / '),
+            prize_amount: prize,
+            is_claimed: isClaimed,
+            is_test: 1,
+            get_time: String(rw?.getTime ?? ''),
+            create_time: String(rw?.createTime ?? ''),
+          }
+        })
+        .filter((r) => {
+          if (f.claimed === '1' && r.is_claimed !== 1) return false
+          if (f.claimed === '0' && r.is_claimed !== 0) return false
+          if (minAmt !== null && r.prize_amount < minAmt) return false
+          if (maxAmt !== null && r.prize_amount > maxAmt) return false
+          return true
+        })
+
+      const pageSum = Number(mapped.reduce((s, r) => s + r.prize_amount, 0).toFixed(2))
+      return {
+        total,
+        summary: {
+          labelA: '测试用户合计赠送',
+          valA: totalPrize,
+          labelB: '本页合计',
+          valB: pageSum,
+        },
+        page,
+        pageSize,
+        rows: mapped,
+      }
+    } catch {
+      return {
+        total: 0,
+        summary: { labelA: '测试用户合计赠送', valA: 0, labelB: '本页合计', valB: 0 },
+        page,
+        pageSize,
+        rows: [],
+      }
+    }
+  }
+
+  public executeSql(sql: string, maxRows = 1000) {
+    return this.db.sql.executeReadOnlySql(sql, maxRows)
+  }
+
+  /** AI 数据分析所需的站点信息与表结构 */
+  public getAiContext(): Tab5AiContext {
+    return {
+      siteLabel: this.siteProfile.label,
+      currency: this.siteProfile.id === '106' ? '越南盾' : '印尼盾',
+      dbPath: this.db.dbPath,
+      schema: this.db.sql.getSchemaInfo(),
+    }
+  }
+
+  public destroy(): void {
+    this.isAutoSyncEnabled = false
+    this.shouldStopCurrentCycle = true
+    if (this.startupTimer) {
+      clearTimeout(this.startupTimer)
+      this.startupTimer = null
+    }
+    if (this.syncTimer) {
+      clearInterval(this.syncTimer)
+      this.syncTimer = null
+    }
+    if (this.dailyOpScheduleTimer) {
+      clearInterval(this.dailyOpScheduleTimer)
+      this.dailyOpScheduleTimer = null
+    }
+    this.db.close()
+  }
+}
+

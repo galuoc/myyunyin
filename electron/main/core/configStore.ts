@@ -1,0 +1,157 @@
+import { app } from 'electron'
+import path from 'node:path'
+import fs from 'node:fs'
+
+export interface Tab3SitePersistedCache {
+  notes?: string
+  queryConfig?: any
+  analysisCacheVersion?: string
+  analysisHistory?: any[]
+  dailyOpHistory?: any[]
+  dataCategoryHistory?: any[]
+  rechargeChannelHistory?: any[]
+}
+
+export interface Tab5SitePersistedConfig {
+  autoSyncEnabled?: boolean
+  retentionDays?: number
+  dailyOpSyncTime?: string
+  dailyOpLastSyncDate?: string
+  dailyOpLastSyncText?: string
+}
+
+export interface PersistedBrowserConfig {
+  activeSiteId?: '201' | '106'
+  audioMuted?: boolean
+  cfEmail?: string
+  tabOrder?: string[]
+  tabZoomFactors?: Record<string, number>
+  // Tab 1 持久化状态
+  scriptEnabled?: boolean
+  lastTriggeredSlot?: string
+  scriptLogs?: any[]
+  autoRefreshEnabled?: boolean
+  autoRefreshMinutes?: number
+  lastAutoRefreshTime?: string
+  rechargePushEnabled?: boolean
+  withdrawBaselineId?: string
+  rechargePollSeconds?: number
+  rechargeSuccessTitleTemplate?: string
+  rechargeSuccessContentTemplate?: string
+  rechargeFailTitleTemplate?: string
+  rechargeFailContentTemplate?: string
+  withdrawPendingOrderIds?: number[]
+  rechargeLastPollText?: string
+  newUserPushEnabled?: boolean
+  newUserPushTime?: string
+  newUserPushLastSlot?: string
+  newUserPushTitle?: string
+  newUserPushContent?: string
+  newUserPushLastRunText?: string
+  batchUserPushRecipients?: string
+  batchUserPushTitle?: string
+  batchUserPushContent?: string
+  batchUserPushLastRunText?: string
+  userPushTasks?: any[]
+  videoPointConfig?: any
+  videoPointLastRunText?: string
+  // Tab 2 持久化状态
+  tab2ScriptEnabled?: boolean
+  tab2LastRunText?: string
+  tab2Logs?: any[]
+  // Tab 3 持久化状态
+  tab3Notes?: string
+  tab3QueryConfig?: any
+  tab3AnalysisCacheVersion?: string
+  tab3AnalysisHistory?: any[]
+  tab3DailyOpHistory?: any[]
+  tab3DataCategoryHistory?: any[]
+  tab3RechargeChannelHistory?: any[]
+  tab3SiteCaches?: Record<string, Tab3SitePersistedCache>
+  // Tab 5 持久化状态
+  tab5AutoSyncEnabled?: boolean
+  tab5RetentionDays?: number
+  tab5DailyOpSyncTime?: string
+  tab5DailyOpLastSyncDate?: string
+  tab5DailyOpLastSyncText?: string
+  tab5SiteConfigs?: Record<string, Tab5SitePersistedConfig>
+  // Tab 5 AI 数据分析：*Enc 为 safeStorage 加密后的 base64，系统不支持加密时退回 *Plain
+  // 201 / 106 各一份，存在 tab5AiConfigBySite；tab5AiConfig 是分站点之前的旧配置，只用于迁移
+  tab5AiConfigBySite?: Record<string, Tab5StoredAiConfig>
+  tab5AiConfig?: Tab5StoredAiConfig
+  // Tab 5 Telegram AI 机器人：201 / 106 各一个机器人；tab5TelegramConfig 是旧配置，只迁移给 201
+  tab5TelegramConfigBySite?: Record<string, Tab5StoredTelegramConfig>
+  tab5TelegramConfig?: Tab5StoredTelegramConfig
+  // Tab 5 本地 AI 模型（llama-server + GGUF），两个站点共用
+  tab5LocalAi?: Partial<import('../tabs/tab5/aiProviders/localProvider').LocalAiConfig>
+  // Tab 5 数据共享服务：让别的电脑的 Tab6 连本机数据库（只读）；密码加密方式同上
+  tab5ShareServer?: {
+    enabled?: boolean
+    port?: number
+    passwordEnc?: string
+    passwordPlain?: string
+  }
+  // Tab 6 远程数据查看：连接的对方电脑地址与访问密码
+  tab6RemoteConfig?: {
+    serverUrl?: string
+    passwordEnc?: string
+    passwordPlain?: string
+    siteId?: string
+  }
+  // 应用自更新服务器地址（不填用 appUpdater.ts 里的默认地址）
+  appUpdateUrl?: string
+}
+
+export interface Tab5StoredAiConfig {
+  provider?: 'openai' | 'claude'
+  baseUrl?: string
+  model?: string
+  claudeModel?: string
+  extraNotes?: string
+  apiKeyEnc?: string
+  apiKeyPlain?: string
+  claudeKeyEnc?: string
+  claudeKeyPlain?: string
+}
+
+// Bot Token 加密方式同上；users 为授权名单
+export interface Tab5StoredTelegramConfig {
+  enabled?: boolean
+  tokenEnc?: string
+  tokenPlain?: string
+  users?: import('../tabs/tab5/telegramBot').TgUser[]
+}
+
+function getConfigPath(): string {
+  return path.join(app.getPath('userData'), 'browser-config.json')
+}
+
+export function readConfig(): PersistedBrowserConfig {
+  try {
+    const configPath = getConfigPath()
+    if (fs.existsSync(configPath)) {
+      return JSON.parse(fs.readFileSync(configPath, 'utf-8')) || {}
+    }
+  } catch (err) {
+    console.error('[ConfigStore] Failed to read config:', err)
+  }
+  return {}
+}
+
+export function writeConfig(patch: Partial<PersistedBrowserConfig>): void {
+  try {
+    const configPath = getConfigPath()
+    const current = readConfig()
+    const next = { ...current, ...patch }
+    fs.mkdirSync(path.dirname(configPath), { recursive: true })
+    fs.writeFileSync(configPath, JSON.stringify(next, null, 2), 'utf-8')
+  } catch (err) {
+    console.error('[ConfigStore] Failed to write config:', err)
+  }
+}
+
+export function formatNowTimeText(d = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+}
+

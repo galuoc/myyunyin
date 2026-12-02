@@ -1,0 +1,307 @@
+import type { DatabaseSync } from 'node:sqlite'
+import type { Tab5UserRecord } from '../types'
+import { withTransaction } from '../transaction'
+
+/**
+ * 会员表 users：写入、充提统计重算、按注册日计数
+ */
+export class UserRepository {
+  constructor(private readonly db: DatabaseSync) {}
+
+  public upsert(
+    records: Tab5UserRecord[],
+    snapshotAtMs?: number
+  ): { insertedOrUpdated: number } {
+    if (records.length === 0) return { insertedOrUpdated: 0 }
+    const now = Date.now()
+    const snapBase = snapshotAtMs && snapshotAtMs > 0 ? Math.floor(snapshotAtMs) : now
+    const stmt = this.db.prepare(`
+      INSERT INTO users (
+        user_id, account, channel_source, register_channel, register_source,
+        vip_level, currency, balance, total_recharge, total_withdraw, net_diff,
+        recharge_count, withdraw_count, first_recharge_amount, first_recharge_time, first_recharge_ts,
+        register_time, register_ts, register_date, last_login_time, last_active_ts,
+        parent_account, agent_account, remark,
+        snapshot_ts, base_total_recharge, base_total_withdraw,
+        base_recharge_count, base_withdraw_count,
+        base_first_recharge_amount, base_first_recharge_time, base_first_recharge_ts,
+        updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(user_id) DO UPDATE SET
+        account = excluded.account,
+        channel_source = excluded.channel_source,
+        register_channel = excluded.register_channel,
+        register_source = excluded.register_source,
+        vip_level = excluded.vip_level,
+        currency = excluded.currency,
+        balance = excluded.balance,
+        total_recharge = excluded.total_recharge,
+        total_withdraw = excluded.total_withdraw,
+        net_diff = excluded.net_diff,
+        recharge_count = excluded.recharge_count,
+        withdraw_count = excluded.withdraw_count,
+        first_recharge_amount = excluded.first_recharge_amount,
+        first_recharge_time = excluded.first_recharge_time,
+        first_recharge_ts = excluded.first_recharge_ts,
+        register_time = excluded.register_time,
+        register_ts = excluded.register_ts,
+        register_date = excluded.register_date,
+        last_login_time = excluded.last_login_time,
+        last_active_ts = excluded.last_active_ts,
+        parent_account = excluded.parent_account,
+        agent_account = excluded.agent_account,
+        remark = excluded.remark,
+        snapshot_ts = excluded.snapshot_ts,
+        base_total_recharge = excluded.base_total_recharge,
+        base_total_withdraw = excluded.base_total_withdraw,
+        base_recharge_count = excluded.base_recharge_count,
+        base_withdraw_count = excluded.base_withdraw_count,
+        base_first_recharge_amount = excluded.base_first_recharge_amount,
+        base_first_recharge_time = excluded.base_first_recharge_time,
+        base_first_recharge_ts = excluded.base_first_recharge_ts,
+        updated_at = excluded.updated_at
+    `)
+    withTransaction(this.db, () => {
+      for (const r of records) {
+        // 快照水位取「本次接口/报表导出时间 / 最后活跃时间 / 首充时间」三者最大值，确保已计入快照的历史流水绝不重复累加
+        const snapshotTs = Math.max(snapBase, r.lastActiveTs || 0, r.firstRechargeTs || 0)
+        stmt.run(
+          r.userId,
+          r.account,
+          r.channelSource,
+          r.registerChannel,
+          r.registerSource,
+          r.vipLevel,
+          r.currency,
+          r.balance,
+          r.totalRecharge,
+          r.totalWithdraw,
+          r.netDiff,
+          r.rechargeCount,
+          r.withdrawCount,
+          r.firstRechargeAmount,
+          r.firstRechargeTime,
+          r.firstRechargeTs,
+          r.registerTime,
+          r.registerTs,
+          r.registerDate,
+          r.lastLoginTime,
+          r.lastActiveTs,
+          r.parentAccount,
+          r.agentAccount,
+          r.remark,
+          snapshotTs,
+          r.totalRecharge,
+          r.totalWithdraw,
+          r.rechargeCount,
+          r.withdrawCount,
+          r.firstRechargeAmount,
+          r.firstRechargeTime,
+          r.firstRechargeTs,
+          now
+        )
+      }
+    })
+    return { insertedOrUpdated: records.length }
+  }
+
+  /**
+   * 根据快照水位 (snapshot_ts) 幂等重算指定会员的最新累计数据：
+   * - 仅将 event_ts > users.snapshot_ts 且 is_success = 1 的充值/提现订单累加到 base_* 上
+   * - 若接口快照时尚无首充 (base_first_recharge_amount <= 0)，自动取水位后最早一笔成功充值作为首充
+   * - 无论隔几天打开、无论重复拉取多少次，均 100% 幂等，绝不重复计算
+   */
+  public recomputeStats(accounts: string[], userIds: string[] = []): number {
+    const uniqAccounts = Array.from(new Set(accounts.map((a) => a.trim()).filter(Boolean)))
+    const uniqIds = Array.from(new Set(userIds.map((id) => id.trim()).filter(Boolean)))
+    if (uniqAccounts.length === 0 && uniqIds.length === 0) return 0
+
+    const findByAccount = this.db.prepare(
+      `SELECT user_id, account, snapshot_ts, last_active_ts, last_login_time,
+              base_total_recharge, base_total_withdraw, base_recharge_count, base_withdraw_count,
+              base_first_recharge_amount, base_first_recharge_time, base_first_recharge_ts
+       FROM users WHERE account = ?`
+    )
+    const findByUid = this.db.prepare(
+      `SELECT user_id, account, snapshot_ts, last_active_ts, last_login_time,
+              base_total_recharge, base_total_withdraw, base_recharge_count, base_withdraw_count,
+              base_first_recharge_amount, base_first_recharge_time, base_first_recharge_ts
+       FROM users WHERE user_id = ?`
+    )
+
+    const targetUsers = new Map<string, any>()
+    for (const acc of uniqAccounts) {
+      const u: any = findByAccount.get(acc)
+      if (u?.user_id) targetUsers.set(String(u.user_id), u)
+    }
+    for (const uid of uniqIds) {
+      if (targetUsers.has(uid)) continue
+      const u: any = findByUid.get(uid)
+      if (u?.user_id) targetUsers.set(String(u.user_id), u)
+    }
+    if (targetUsers.size === 0) return 0
+
+    const aggRechargeStmt = this.db.prepare(`
+      SELECT COUNT(*) AS cnt,
+             COALESCE(SUM(actual_money), 0) AS amt,
+             COALESCE(MAX(event_ts), 0) AS maxTs
+      FROM recharges
+      WHERE is_success = 1
+        AND event_ts > ?
+        AND (user_account = ? OR (user_id != '' AND user_id = ?))
+    `)
+    const firstRechargeStmt = this.db.prepare(`
+      SELECT actual_money, complete_time, create_time, event_ts
+      FROM recharges
+      WHERE is_success = 1
+        AND event_ts > ?
+        AND (user_account = ? OR (user_id != '' AND user_id = ?))
+      ORDER BY event_ts ASC
+      LIMIT 1
+    `)
+    const aggWithdrawStmt = this.db.prepare(`
+      SELECT COUNT(*) AS cnt,
+             COALESCE(SUM(actual_money), 0) AS amt,
+             COALESCE(MAX(event_ts), 0) AS maxTs
+      FROM withdraws
+      WHERE is_success = 1
+        AND event_ts > ?
+        AND (user_account = ? OR (user_id != '' AND user_id = ?))
+    `)
+    const updateUserStmt = this.db.prepare(`
+      UPDATE users SET
+        total_recharge = ?,
+        total_withdraw = ?,
+        net_diff = ?,
+        recharge_count = ?,
+        withdraw_count = ?,
+        first_recharge_amount = ?,
+        first_recharge_time = ?,
+        first_recharge_ts = ?,
+        last_active_ts = ?,
+        last_login_time = ?,
+        updated_at = ?
+      WHERE user_id = ?
+    `)
+
+    const formatTs = (ts: number) => {
+      const d = new Date(ts + 7 * 3600 * 1000)
+      const pad = (n: number) => String(n).padStart(2, '0')
+      return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(
+        d.getUTCHours()
+      )}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`
+    }
+
+    const now = Date.now()
+    let updatedCount = 0
+    withTransaction(this.db, () => {
+      for (const u of targetUsers.values()) {
+        const uid = String(u.user_id)
+        const acc = String(u.account || '')
+        const snapTs = Number(u.snapshot_ts ?? 0)
+
+        const rAgg: any = aggRechargeStmt.get(snapTs, acc, uid)
+        const wAgg: any = aggWithdrawStmt.get(snapTs, acc, uid)
+
+        const deltaRCount = Number(rAgg?.cnt ?? 0)
+        const deltaRAmt = Number(rAgg?.amt ?? 0)
+        const deltaWCount = Number(wAgg?.cnt ?? 0)
+        const deltaWAmt = Number(wAgg?.amt ?? 0)
+
+        const totalRecharge = Number((Number(u.base_total_recharge ?? 0) + deltaRAmt).toFixed(2))
+        const totalWithdraw = Number((Number(u.base_total_withdraw ?? 0) + deltaWAmt).toFixed(2))
+        const netDiff = Number((totalRecharge - totalWithdraw).toFixed(2))
+        const rechargeCount = Number(u.base_recharge_count ?? 0) + deltaRCount
+        const withdrawCount = Number(u.base_withdraw_count ?? 0) + deltaWCount
+
+        let firstAmt = Number(u.base_first_recharge_amount ?? 0)
+        let firstTime = String(u.base_first_recharge_time ?? '')
+        let firstTs = Number(u.base_first_recharge_ts ?? 0)
+        if (firstAmt <= 0 && deltaRCount > 0) {
+          const fr: any = firstRechargeStmt.get(snapTs, acc, uid)
+          if (fr) {
+            firstAmt = Number(Number(fr.actual_money ?? 0).toFixed(2))
+            firstTs = Number(fr.event_ts ?? 0)
+            firstTime = String(fr.complete_time || fr.create_time || (firstTs ? formatTs(firstTs) : ''))
+          }
+        }
+
+        const latestOrderTs = Math.max(Number(rAgg?.maxTs ?? 0), Number(wAgg?.maxTs ?? 0))
+        let lastActiveTs = Number(u.last_active_ts ?? 0)
+        let lastLoginTime = String(u.last_login_time ?? '')
+        if (latestOrderTs > lastActiveTs) {
+          lastActiveTs = latestOrderTs
+          lastLoginTime = formatTs(latestOrderTs)
+        }
+
+        updateUserStmt.run(
+          totalRecharge,
+          totalWithdraw,
+          netDiff,
+          rechargeCount,
+          withdrawCount,
+          firstAmt,
+          firstTime,
+          firstTs,
+          lastActiveTs,
+          lastLoginTime,
+          now,
+          uid
+        )
+        updatedCount++
+      }
+    })
+    return updatedCount
+  }
+
+  /**
+   * 批量用本地 recharges 表最早一笔成功充值记录，补全所有缺少首充时间 (first_recharge_time) 的会员（如 Excel 导入的会员）
+   */
+  public backfillMissingFirstRechargeTimes(): number {
+    const stmt = this.db.prepare(`
+      WITH earliest AS (
+        SELECT user_account,
+               actual_money,
+               COALESCE(NULLIF(complete_time, ''), create_time) AS first_time,
+               event_ts AS first_ts,
+               ROW_NUMBER() OVER (PARTITION BY user_account ORDER BY event_ts ASC) AS rn
+        FROM recharges
+        WHERE is_success = 1 AND user_account != '' AND event_ts > 0
+      )
+      UPDATE users
+      SET
+        first_recharge_amount = CASE
+          WHEN first_recharge_amount > 0 THEN first_recharge_amount
+          ELSE (SELECT e.actual_money FROM earliest e WHERE e.rn = 1 AND e.user_account = users.account)
+        END,
+        first_recharge_time = (SELECT e.first_time FROM earliest e WHERE e.rn = 1 AND e.user_account = users.account),
+        first_recharge_ts = (SELECT e.first_ts FROM earliest e WHERE e.rn = 1 AND e.user_account = users.account),
+        base_first_recharge_amount = CASE
+          WHEN base_first_recharge_amount > 0 THEN base_first_recharge_amount
+          ELSE (SELECT e.actual_money FROM earliest e WHERE e.rn = 1 AND e.user_account = users.account)
+        END,
+        base_first_recharge_time = CASE
+          WHEN base_first_recharge_time != '' THEN base_first_recharge_time
+          ELSE (SELECT e.first_time FROM earliest e WHERE e.rn = 1 AND e.user_account = users.account)
+        END,
+        base_first_recharge_ts = CASE
+          WHEN base_first_recharge_ts > 0 THEN base_first_recharge_ts
+          ELSE (SELECT e.first_ts FROM earliest e WHERE e.rn = 1 AND e.user_account = users.account)
+        END
+      WHERE (first_recharge_time = '' OR first_recharge_ts = 0)
+        AND EXISTS (SELECT 1 FROM earliest e WHERE e.rn = 1 AND e.user_account = users.account)
+    `)
+    const res = stmt.run()
+    return Number(res.changes ?? 0)
+  }
+
+  /**
+   * users 按注册日期统计本地条数，与远端 registerStartTime/registerEndTime 口径一致
+   */
+  public countByRegisterDay(startDate: string, endDate: string): number {
+    const row: any = this.db
+      .prepare(`SELECT COUNT(*) AS c FROM users WHERE register_date >= ? AND register_date <= ?`)
+      .get(startDate, endDate)
+    return Number(row?.c ?? 0)
+  }
+}

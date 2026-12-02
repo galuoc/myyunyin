@@ -1,0 +1,809 @@
+<script setup lang="ts">
+import { ref, computed, watch } from 'vue'
+import { formatRatioValue, formatNumberWithCommas } from '../../tab3/utils/formatters'
+import {
+  type ExcelCellItem,
+  buildWorksheetXml,
+  triggerMultiSheetXlsxDownload,
+} from '../../tab3/utils/excelExport'
+import Tab5GiftCohortUsersDialog from './Tab5GiftCohortUsersDialog.vue'
+
+const props = defineProps<{
+  items: any[]
+  giftCohort: any[]
+  startDate: string
+  endDate: string
+  /** Tab6 远程查看：会员明细经共享服务查对方电脑 */
+  remote?: boolean
+}>()
+
+const selectedDate = ref('')
+
+watch(
+  () => props.items,
+  (list) => {
+    if (!list || list.length === 0) return
+    if (!selectedDate.value || !list.some((i) => i.targetDate === selectedDate.value)) {
+      selectedDate.value = list[0].targetDate
+    }
+  },
+  { immediate: true }
+)
+
+const currentAnalysis = computed(() => {
+  if (!props.items || props.items.length === 0) return null
+  return props.items.find((i) => i.targetDate === selectedDate.value) || props.items[0]
+})
+
+// 快照生成时间按 UTC+7 显示
+function formatSnapshotAt(ts: number): string {
+  return new Date(ts + 7 * 3600 * 1000).toISOString().slice(0, 16).replace('T', ' ')
+}
+
+// ===== 新人赠送六存效果 =====
+const STAGE_LABELS = ['首存', '二存', '三存', '四存', '五存', '六存']
+const giftSelectedDate = ref('')
+// 点击某天「首存人数」弹出会员明细
+const giftUsersDate = ref('')
+
+const giftCohortTotal = computed(() => {
+  const list = props.giftCohort || []
+  if (list.length === 0) return null
+  const sum = (fn: (x: any) => number) => list.reduce((s, x) => s + fn(x), 0)
+  return {
+    targetDate: '区间合计',
+    daysSince: null,
+    firstDepositCount: sum((x) => x.firstDepositCount),
+    giftUserCount: sum((x) => x.giftUserCount),
+    stages: STAGE_LABELS.map((_, i) => ({
+      stage: i + 1,
+      depositUsers: sum((x) => x.stages[i].depositUsers),
+      depositAmount: sum((x) => x.stages[i].depositAmount),
+      giftUsers: sum((x) => x.stages[i].giftUsers),
+      giftClaimedUsers: sum((x) => x.stages[i].giftClaimedUsers),
+      giftClaimedAmount: sum((x) => x.stages[i].giftClaimedAmount),
+    })),
+    fullGiftUsers: sum((x) => x.fullGiftUsers),
+    fullGiftThenDepositUsers: sum((x) => x.fullGiftThenDepositUsers),
+    giftClaimedAmount: sum((x) => x.giftClaimedAmount),
+    totalDepositAmount: sum((x) => x.totalDepositAmount),
+    afterGiftDepositAmount: sum((x) => x.afterGiftDepositAmount),
+  }
+})
+
+// 选中某个首存日期看分阶段漏斗，未选中时看区间合计
+const giftFunnelRow = computed<any>(() => {
+  const list = props.giftCohort || []
+  return list.find((x) => x.targetDate === giftSelectedDate.value) || giftCohortTotal.value
+})
+
+function ratio(a: number, b: number): number {
+  return b > 0 ? a / b : 0
+}
+
+function stageUsers(row: any, stage: number): number {
+  return row.stages[stage - 1].depositUsers
+}
+
+function downloadCombinedExcel() {
+  const list = props.items || []
+  if (list.length === 0 && (props.giftCohort || []).length === 0) return
+
+  const sheet1Headers = [
+    '日期',
+    '首存人数',
+    '首存养客人数',
+    '首存养客金额',
+    '养客提现人数',
+    '养客提现比例',
+    '养客提现复存人数',
+    '养客提现复存比例',
+    '养客二存',
+    '二存养客金额',
+    '二存比例',
+    '二存后首提人数',
+    '二存后首提占首存比例',
+    '养客三存',
+    '三存比例',
+  ]
+  const sheet1Rows: (string | number)[][] = [sheet1Headers]
+  for (const r of list) {
+    const m = r.byRegisterOnly
+    sheet1Rows.push([
+      r.targetDate,
+      r.firstDepositCount,
+      r.patronManualOpenCount,
+      r.presetGiftAmountTotal,
+      m.withdrawCount,
+      formatRatioValue(m.withdrawRatio),
+      m.withdrawRedepositCount,
+      formatRatioValue(m.withdrawRedepositRatio),
+      m.deposit2Count,
+      r.secondDepositPatronAmountTotal,
+      formatRatioValue(m.deposit2Ratio),
+      r.deposit2ThenFirstWithdrawCount,
+      formatRatioValue(r.deposit2ThenFirstWithdrawRatio),
+      m.deposit3Count,
+      formatRatioValue(m.deposit3Ratio),
+    ])
+  }
+
+  const sheet2Headers = [
+    '日期',
+    '充值总额',
+    '投注总额',
+    '流水倍数',
+    '活动彩金',
+    '养客总金额',
+    '游戏盈利',
+    '实际盈利',
+    '利润点',
+  ]
+  const sheet2Rows: (string | number | ExcelCellItem)[][] = [sheet2Headers]
+  for (const r of list) {
+    const p = r.profitSummary
+    sheet2Rows.push([
+      p.targetDate,
+      p.totalDepositAmount,
+      p.totalBetAmount,
+      Number(p.turnoverMultiple.toFixed(2)),
+      p.activityPrizeAmount,
+      p.patronQuotaAmount,
+      { value: p.gameProfitAmount, signed: true },
+      { value: p.actualProfitAmount, signed: true },
+      { value: formatRatioValue(p.profitRate), signed: true },
+    ])
+  }
+
+  const sheets = [
+    {
+      name: '首存养客统计表',
+      xml: buildWorksheetXml(
+        sheet1Rows,
+        [16, 14, 16, 18, 16, 16, 18, 18, 14, 18, 14, 18, 22, 14, 14],
+        1
+      ),
+    },
+    {
+      name: '养客盈利统计表',
+      xml: buildWorksheetXml(sheet2Rows, [16, 20, 20, 14, 18, 18, 18, 18, 14], 8),
+    },
+  ]
+
+  const cohortRows = [...(props.giftCohort || []), ...(giftCohortTotal.value ? [giftCohortTotal.value] : [])]
+  if (cohortRows.length > 0) {
+    const gRows: (string | number)[][] = [
+      [
+        '首存日期',
+        '距今天数',
+        '首存人数',
+        '优惠发布人数',
+        ...STAGE_LABELS.slice(1).flatMap((l) => [`${l}人数`, `${l}比例`]),
+        '五存→六存',
+        '领满5次赠送',
+        '领满后再充值',
+        '已领赠送金额',
+        '充值总额',
+        '六存及以上充值',
+        '赠送/充值',
+      ],
+    ]
+    for (const r of cohortRows) {
+      gRows.push([
+        r.targetDate,
+        r.daysSince ?? '',
+        r.firstDepositCount,
+        r.giftUserCount,
+        ...[2, 3, 4, 5, 6].flatMap((n) => [
+          stageUsers(r, n),
+          formatRatioValue(ratio(stageUsers(r, n), r.giftUserCount)),
+        ]),
+        formatRatioValue(ratio(stageUsers(r, 6), stageUsers(r, 5))),
+        r.fullGiftUsers,
+        r.fullGiftThenDepositUsers,
+        r.giftClaimedAmount,
+        r.totalDepositAmount,
+        r.afterGiftDepositAmount,
+        formatRatioValue(ratio(r.giftClaimedAmount, r.totalDepositAmount)),
+      ])
+    }
+    sheets.push({
+      name: '新人赠送六存效果',
+      xml: buildWorksheetXml(gRows, [14, 10, 10, 12, ...Array(10).fill(10), 12, 12, 14, 16, 18, 18, 12], 1),
+    })
+  }
+
+  const cur = currentAnalysis.value
+  if (cur?.deposit2ThenWithdrawUsers?.length > 0) {
+    const d2Rows: (string | number)[][] = [
+      [
+        '序号',
+        '会员ID',
+        '会员账号',
+        '注册渠道',
+        '注册时间',
+        '首充时间',
+        '首充金额',
+        '成功二存时间',
+        '二存金额',
+        '首次提现成功时间',
+        '首提金额',
+        '充值次数',
+        '提现次数',
+        '总充值金额',
+        '总提现金额',
+        '点控档位',
+      ],
+    ]
+    for (const u of cur.deposit2ThenWithdrawUsers) {
+      d2Rows.push([
+        u.seq,
+        u.userId,
+        u.account,
+        u.channelSource,
+        u.regTime,
+        u.firstRechargeTime,
+        u.firstRechargeMoney,
+        u.secondRechargeTime,
+        u.secondRechargeMoney,
+        u.firstWithdrawTime,
+        u.firstWithdrawMoney,
+        u.rechargeTimes,
+        u.withdrawTimes,
+        u.totalRecharge,
+        u.totalWithdraw,
+        u.patronSpeed,
+      ])
+    }
+    sheets.push({
+      name: `二存后首提养客会员_${cur.targetDate}`.slice(0, 31),
+      xml: buildWorksheetXml(
+        d2Rows,
+        [8, 14, 24, 16, 20, 20, 16, 20, 16, 20, 16, 12, 12, 16, 16, 12],
+        1
+      ),
+    })
+  }
+
+  if (cur?.unmatchedFirstDepositUsers?.length > 0) {
+    const uRows: (string | number)[][] = [
+      [
+        '序号',
+        '会员ID',
+        '会员账号',
+        '注册来源',
+        '注册渠道',
+        '注册时间',
+        '首充时间',
+        '首充金额',
+        '充值次数',
+        '提现次数',
+        '总充值金额',
+        '总提现金额',
+        '总充提差额',
+        '总余额',
+        '最后活跃时间',
+      ],
+    ]
+    for (const u of cur.unmatchedFirstDepositUsers) {
+      uRows.push([
+        u.seq,
+        u.userId,
+        u.account,
+        u.registerSource,
+        u.registerChannelName,
+        u.regTime,
+        u.firstRechargeTime,
+        u.firstRechargeMoney,
+        u.rechargeTimes,
+        u.withdrawTimes,
+        u.totalRecharge,
+        u.totalWithdraw,
+        u.totalRechargeSubWithdraw,
+        u.totalBalance,
+        u.lastActiveTime,
+      ])
+    }
+    sheets.push({
+      name: `未进养客首充会员_${cur.targetDate}`.slice(0, 31),
+      xml: buildWorksheetXml(
+        uRows,
+        [8, 14, 24, 14, 16, 20, 20, 16, 12, 12, 16, 16, 16, 14, 20],
+        1
+      ),
+    })
+  }
+
+  triggerMultiSheetXlsxDownload(
+    sheets,
+    `首存养客综合分析报表_${props.startDate}_${props.endDate}.xlsx`
+  )
+}
+</script>
+
+<template>
+  <div class="panel-card">
+    <div class="panel-header filter-header">
+      <div class="inline-filters">
+        <span>🎯 本地 SQLite 首充养客统计分析</span>
+        <span class="panel-note">
+          每日快照：每天 12:00 (UTC+7) 后生成截至昨天的数据，生成后不再变动（{{ startDate }} ~ {{ endDate }} · 共 {{ items.length }} 天 ·
+          活动彩金=日运营报表赠送总额−测试层级彩金）
+        </span>
+      </div>
+      <div class="inline-filters">
+        <button class="btn-mini export-btn" :disabled="items.length === 0 && giftCohort.length === 0"
+          @click="downloadCombinedExcel">
+          📥 导出 Excel (.xlsx)
+        </button>
+      </div>
+    </div>
+
+    <div class="patron-body">
+      <!-- 1. 首存养客统计表 -->
+      <div class="sub-card">
+        <div class="sub-header">
+          <span>📊 首存养客统计表</span>
+          <span v-if="currentAnalysis" class="panel-note">
+            当前选中 <b>{{ currentAnalysis.targetDate }}</b>
+            <template v-if="currentAnalysis.snapshotAt">（快照 {{ formatSnapshotAt(currentAnalysis.snapshotAt)
+            }}）</template>
+            · 首充:
+            <b>{{ currentAnalysis.firstDepositCount }}</b> | 养客人数:
+            <b class="highlight-blue">{{ currentAnalysis.patronTotalCount ?? currentAnalysis.patronManualOpenCount }}</b> | 首存养客:
+            <b class="text-emerald">{{ formatNumberWithCommas(currentAnalysis.presetGiftAmountTotal) }}</b> | 二存养客:
+            <b class="text-emerald">{{ formatNumberWithCommas(currentAnalysis.secondDepositPatronAmountTotal) }}</b> |
+            未进养客:
+            <b class="text-red">{{ currentAnalysis.unmatchedFirstDepositUsers?.length ?? 0 }}</b>
+          </span>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>日期</th>
+                <th class="text-right">首存人数</th>
+                <th class="text-right">首存养客人数</th>
+                <th class="text-right">首存养客金额</th>
+                <th class="text-right">养客提现人数</th>
+                <th class="text-right">养客提现比例</th>
+                <th class="text-right">养客提现复存人数</th>
+                <th class="text-right">养客提现复存比例</th>
+                <th class="text-right">养客二存</th>
+                <th class="text-right">二存养客金额</th>
+                <th class="text-right">二存比例</th>
+                <th class="text-right">二存后首提人数</th>
+                <th class="text-right">二存后首提占首存比例</th>
+                <th class="text-right">养客三存</th>
+                <th class="text-right">三存比例</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-if="items.length === 0">
+                <td colspan="15" class="empty-cell">当前日期区间暂无首充养客快照（每天 12:00 后生成昨天的数据）</td>
+              </tr>
+              <tr v-for="item in items" :key="item.targetDate" class="clickable-row"
+                :class="{ 'row-active': item.targetDate === selectedDate }" @click="selectedDate = item.targetDate">
+                <td class="mono font-bold">{{ item.targetDate }}</td>
+                <td class="text-right mono">{{ item.firstDepositCount }}</td>
+                <td class="text-right mono highlight-blue">{{ item.patronManualOpenCount }}</td>
+                <td class="text-right mono text-emerald">
+                  {{ formatNumberWithCommas(item.presetGiftAmountTotal) }}
+                </td>
+                <td class="text-right mono">{{ item.byRegisterOnly.withdrawCount }}</td>
+                <td class="text-right mono">{{ formatRatioValue(item.byRegisterOnly.withdrawRatio) }}</td>
+                <td class="text-right mono">{{ item.byRegisterOnly.withdrawRedepositCount }}</td>
+                <td class="text-right mono">
+                  {{ formatRatioValue(item.byRegisterOnly.withdrawRedepositRatio) }}
+                </td>
+                <td class="text-right mono">{{ item.byRegisterOnly.deposit2Count }}</td>
+                <td class="text-right mono text-emerald">
+                  {{ formatNumberWithCommas(item.secondDepositPatronAmountTotal) }}
+                </td>
+                <td class="text-right mono">{{ formatRatioValue(item.byRegisterOnly.deposit2Ratio) }}</td>
+                <td class="text-right mono text-emerald font-bold">
+                  {{ item.deposit2ThenFirstWithdrawCount }}
+                </td>
+                <td class="text-right mono text-emerald font-bold">
+                  {{ formatRatioValue(item.deposit2ThenFirstWithdrawRatio) }}
+                </td>
+                <td class="text-right mono">{{ item.byRegisterOnly.deposit3Count }}</td>
+                <td class="text-right mono">{{ formatRatioValue(item.byRegisterOnly.deposit3Ratio) }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- 2. 养客盈利统计表 -->
+      <div class="sub-card">
+        <div class="sub-header">
+          <span>💰 养客盈利统计表</span>
+          <span class="panel-note">
+            流水倍数=投注/充值 | 活动彩金=日运营giftTotal−测试彩金 | 游戏盈利=投注×0.04 | 实际盈利=游戏盈利-活动彩金-养客总 | 利润点=实际盈利/充值
+          </span>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>日期</th>
+                <th class="text-right">充值总额</th>
+                <th class="text-right">投注总额</th>
+                <th class="text-right">流水倍数</th>
+                <th class="text-right">活动彩金</th>
+                <th class="text-right">养客总</th>
+                <th class="text-right">游戏盈利</th>
+                <th class="text-right">实际盈利</th>
+                <th class="text-right">利润点</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-if="items.length === 0">
+                <td colspan="9" class="empty-cell">当前日期区间暂无盈利统计数据</td>
+              </tr>
+              <tr v-for="item in items" :key="`profit-${item.targetDate}`" class="clickable-row"
+                :class="{ 'row-active': item.targetDate === selectedDate }" @click="selectedDate = item.targetDate">
+                <td class="mono font-bold">{{ item.profitSummary.targetDate }}</td>
+                <td class="text-right mono">
+                  {{ formatNumberWithCommas(item.profitSummary.totalDepositAmount) }}
+                </td>
+                <td class="text-right mono">
+                  {{ formatNumberWithCommas(item.profitSummary.totalBetAmount) }}
+                </td>
+                <td class="text-right mono highlight-blue">
+                  {{ item.profitSummary.turnoverMultiple.toFixed(2) }}
+                </td>
+                <td class="text-right mono highlight-purple">
+                  {{ formatNumberWithCommas(item.profitSummary.activityPrizeAmount) }}
+                </td>
+                <td class="text-right mono text-emerald">
+                  {{ formatNumberWithCommas(item.profitSummary.patronQuotaAmount) }}
+                </td>
+                <td class="text-right mono font-bold"
+                  :class="item.profitSummary.gameProfitAmount >= 0 ? 'text-emerald' : 'text-red'">
+                  {{
+                    item.profitSummary.gameProfitAmount > 0
+                      ? `+${formatNumberWithCommas(item.profitSummary.gameProfitAmount)}`
+                      : formatNumberWithCommas(item.profitSummary.gameProfitAmount)
+                  }}
+                </td>
+                <td class="text-right mono font-bold"
+                  :class="item.profitSummary.actualProfitAmount >= 0 ? 'text-emerald' : 'text-red'">
+                  {{
+                    item.profitSummary.actualProfitAmount > 0
+                      ? `+${formatNumberWithCommas(item.profitSummary.actualProfitAmount)}`
+                      : formatNumberWithCommas(item.profitSummary.actualProfitAmount)
+                  }}
+                </td>
+                <td class="text-right mono font-bold"
+                  :class="item.profitSummary.profitRate >= 0 ? 'text-emerald' : 'text-red'">
+                  {{
+                    item.profitSummary.profitRate > 0
+                      ? `+${formatRatioValue(item.profitSummary.profitRate)}`
+                      : formatRatioValue(item.profitSummary.profitRate)
+                  }}
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- 新人赠送六存效果（实时） -->
+      <div class="sub-card">
+        <div class="sub-header">
+          <span>🎁 新人赠送六存效果</span>
+          <span class="panel-note">
+            点击首存人数可查看会员明细 | 实时计算，随用户后续充值变化 | 统计对象=当天首存且当天发放过「新人福利充值」赠送的会员（只算首存当天发的赠送） | 比例=达到该存人数/优惠发布人数 |
+            五存→六存=赠送结束后的留存
+          </span>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>首存日期</th>
+                <th class="text-right">距今</th>
+                <th class="text-right">首存人数</th>
+                <th class="text-right">优惠发布人数</th>
+                <th v-for="l in STAGE_LABELS.slice(1)" :key="l" class="text-right">{{ l }}</th>
+                <th class="text-right">五存→六存</th>
+                <th class="text-right">领满5次</th>
+                <th class="text-right">领满后再充</th>
+                <th class="text-right">已领赠送</th>
+                <th class="text-right">充值总额</th>
+                <th class="text-right">六存及以上充值</th>
+                <th class="text-right">赠送/充值</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-if="giftCohort.length === 0">
+                <td colspan="16" class="empty-cell">当前日期区间暂无新人赠送数据</td>
+              </tr>
+              <tr v-for="r in [...giftCohort, ...(giftCohortTotal ? [giftCohortTotal] : [])]"
+                :key="`gift-${r.targetDate}`" class="clickable-row"
+                :class="{ 'row-active': r.targetDate === giftSelectedDate, 'font-bold': r.daysSince === null }"
+                @click="giftSelectedDate = r.daysSince === null ? '' : r.targetDate">
+                <td class="mono font-bold">{{ r.targetDate }}</td>
+                <td class="text-right mono">{{ r.daysSince === null ? '-' : `${r.daysSince}天` }}</td>
+                <td v-if="r.daysSince === null" class="text-right mono">{{ formatNumberWithCommas(r.firstDepositCount) }}</td>
+                <td v-else class="text-right mono">
+                  <span class="link-cell" title="查看这天首存的会员" @click.stop="giftUsersDate = r.targetDate">
+                    {{ formatNumberWithCommas(r.firstDepositCount) }}
+                  </span>
+                </td>
+                <td class="text-right mono highlight-blue">{{ formatNumberWithCommas(r.giftUserCount) }}</td>
+                <td v-for="n in [2, 3, 4, 5, 6]" :key="n" class="text-right mono">
+                  {{ formatNumberWithCommas(stageUsers(r, n)) }}
+                  <span class="ratio-sub">{{ formatRatioValue(ratio(stageUsers(r, n), r.giftUserCount)) }}</span>
+                </td>
+                <td class="text-right mono font-bold text-emerald">
+                  {{ formatRatioValue(ratio(stageUsers(r, 6), stageUsers(r, 5))) }}
+                </td>
+                <td class="text-right mono">{{ formatNumberWithCommas(r.fullGiftUsers) }}</td>
+                <td class="text-right mono">
+                  {{ formatNumberWithCommas(r.fullGiftThenDepositUsers) }}
+                  <span class="ratio-sub">{{ formatRatioValue(ratio(r.fullGiftThenDepositUsers, r.fullGiftUsers))
+                  }}</span>
+                </td>
+                <td class="text-right mono highlight-purple">{{ formatNumberWithCommas(r.giftClaimedAmount) }}</td>
+                <td class="text-right mono">{{ formatNumberWithCommas(r.totalDepositAmount) }}</td>
+                <td class="text-right mono text-emerald">{{ formatNumberWithCommas(r.afterGiftDepositAmount) }}</td>
+                <td class="text-right mono">{{ formatRatioValue(ratio(r.giftClaimedAmount, r.totalDepositAmount)) }}
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <template v-if="giftFunnelRow">
+          <div class="sub-header">
+            <span>
+              分阶段漏斗：<b>{{ giftFunnelRow.targetDate }}</b>
+              （优惠发布 {{ formatNumberWithCommas(giftFunnelRow.giftUserCount) }} 人）
+            </span>
+            <span class="panel-note">
+              赠送列只算首存当天发放的新人福利 | 第 n 次赠送不一定对应第 n 存（不达标的充值不触发赠送）| 六存一行的充值金额含六存及以上所有充值
+            </span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>阶段</th>
+                  <th class="text-right">充值人数</th>
+                  <th class="text-right">占优惠发布</th>
+                  <th class="text-right">较上一存</th>
+                  <th class="text-right">充值金额</th>
+                  <th class="text-right">第 n 次赠送人数</th>
+                  <th class="text-right">已领人数</th>
+                  <th class="text-right">已领金额</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="st in giftFunnelRow.stages" :key="`funnel-${st.stage}`">
+                  <td class="font-bold">{{ STAGE_LABELS[st.stage - 1] }}{{ st.stage === 6 ? '（赠送结束后）' : '' }}</td>
+                  <td class="text-right mono">{{ formatNumberWithCommas(st.depositUsers) }}</td>
+                  <td class="text-right mono">{{ formatRatioValue(ratio(st.depositUsers, giftFunnelRow.giftUserCount))
+                  }}</td>
+                  <td class="text-right mono highlight-blue">
+                    {{ st.stage === 1 ? '-' : formatRatioValue(ratio(st.depositUsers, giftFunnelRow.stages[st.stage -
+                      2].depositUsers)) }}
+                  </td>
+                  <td class="text-right mono">{{ formatNumberWithCommas(st.depositAmount) }}</td>
+                  <td class="text-right mono">{{ st.stage === 6 ? '-' : formatNumberWithCommas(st.giftUsers) }}</td>
+                  <td class="text-right mono">{{ st.stage === 6 ? '-' : formatNumberWithCommas(st.giftClaimedUsers) }}
+                  </td>
+                  <td class="text-right mono highlight-purple">
+                    {{ st.stage === 6 ? '-' : formatNumberWithCommas(st.giftClaimedAmount) }}
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </template>
+      </div>
+
+      <Tab5GiftCohortUsersDialog
+        v-if="giftUsersDate"
+        :date="giftUsersDate"
+        :remote="remote"
+        @close="giftUsersDate = ''"
+      />
+
+      <!-- 3. 二存或二存以上后才首次提现的养客用户 -->
+      <div v-if="currentAnalysis" class="sub-card">
+        <div class="sub-header">
+          <span>
+            ✅ 二存或二存以上后才首次提现的养客用户（{{ currentAnalysis.targetDate }} — 共
+            <b class="text-emerald">{{ currentAnalysis.deposit2ThenFirstWithdrawCount }}</b> 人，占首存比例
+            <b class="text-emerald">{{ formatRatioValue(currentAnalysis.deposit2ThenFirstWithdrawRatio) }}</b>）
+          </span>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>序号</th>
+                <th>会员ID</th>
+                <th>会员账号</th>
+                <th>注册渠道</th>
+                <th>注册时间</th>
+                <th>首充时间</th>
+                <th class="text-right">首充金额</th>
+                <th>成功二存时间</th>
+                <th class="text-right">二存金额</th>
+                <th>首次提现成功时间</th>
+                <th class="text-right">首提金额</th>
+                <th class="text-right">充值次数</th>
+                <th class="text-right">提现次数</th>
+                <th class="text-right">总充/提金额</th>
+                <th>点控档位</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-if="
+                !currentAnalysis.deposit2ThenWithdrawUsers ||
+                currentAnalysis.deposit2ThenWithdrawUsers.length === 0
+              ">
+                <td colspan="15" class="empty-cell">当日暂无符合条件的二存后首提养客会员</td>
+              </tr>
+              <tr v-for="u in currentAnalysis.deposit2ThenWithdrawUsers" :key="`d2w-${u.userId}`">
+                <td class="mono">{{ u.seq }}</td>
+                <td class="mono font-bold highlight-blue">{{ u.userId }}</td>
+                <td class="mono font-bold">{{ u.account }}</td>
+                <td>{{ u.channelSource }}</td>
+                <td class="mono">{{ u.regTime }}</td>
+                <td class="mono">{{ u.firstRechargeTime }}</td>
+                <td class="text-right mono">{{ u.firstRechargeMoney }}</td>
+                <td class="mono highlight-blue font-bold">{{ u.secondRechargeTime }}</td>
+                <td class="text-right mono highlight-blue">{{ u.secondRechargeMoney }}</td>
+                <td class="mono text-emerald font-bold">{{ u.firstWithdrawTime }}</td>
+                <td class="text-right mono text-emerald">{{ u.firstWithdrawMoney }}</td>
+                <td class="text-right mono">{{ u.rechargeTimes }}</td>
+                <td class="text-right mono">{{ u.withdrawTimes }}</td>
+                <td class="text-right mono">{{ u.totalRecharge }} / {{ u.totalWithdraw }}</td>
+                <td class="mono">{{ u.patronSpeed }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- 4. 未进入养客表的当日首充用户 -->
+      <div v-if="currentAnalysis" class="sub-card">
+        <div class="sub-header">
+          <span>
+            ⚠️ 未进入养客表的当日首充用户（{{ currentAnalysis.targetDate }} — 共
+            <b class="text-red">{{ currentAnalysis.unmatchedFirstDepositUsers?.length ?? 0 }}</b> 人）
+          </span>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>序号</th>
+                <th>会员ID</th>
+                <th>会员账号</th>
+                <th>注册来源</th>
+                <th>注册渠道</th>
+                <th>注册时间</th>
+                <th>首充时间</th>
+                <th class="text-right">首充金额</th>
+                <th class="text-right">充值次数</th>
+                <th class="text-right">提现次数</th>
+                <th class="text-right">总充/提金额</th>
+                <th class="text-right">总充提差额</th>
+                <th class="text-right">总余额</th>
+                <th>最后活跃时间</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-if="
+                !currentAnalysis.unmatchedFirstDepositUsers ||
+                currentAnalysis.unmatchedFirstDepositUsers.length === 0
+              ">
+                <td colspan="14" class="empty-cell">🎉 当日所有首充用户均已进入养客表</td>
+              </tr>
+              <tr v-for="u in currentAnalysis.unmatchedFirstDepositUsers" :key="`unm-${u.userId}`">
+                <td class="mono">{{ u.seq }}</td>
+                <td class="mono font-bold highlight-blue">{{ u.userId }}</td>
+                <td class="mono">{{ u.account }}</td>
+                <td>{{ u.registerSource }}</td>
+                <td>{{ u.registerChannelName }}</td>
+                <td class="mono">{{ u.regTime }}</td>
+                <td class="mono">{{ u.firstRechargeTime }}</td>
+                <td class="text-right mono text-emerald">{{ u.firstRechargeMoney }}</td>
+                <td class="text-right mono">{{ u.rechargeTimes }}</td>
+                <td class="text-right mono">{{ u.withdrawTimes }}</td>
+                <td class="text-right mono">{{ u.totalRecharge }} / {{ u.totalWithdraw }}</td>
+                <td class="text-right mono font-bold"
+                  :class="String(u.totalRechargeSubWithdraw).startsWith('-') ? 'text-red' : 'text-emerald'">
+                  {{ u.totalRechargeSubWithdraw }}
+                </td>
+                <td class="text-right mono">{{ u.totalBalance }}</td>
+                <td class="mono">{{ u.lastActiveTime }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped src="../styles/tab5Shared.css"></style>
+<style scoped>
+.ratio-sub {
+  display: block;
+  font-size: 11px;
+  opacity: 0.65;
+}
+
+.patron-body {
+  padding: 12px 14px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.sub-card {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.sub-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 9px 12px;
+  background: #f8fafc;
+  border-bottom: 1px solid #e2e8f0;
+  font-weight: 600;
+  font-size: 12.5px;
+}
+
+.clickable-row {
+  cursor: pointer;
+}
+
+.link-cell {
+  color: #2563eb;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.row-active {
+  background: rgba(37, 99, 235, 0.1);
+}
+
+/* 各统计表：标题栏与表头加深 */
+.sub-card .sub-header {
+  background: #cbd5e1;
+  border-bottom-color: #94a3b8;
+  color: #0f172a;
+}
+
+.sub-card .data-table th {
+  background: #475569;
+  color: #ffffff;
+  border-bottom-color: #334155;
+}
+
+.export-btn {
+  background: rgba(16, 185, 129, 0.16);
+  border-color: rgba(16, 185, 129, 0.45);
+  color: #059669;
+  font-weight: 600;
+}
+
+.export-btn:hover:not(:disabled) {
+  background: rgba(16, 185, 129, 0.28);
+  color: #0f172a;
+}
+</style>
