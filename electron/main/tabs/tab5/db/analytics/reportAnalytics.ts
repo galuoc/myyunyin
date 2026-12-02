@@ -22,7 +22,7 @@ export class ReportAnalytics {
       .prepare(
         `SELECT register_date AS d, COUNT(*) AS registerCount
          FROM users
-         WHERE register_date >= ? AND register_date <= ?
+         WHERE is_test = 0 AND register_date >= ? AND register_date <= ?
          GROUP BY register_date`
       )
       .all(startDate, endDate)
@@ -33,7 +33,7 @@ export class ReportAnalytics {
                 COUNT(*) AS firstDepositCount,
                 COALESCE(SUM(first_recharge_amount), 0) AS firstDepositAmount
          FROM users
-         WHERE first_recharge_time != ''
+         WHERE is_test = 0 AND first_recharge_time != ''
            AND substr(first_recharge_time, 1, 10) >= ?
            AND substr(first_recharge_time, 1, 10) <= ?
          GROUP BY substr(first_recharge_time, 1, 10)`
@@ -282,7 +282,7 @@ export class ReportAnalytics {
       .prepare(
         `SELECT user_id, substr(first_recharge_time, 1, 10) AS d
          FROM users
-         WHERE first_recharge_ts > 0 AND first_recharge_time != ''
+         WHERE is_test = 0 AND first_recharge_ts > 0 AND first_recharge_time != ''
            AND substr(first_recharge_time, 1, 10) >= ? AND substr(first_recharge_time, 1, 10) <= ?`
       )
       .all(startDate, endDate)
@@ -407,7 +407,7 @@ export class ReportAnalytics {
       .prepare(
         `SELECT user_id, account, register_time, register_channel, first_recharge_time, first_recharge_amount
          FROM users
-         WHERE first_recharge_ts > 0 AND substr(first_recharge_time, 1, 10) = ?
+         WHERE is_test = 0 AND first_recharge_ts > 0 AND substr(first_recharge_time, 1, 10) = ?
          ORDER BY first_recharge_time ASC`
       )
       .all(day)
@@ -516,7 +516,7 @@ export class ReportAnalytics {
                 net_diff, balance, last_login_time,
                 substr(first_recharge_time, 1, 10) AS fd_date
          FROM users
-         WHERE first_recharge_time != ''
+         WHERE is_test = 0 AND first_recharge_time != ''
            AND substr(first_recharge_time, 1, 10) >= ?
            AND substr(first_recharge_time, 1, 10) <= ?`
       )

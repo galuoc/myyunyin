@@ -24,6 +24,8 @@ export class SqlQuery {
       taskType?: string
       claimed?: string
       includeTest?: boolean
+      /** 会员：normal 只看正常会员（默认），onlyTest 只看测试层级会员 */
+      testMode?: 'normal' | 'onlyTest'
       opType?: string
       patronType?: string
       minAmount?: string | number
@@ -47,7 +49,7 @@ export class SqlQuery {
         : null
 
     if (source === 'users') {
-      const conds: string[] = []
+      const conds: string[] = [f.testMode === 'onlyTest' ? `is_test = 1` : `is_test = 0`]
       const params: any[] = []
       if (f.userTimeMode === 'firstRecharge') {
         conds.push(`first_recharge_time != '' AND substr(first_recharge_time, 1, 10) >= ? AND substr(first_recharge_time, 1, 10) <= ?`)

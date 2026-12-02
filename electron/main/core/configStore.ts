@@ -91,17 +91,23 @@ export interface PersistedBrowserConfig {
     passwordEnc?: string
     passwordPlain?: string
   }
+  // Tab 5 会员自动对账：按站点记录「整天拉过、没发现缺漏」的注册日 → 当时的远端 / 本地条数（两者都没变就跳过，不再整天重拉）
+  tab5UsersNoGainDays?: Record<string, Record<string, { remote: number; local: number }>>
   // Tab 6 远程数据查看：连接的对方电脑地址与访问密码
   tab6RemoteConfig?: {
     serverUrl?: string
     passwordEnc?: string
     passwordPlain?: string
     siteId?: string
+    /** 断开远程后改看本机 Tab5 的数据 */
+    useLocal?: boolean
   }
   // 应用自更新服务器地址（不填用 appUpdater.ts 里的默认地址）
   appUpdateUrl?: string
   // 软件锁：密码为 scrypt「salt:hash」；超时分钟数 0 = 不自动锁；locked 记录退出时是否锁着
   appLockPasswordHash?: string
+  // 软件锁设置里勾掉、不在顶部显示的标签（改动需要输入软件锁密码）
+  appLockHiddenTabs?: string[]
   appLockTimeoutMinutes?: number
   appLockLocked?: boolean
 }

@@ -36,6 +36,8 @@ export interface Tab5UserRecord {
   parentAccount: string
   agentAccount: string
   remark: string
+  /** 1 = 测试层级会员（统计时排除） */
+  isTest?: number
 }
 
 export interface Tab5RechargeRecord {

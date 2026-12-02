@@ -49,7 +49,7 @@ export class ChannelAnalytics {
            COALESCE(SUM(total_recharge), 0) AS totalRecharge,
            COALESCE(SUM(total_withdraw), 0) AS totalWithdraw
          FROM users
-         WHERE register_date >= ? AND register_date <= ?
+         WHERE is_test = 0 AND register_date >= ? AND register_date <= ?
          GROUP BY COALESCE(NULLIF(channel_source, ''), '自然/未知')
          ORDER BY registerCount DESC
          LIMIT 50`
@@ -106,7 +106,7 @@ export class ChannelAnalytics {
            COALESCE(NULLIF(TRIM(register_channel), ''), '自然/未知') AS channelName,
            COUNT(*) AS registerCount
          FROM users
-         WHERE register_date >= ? AND register_date <= ?
+         WHERE is_test = 0 AND register_date >= ? AND register_date <= ?
          GROUP BY COALESCE(NULLIF(TRIM(register_channel), ''), '自然/未知')`
       )
       .all(startDate, endDate)
@@ -128,7 +128,7 @@ export class ChannelAnalytics {
            account,
            substr(first_recharge_time, 1, 10) AS firstDate
          FROM users
-         WHERE first_recharge_time != ''
+         WHERE is_test = 0 AND first_recharge_time != ''
            AND substr(first_recharge_time, 1, 10) >= ?
            AND substr(first_recharge_time, 1, 10) <= ?`
       )
@@ -372,7 +372,7 @@ export class ChannelAnalytics {
         `SELECT ${chExpr} AS ch, u.register_date AS d, u.currency AS currency, COUNT(*) AS cnt,
            SUM(CASE WHEN u.first_recharge_time != '' THEN 1 ELSE 0 END) AS firstCnt
          FROM users u
-         WHERE u.register_date >= ? AND u.register_date <= ?
+         WHERE u.is_test = 0 AND u.register_date >= ? AND u.register_date <= ?
          GROUP BY ch, d, currency`
       )
       .all(startDate, endDate)
@@ -401,7 +401,7 @@ export class ChannelAnalytics {
            COALESCE(SUM(r.actual_money), 0) AS amount,
            MAX(COALESCE(NULLIF(r.complete_time, ''), r.create_time)) AS lastTime
          FROM recharges r JOIN users u ON u.user_id = r.user_id
-         WHERE r.is_success = 1 AND r.event_date >= ? AND r.event_date <= ?
+         WHERE u.is_test = 0 AND r.is_success = 1 AND r.event_date >= ? AND r.event_date <= ?
          GROUP BY ch, d`
       )
       .all(startDate, endDate)
@@ -422,7 +422,7 @@ export class ChannelAnalytics {
         `SELECT u.user_id AS userId, ${chExpr} AS ch, substr(u.first_recharge_time, 1, 10) AS d,
            u.first_recharge_amount AS firstAmount
          FROM users u
-         WHERE u.first_recharge_time != ''
+         WHERE u.is_test = 0 AND u.first_recharge_time != ''
            AND substr(u.first_recharge_time, 1, 10) >= ? AND substr(u.first_recharge_time, 1, 10) <= ?`
       )
       .all(startDate, endDate)
@@ -432,7 +432,7 @@ export class ChannelAnalytics {
         `SELECT r.user_id AS userId, r.event_date AS d, COUNT(*) AS cnt, COALESCE(SUM(r.actual_money), 0) AS amount,
            MAX(COALESCE(NULLIF(r.complete_time, ''), r.create_time)) AS lastTime
          FROM recharges r JOIN users u ON u.user_id = r.user_id
-         WHERE r.is_success = 1 AND r.event_date >= ? AND r.event_date <= ?
+         WHERE u.is_test = 0 AND r.is_success = 1 AND r.event_date >= ? AND r.event_date <= ?
            AND u.first_recharge_time != ''
            AND substr(u.first_recharge_time, 1, 10) >= ? AND substr(u.first_recharge_time, 1, 10) <= ?
          GROUP BY r.user_id, r.event_date`

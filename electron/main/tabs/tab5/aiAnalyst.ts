@@ -300,7 +300,7 @@ function buildSystemPrompt(ctx: Tab5AiContext, startDate: string, endDate: strin
 ${schemaText}
 
 ## 业务口径（重要）
-- users：会员表。first_recharge_time 首充时间（substr(first_recharge_time,1,10) 为首充日期），channel_source 注册来源（如 Facebook / Instagram），register_channel 注册渠道，total_recharge / total_withdraw / recharge_count / withdraw_count 为累计充提。
+- users：会员表。first_recharge_time 首充时间（substr(first_recharge_time,1,10) 为首充日期），channel_source 注册来源（如 Facebook / Instagram），register_channel 注册渠道，total_recharge / total_withdraw / recharge_count / withdraw_count 为累计充提。is_test = 1 为测试层级会员，统计注册、首充、渠道等时一律加 is_test = 0 排除。
 - recharges / withdraws：充值 / 提现订单。is_success = 1 才是成功单，金额用 actual_money，event_date 为到账日期，user_id 关联 users.user_id。
 - rewards：优惠彩金明细。task_type：2 VIP领取、6 活动领取（task_son_type 53 天降宝箱、52 超级加倍）、7 代理佣金、8 返水、9 任务中心-新人（task_name 含「新人福利充值」的是新人充值赠送）、10 任务中心-每日、11 每周、12 利息宝、13 公告、14 APP下载奖励。is_claimed = 1 已领取；is_test = 1 为测试层级，统计时一般排除；prize_amount 为金额；event_date 为创建日期。
 - patrons：养客记录。op_type = 1 为手动开启，preset_amount 为预设养客额度，account3d_id 即会员 user_id，event_date 为日期。

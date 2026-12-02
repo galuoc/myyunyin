@@ -98,7 +98,7 @@ onUnmounted(() => {
 
 <template>
   <!-- 软件锁：锁屏层与设置弹窗（Shift+Alt+P）；锁住或弹窗时底下界面不可操作 -->
-  <AppLockLayer @blocking="isLockBlocking = $event" />
+  <AppLockLayer :tab-titles="navState.tabTitles" @blocking="isLockBlocking = $event" />
 
   <div class="app-shell" :inert="isLockBlocking || undefined">
     <!-- 顶部 Chrome 风格多标签栏常驻显示；后退前进与地址栏默认隐藏 (Shift+Cmd+J 切换显隐) -->

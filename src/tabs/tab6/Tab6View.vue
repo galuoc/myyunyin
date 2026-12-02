@@ -38,8 +38,12 @@ const connectError = ref('')
 const remoteSites = ref<Tab5WarehouseState[]>([])
 const activeSiteId = ref<Tab1SiteId>('201')
 const showConnectForm = ref(true)
+/** 已断开远程，改看本机 Tab5 的数据 */
+const useLocal = ref(false)
 
+/** 有数据可看（远程已连上，或断开后本机数据已加载） */
 const isConnected = computed(() => remoteSites.value.length > 0)
+const dataSideLabel = computed(() => (useLocal.value ? '本机' : '对方'))
 const siteState = computed(() => remoteSites.value.find((s) => s.siteId === activeSiteId.value) || null)
 
 // ===== 查询 =====
@@ -105,18 +109,55 @@ async function refreshInfo(): Promise<boolean> {
 async function handleConnect() {
   if (isConnecting.value) return
   isConnecting.value = true
+  const wasLocal = useLocal.value
   try {
     const cfg = await window.browserAPI.tab6.saveConfig({
       serverUrl: serverUrlInput.value,
       password: passwordInput.value,
+      useLocal: false,
     })
     serverUrlInput.value = cfg.serverUrl
     hasSavedPassword.value = cfg.hasPassword
     passwordInput.value = ''
+    useLocal.value = false
+    resetViewData()
     if (await refreshInfo()) {
       showConnectForm.value = false
       await loadAnalytics()
+    } else if (wasLocal) {
+      // 连不上远程就继续用本机数据，保留连接错误提示
+      const error = connectError.value
+      await switchToLocal()
+      connectError.value = error
+      showConnectForm.value = true
     }
+  } finally {
+    isConnecting.value = false
+  }
+}
+
+function resetViewData() {
+  analyticsData.value = null
+  remoteTab3.value = null
+  queryError.value = ''
+  rawPage.value = 1
+}
+
+async function switchToLocal() {
+  await window.browserAPI.tab6.saveConfig({ useLocal: true })
+  useLocal.value = true
+  showConnectForm.value = false
+  confirmDbSync.value = false
+  resetViewData()
+  if (await refreshInfo()) await loadAnalytics()
+}
+
+/** 断开远程：之后自动改看本机 Tab5 的数据 */
+async function handleDisconnect() {
+  if (isConnecting.value || dbSyncing.value) return
+  isConnecting.value = true
+  try {
+    await switchToLocal()
   } finally {
     isConnecting.value = false
   }
@@ -260,7 +301,11 @@ onMounted(async () => {
   serverUrlInput.value = cfg.serverUrl
   hasSavedPassword.value = cfg.hasPassword
   activeSiteId.value = cfg.siteId
-  if (cfg.serverUrl && cfg.hasPassword) {
+  useLocal.value = cfg.useLocal
+  if (cfg.useLocal) {
+    showConnectForm.value = false
+    if (await refreshInfo()) await loadAnalytics()
+  } else if (cfg.serverUrl && cfg.hasPassword) {
     isConnecting.value = true
     try {
       if (await refreshInfo()) {
@@ -279,8 +324,8 @@ onMounted(async () => {
     <!-- 左侧连接与菜单栏 -->
     <aside class="tab5-sidebar">
       <div class="sidebar-brand">
-        <div class="brand-title">🌐 远程数据（只读）</div>
-        <div class="brand-sub mono">{{ isConnected ? serverUrlInput : '未连接' }}</div>
+        <div class="brand-title">{{ useLocal ? '💻 本机数据（已断开远程）' : '🌐 远程数据（只读）' }}</div>
+        <div class="brand-sub mono">{{ useLocal ? '本机 Tab5 数据仓库' : isConnected ? serverUrlInput : '未连接' }}</div>
         <div v-if="isConnected" class="site-switcher-row">
           <button
             v-for="s in remoteSites"
@@ -308,18 +353,44 @@ onMounted(async () => {
             @keydown.enter="handleConnect"
           />
           <button class="btn-power running" :disabled="isConnecting || !serverUrlInput.trim()" @click="handleConnect">
-            {{ isConnecting ? '连接中...' : '连接' }}
+            {{ isConnecting ? '连接中...' : useLocal ? '连接远程' : '连接' }}
           </button>
+          <div class="control-sub-row form-extra">
+            <button v-if="isConnected" class="btn-mini" :disabled="isConnecting" @click="showConnectForm = false">
+              取消
+            </button>
+            <button
+              v-if="!useLocal"
+              class="btn-mini"
+              :disabled="isConnecting || dbSyncing"
+              title="断开后自动查看本机 Tab5 的数据"
+              @click="handleDisconnect"
+            >
+              不连远程，用本机数据
+            </button>
+          </div>
         </template>
+        <div v-else-if="useLocal" class="control-sub-row">
+          <span class="conn-local">💻 使用本机数据</span>
+          <button class="btn-mini" @click="showConnectForm = true">连接远程</button>
+        </div>
         <div v-else class="control-sub-row">
           <span class="conn-ok">🟢 已连接</span>
           <button class="btn-mini" @click="showConnectForm = true">修改连接</button>
+          <button
+            class="btn-mini"
+            :disabled="isConnecting || dbSyncing"
+            title="断开后自动查看本机 Tab5 的数据"
+            @click="handleDisconnect"
+          >
+            断开远程
+          </button>
         </div>
         <div v-if="connectError" class="conn-error">{{ connectError }}</div>
       </div>
 
       <!-- 隐藏功能：Shift+Alt+K 显示 -->
-      <div v-if="showHiddenTools && isConnected" class="control-box hidden-tools">
+      <div v-if="showHiddenTools && isConnected && !useLocal" class="control-box hidden-tools">
         <div class="hidden-title">⬇ 同步到本地</div>
         <div class="hidden-desc">
           把对方的 <b>{{ activeSiteId }}</b> 库整库下载，替换本机 Tab5 的 {{ activeSiteId }} 库，之后可以在 Tab5 直接用本地数据。本机原库会备份。
@@ -374,7 +445,7 @@ onMounted(async () => {
 
       <div v-if="siteState" class="db-footer-card">
         <div class="db-footer-row">
-          <span>对方库体积</span>
+          <span>{{ dataSideLabel }}库体积</span>
           <b class="mono">{{ formatBytes(siteState.dbSizeBytes) }}</b>
         </div>
         <div class="db-footer-row">
@@ -388,7 +459,7 @@ onMounted(async () => {
           <span>优惠 {{ formatNumberWithCommas(siteState.tableCounts.rewards) }}</span>
           <span>养客 {{ formatNumberWithCommas(siteState.tableCounts.patrons || 0) }}</span>
         </div>
-        <div class="db-footer-time">对方上次同步：{{ siteState.lastSyncTimeText }}</div>
+        <div class="db-footer-time">{{ dataSideLabel }}上次同步：{{ siteState.lastSyncTimeText }}</div>
       </div>
     </aside>
 
@@ -404,7 +475,7 @@ onMounted(async () => {
           >
             {{ activeSiteId === '106' ? '106库 · 106124' : '201库 · 106001' }}
           </span>
-          <span v-if="isConnected" class="query-badge mono" title="对方电脑上的 SQLite 查询耗时">SQL {{ lastQueryMs }}ms</span>
+          <span v-if="isConnected" class="query-badge mono" :title="`${dataSideLabel}电脑上的 SQLite 查询耗时`">SQL {{ lastQueryMs }}ms</span>
         </div>
 
         <div class="topbar-filters">
@@ -447,7 +518,12 @@ onMounted(async () => {
       </div>
 
       <div class="main-body">
-        <div v-if="!isConnected" class="connect-guide">
+        <div v-if="!isConnected && useLocal" class="connect-guide">
+          <h3>已断开远程，但本机没有可用的数据</h3>
+          <p class="guide-note">本机「数据仓库」（Tab5）未启用或还没有数据。可以在左边重新「连接远程」。</p>
+        </div>
+
+        <div v-else-if="!isConnected" class="connect-guide">
           <h3>连接另一台电脑的数据仓库</h3>
           <ol>
             <li>在有数据的那台电脑上打开「数据仓库」，点左下角「🌐 数据共享」开启共享。</li>
@@ -533,6 +609,16 @@ onMounted(async () => {
   font-size: 12px;
   color: #059669;
   font-weight: 600;
+}
+
+.conn-local {
+  font-size: 12px;
+  color: #2563eb;
+  font-weight: 600;
+}
+
+.form-extra {
+  margin-top: 6px;
 }
 
 .conn-error {

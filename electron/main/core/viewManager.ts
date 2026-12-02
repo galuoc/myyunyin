@@ -173,6 +173,9 @@ export class ViewManager {
     if (Array.isArray(persisted.tabOrder)) {
       this.tabOrder = normalizeTabOrder(persisted.tabOrder)
     }
+    // 启动时默认标签被软件锁设置隐藏了，就从第一个可见标签开始
+    const visibleAtStart = this.getVisibleTabOrder()
+    if (!visibleAtStart.includes(this.activeTabId) && visibleAtStart[0]) this.activeTabId = visibleAtStart[0]
     if (persisted.tabZoomFactors && typeof persisted.tabZoomFactors === 'object') {
       for (const k of ALL_TABS) {
         const v = Number(persisted.tabZoomFactors[k])
@@ -256,6 +259,9 @@ export class ViewManager {
 
     this.appLock.onChange((state) => {
       if (state.isLocked && this.isFindBarVisible) this.closeFindBar()
+      // 隐藏标签的设置可能变了：当前标签被隐藏就切走，并刷新顶部标签栏
+      this.ensureActiveTabVisible()
+      this.syncNavState()
       this.updateBounds()
       if (!this.win.isDestroyed() && !this.win.webContents.isDestroyed()) {
         this.win.webContents.send('app-lock:state', state)
@@ -924,7 +930,7 @@ export class ViewManager {
   }
 
   public switchTab(tabId: TabId): void {
-    if (!DEFAULT_TAB_ORDER.includes(tabId)) return
+    if (!DEFAULT_TAB_ORDER.includes(tabId) || this.getUserHiddenTabs().has(tabId)) return
     const prevWc = this.getActiveSearchWebContents()
     if (prevWc && !prevWc.isDestroyed()) {
       try {
@@ -946,12 +952,34 @@ export class ViewManager {
     }
   }
 
+  /** 软件锁设置里勾掉的标签（至少保留一个可见） */
+  private getUserHiddenTabs(): Set<TabId> {
+    const hidden = new Set(
+      this.appLock.getState().hiddenTabs.filter((t): t is TabId => DEFAULT_TAB_ORDER.includes(t as TabId))
+    )
+    return hidden.size >= DEFAULT_TAB_ORDER.length ? new Set() : hidden
+  }
+
+  /** 顶部实际显示的标签顺序 */
+  private getVisibleTabOrder(): TabId[] {
+    const hidden = this.getUserHiddenTabs()
+    const base = this.tabOrder.length === DEFAULT_TAB_ORDER.length ? this.tabOrder : DEFAULT_TAB_ORDER
+    return base.filter((id) => !hidden.has(id))
+  }
+
+  /** 当前标签被隐藏时切到第一个可见标签 */
+  private ensureActiveTabVisible(): void {
+    const visible = this.getVisibleTabOrder()
+    if (!visible.includes(this.activeTabId) && visible[0]) this.switchTab(visible[0])
+  }
+
   public cycleTab(reverse = false): void {
     const now = Date.now()
     if (now - this.lastTabCycleTime < 150) return
     this.lastTabCycleTime = now
 
-    const tabOrder = this.tabOrder.length === DEFAULT_TAB_ORDER.length ? this.tabOrder : DEFAULT_TAB_ORDER
+    const tabOrder = this.getVisibleTabOrder()
+    if (tabOrder.length === 0) return
     const curIdx = tabOrder.indexOf(this.activeTabId)
     const nextIdx = reverse
       ? (curIdx - 1 + tabOrder.length) % tabOrder.length
@@ -1083,7 +1111,7 @@ export class ViewManager {
     return {
       activeTabId: this.activeTabId,
       activeSiteId: this.activeSiteId,
-      hiddenTabs: Array.from(HIDDEN_TABS_SET),
+      hiddenTabs: [...HIDDEN_TABS_SET, ...this.getUserHiddenTabs()],
       tabOrder: this.tabOrder,
       tabTitles: this.tabTitles,
       url: fixedOrLiveUrl,
@@ -1567,7 +1595,16 @@ export class ViewManager {
     ipcMain.handle('app-lock:get-state', () => this.appLock.getState())
     ipcMain.handle('app-lock:unlock', (_, password: string) => this.appLock.unlock(String(password || '')))
     ipcMain.handle('app-lock:lock-now', () => this.appLock.lock())
-    ipcMain.handle('app-lock:save-settings', (_, input: any) => this.appLock.saveSettings(input || {}))
+    ipcMain.handle('app-lock:save-settings', (_, input: any) => {
+      const req = { ...(input || {}) }
+      if (Array.isArray(req.hiddenTabs)) {
+        req.hiddenTabs = req.hiddenTabs.filter((t: any) => DEFAULT_TAB_ORDER.includes(t))
+        if (req.hiddenTabs.length >= DEFAULT_TAB_ORDER.length) {
+          return { ok: false, error: '至少要保留一个标签显示', state: this.appLock.getState() }
+        }
+      }
+      return this.appLock.saveSettings(req)
+    })
     ipcMain.handle('app-lock:set-dialog-open', (_, open: boolean) => {
       this.isLockDialogOpen = !!open
       this.updateBounds()
@@ -1601,9 +1638,26 @@ export class ViewManager {
     // 窗口 6 (远程数据)：连别的电脑 Tab5 的数据共享服务，只读
     ipcMain.handle('tab6:get-config', () => this.tab6Controller.getConfig())
     ipcMain.handle('tab6:save-config', (_, patch: any) => this.tab6Controller.saveConfig(patch || {}))
-    ipcMain.handle('tab6:get-info', () => this.tab6Controller.getInfo())
-    ipcMain.handle('tab6:query-analytics', (_, input: any) => this.tab6Controller.queryAnalytics(input || {}))
-    ipcMain.handle('tab6:get-tab3-reports', () => this.tab6Controller.getTab3Reports())
+    // 断开远程（useLocal）后，同样的接口改查本机 Tab5 两个站点的库与本机 Tab3 报表历史
+    const tab6LocalControllers = () => (this.tab6Controller.getConfig().useLocal ? this.tab5Controllers : undefined)
+    const TAB6_LOCAL_DISABLED = { ok: false, error: '已断开远程，但本机数据仓库（Tab5）未启用' }
+    ipcMain.handle('tab6:get-info', () => {
+      if (!this.tab6Controller.getConfig().useLocal) return this.tab6Controller.getInfo()
+      const controllers = tab6LocalControllers()
+      if (!controllers) return TAB6_LOCAL_DISABLED
+      return { ok: true, sites: (['201', '106'] as Tab1SiteId[]).map((id) => controllers[id].getPayload()) }
+    })
+    ipcMain.handle('tab6:query-analytics', (_, input: any) => {
+      if (!this.tab6Controller.getConfig().useLocal) return this.tab6Controller.queryAnalytics(input || {})
+      const controllers = tab6LocalControllers()
+      if (!controllers) return TAB6_LOCAL_DISABLED
+      return controllers[this.tab6Controller.getConfig().siteId].queryAnalytics(input || {})
+    })
+    ipcMain.handle('tab6:get-tab3-reports', () => {
+      const cfg = this.tab6Controller.getConfig()
+      if (!cfg.useLocal) return this.tab6Controller.getTab3Reports()
+      return { ok: true, ...this.tab3Controller.getReportHistories(cfg.siteId) }
+    })
     // 隐藏功能（Shift+Alt+K 显示按钮）：把对方电脑的库整库同步到本机 Tab5 同站点
     ipcMain.handle('tab6:sync-db-to-local', () =>
       this.tab6Controller.syncDbToLocal(

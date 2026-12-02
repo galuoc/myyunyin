@@ -25,8 +25,8 @@ export class UserRepository {
         snapshot_ts, base_total_recharge, base_total_withdraw,
         base_recharge_count, base_withdraw_count,
         base_first_recharge_amount, base_first_recharge_time, base_first_recharge_ts,
-        updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        updated_at, is_test
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(user_id) DO UPDATE SET
         account = excluded.account,
         channel_source = excluded.channel_source,
@@ -59,7 +59,8 @@ export class UserRepository {
         base_first_recharge_amount = excluded.base_first_recharge_amount,
         base_first_recharge_time = excluded.base_first_recharge_time,
         base_first_recharge_ts = excluded.base_first_recharge_ts,
-        updated_at = excluded.updated_at
+        updated_at = excluded.updated_at,
+        is_test = excluded.is_test
     `)
     withTransaction(this.db, () => {
       for (const r of records) {
@@ -98,7 +99,8 @@ export class UserRepository {
           r.firstRechargeAmount,
           r.firstRechargeTime,
           r.firstRechargeTs,
-          now
+          now,
+          r.isTest ? 1 : 0
         )
       }
     })
@@ -298,6 +300,7 @@ export class UserRepository {
   /**
    * users 按注册日期统计本地条数，与远端 registerStartTime/registerEndTime 口径一致
    */
+  /** 含测试层级会员（与远端会员列表的 total 口径一致，用于对账） */
   public countByRegisterDay(startDate: string, endDate: string): number {
     const row: any = this.db
       .prepare(`SELECT COUNT(*) AS c FROM users WHERE register_date >= ? AND register_date <= ?`)

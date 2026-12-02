@@ -307,6 +307,10 @@ function createTablesAndMigrate(db: DatabaseSync): void {
   try {
     db.exec(`ALTER TABLE rewards ADD COLUMN is_test INTEGER NOT NULL DEFAULT 0;`)
   } catch {}
+  // 会员也存测试层级（is_test = 1），统计时排除；旧库补字段
+  try {
+    db.exec(`ALTER TABLE users ADD COLUMN is_test INTEGER NOT NULL DEFAULT 0;`)
+  } catch {}
 }
 
 /**

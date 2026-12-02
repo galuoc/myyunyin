@@ -149,6 +149,15 @@ function patchFilter<K extends keyof Tab5RawFilterState>(key: K, val: Tab5RawFil
           <option value="totalWithdraw">排序: 总提现↓</option>
           <option value="netDiff">排序: 充提差↓</option>
         </select>
+        <select
+          :value="filters.testMode"
+          class="select-input"
+          title="测试层级会员也存在本地，默认不显示"
+          @change="patchFilter('testMode', ($event.target as HTMLSelectElement).value as any, true)"
+        >
+          <option value="normal">用户层级: 只看正常用户</option>
+          <option value="onlyTest">用户层级: 只看测试用户</option>
+        </select>
       </template>
 
       <!-- 充值列表筛选 -->

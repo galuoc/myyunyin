@@ -247,7 +247,8 @@ export async function streamParseUserReportExcel(
     }
 
     const getCell = (idx: number) => (idx >= 0 && idx < cells.length ? (cells[idx] || '').trim() : '')
-    if (getCell(colMap.userTier).includes('测试')) return
+    // 测试层级会员也导入，标记 is_test = 1，统计时排除
+    const isTest = getCell(colMap.userTier).includes('测试') ? 1 : 0
     const userId = getCell(colMap.userId)
     const account = getCell(colMap.account)
     if (!userId && !account) return
@@ -292,6 +293,7 @@ export async function streamParseUserReportExcel(
       parentAccount: '',
       agentAccount: getCell(colMap.agentAccount),
       remark: '',
+      isTest,
     })
 
     totalParsed++

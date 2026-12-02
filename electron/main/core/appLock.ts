@@ -18,6 +18,8 @@ export interface AppLockState {
   isLocked: boolean
   /** 输错太多次时，还需等待的毫秒数 */
   retryAfterMs: number
+  /** 不在顶部显示的标签（tab id），改动需要密码 */
+  hiddenTabs: string[]
 }
 
 const CHECK_INTERVAL_MS = 5_000
@@ -97,7 +99,13 @@ export class AppLock {
       timeoutMinutes: this.getTimeoutMinutes(),
       isLocked: this.locked,
       retryAfterMs: Math.max(0, this.lockoutUntil - Date.now()),
+      hiddenTabs: this.getHiddenTabs(),
     }
+  }
+
+  private getHiddenTabs(): string[] {
+    const raw = readConfig().appLockHiddenTabs
+    return Array.isArray(raw) ? Array.from(new Set(raw.map(String))) : []
   }
 
   public isLocked(): boolean {
@@ -145,13 +153,15 @@ export class AppLock {
 
   /**
    * 修改设置。已设密码时必须提供正确的 currentPassword。
-   * newPassword：非空则设为新密码；clearPassword：清除密码（同时关闭自动锁）
+   * newPassword：非空则设为新密码；clearPassword：清除密码（同时关闭自动锁、恢复显示所有标签）
+   * hiddenTabs：不在顶部显示的标签，必须有密码才能隐藏
    */
   public saveSettings(input: {
     currentPassword?: string
     newPassword?: string
     clearPassword?: boolean
     timeoutMinutes?: number
+    hiddenTabs?: string[]
   }): { ok: boolean; error?: string; state: AppLockState } {
     if (this.locked) return { ok: false, error: '请先解锁', state: this.getState() }
     const hash = this.getHash()
@@ -177,6 +187,7 @@ export class AppLock {
       patch.appLockPasswordHash = undefined
       patch.appLockTimeoutMinutes = 0
       patch.appLockLocked = false
+      patch.appLockHiddenTabs = []
     } else if (newPassword) {
       if (newPassword.length < MIN_PASSWORD_LENGTH) {
         return { ok: false, error: `新密码至少 ${MIN_PASSWORD_LENGTH} 位`, state: this.getState() }
@@ -189,6 +200,13 @@ export class AppLock {
         return { ok: false, error: '开启自动锁屏前请先设置密码', state: this.getState() }
       }
       patch.appLockTimeoutMinutes = minutes
+    }
+    if (!input.clearPassword && Array.isArray(input.hiddenTabs)) {
+      const hiddenTabs = Array.from(new Set(input.hiddenTabs.map(String)))
+      if (hiddenTabs.length > 0 && !hash && !newPassword) {
+        return { ok: false, error: '隐藏标签前请先设置密码', state: this.getState() }
+      }
+      patch.appLockHiddenTabs = hiddenTabs
     }
     writeConfig(patch)
     this.lastActivityAt = Date.now()

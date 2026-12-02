@@ -1,15 +1,33 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import type { AppLockState } from '../types/browser'
+import type { AppLockState, TabId } from '../types/browser'
 
 /**
- * 软件锁界面：锁屏层（输入密码解锁）+ 设置弹窗（Shift+Alt+P 打开，改密码 / 自动锁屏时间）
+ * 软件锁界面：锁屏层（输入密码解锁）+ 设置弹窗（Shift+Alt+P 打开，改密码 / 自动锁屏时间 / 顶部显示哪些标签）
  * 锁定逻辑在主进程 appLock.ts，这里只负责显示和提交
  */
 
+const props = defineProps<{ tabTitles?: Partial<Record<TabId, string>> }>()
 const emit = defineEmits<{ (e: 'blocking', value: boolean): void }>()
 
-const state = ref<AppLockState>({ hasPassword: false, timeoutMinutes: 0, isLocked: false, retryAfterMs: 0 })
+const state = ref<AppLockState>({
+  hasPassword: false,
+  timeoutMinutes: 0,
+  isLocked: false,
+  retryAfterMs: 0,
+  hiddenTabs: [],
+})
+
+// 可以选择显示 / 隐藏的标签（打包时就去掉的标签不列出）
+const ALL_TABS: TabId[] = ['tab1', 'tab2', 'tab3', 'tab4', 'tab5', 'tab6', 'tab7']
+const BUILD_HIDDEN_TABS = new Set<string>(
+  typeof __HIDDEN_TABS__ !== 'undefined' && Array.isArray(__HIDDEN_TABS__) ? __HIDDEN_TABS__ : []
+)
+const SELECTABLE_TABS = ALL_TABS.filter((id) => !BUILD_HIDDEN_TABS.has(id))
+
+function tabLabel(id: TabId): string {
+  return `${id.replace('tab', '')}. ${props.tabTitles?.[id] || id}`
+}
 
 // ---------- 锁屏 ----------
 const unlockPassword = ref('')
@@ -49,7 +67,18 @@ const TIMEOUT_OPTIONS = [
 ]
 
 const showSettings = ref(false)
-const form = ref({ currentPassword: '', newPassword: '', confirmPassword: '', timeoutMinutes: 0 })
+const form = ref({
+  currentPassword: '',
+  newPassword: '',
+  confirmPassword: '',
+  timeoutMinutes: 0,
+  visibleTabs: [...SELECTABLE_TABS] as TabId[],
+})
+
+function visibleTabsFromState(): TabId[] {
+  const hidden = new Set(state.value.hiddenTabs || [])
+  return SELECTABLE_TABS.filter((id) => !hidden.has(id))
+}
 const settingsError = ref('')
 const settingsOk = ref('')
 const saving = ref(false)
@@ -63,7 +92,13 @@ const timeoutOptions = computed(() => {
 
 function openSettings() {
   if (state.value.isLocked) return
-  form.value = { currentPassword: '', newPassword: '', confirmPassword: '', timeoutMinutes: state.value.timeoutMinutes }
+  form.value = {
+    currentPassword: '',
+    newPassword: '',
+    confirmPassword: '',
+    timeoutMinutes: state.value.timeoutMinutes,
+    visibleTabs: visibleTabsFromState(),
+  }
   settingsError.value = ''
   settingsOk.value = ''
   showSettings.value = true
@@ -82,6 +117,7 @@ function validate(): string {
     if (f.newPassword !== f.confirmPassword) return '两次输入的新密码不一致'
   }
   if (!state.value.hasPassword && !f.newPassword) return '请先设置密码'
+  if (f.visibleTabs.length === 0) return '至少要保留一个标签显示'
   return ''
 }
 
@@ -95,6 +131,7 @@ async function saveSettings() {
       currentPassword: form.value.currentPassword,
       newPassword: form.value.newPassword,
       timeoutMinutes: form.value.timeoutMinutes,
+      hiddenTabs: SELECTABLE_TABS.filter((id) => !form.value.visibleTabs.includes(id)),
     })
     state.value = res.state
     if (!res.ok) {
@@ -123,9 +160,15 @@ async function clearPassword() {
       settingsError.value = res.error || '操作失败'
       return
     }
-    form.value = { currentPassword: '', newPassword: '', confirmPassword: '', timeoutMinutes: 0 }
+    form.value = {
+      currentPassword: '',
+      newPassword: '',
+      confirmPassword: '',
+      timeoutMinutes: 0,
+      visibleTabs: [...SELECTABLE_TABS],
+    }
     settingsError.value = ''
-    settingsOk.value = '密码已取消，软件不会再锁屏'
+    settingsOk.value = '密码已取消，软件不会再锁屏，隐藏的标签已恢复显示'
   } finally {
     saving.value = false
   }
@@ -240,6 +283,17 @@ onUnmounted(() => {
         </select>
         <span class="hint">超过这个时间没有在软件里点鼠标或按键盘就会锁住。锁住后后台同步、机器人等任务照常运行。</span>
       </label>
+
+      <div class="field">
+        <span class="label">顶部显示的标签</span>
+        <div class="tab-checks">
+          <label v-for="id in SELECTABLE_TABS" :key="id" class="tab-check">
+            <input v-model="form.visibleTabs" type="checkbox" :value="id" />
+            <span>{{ tabLabel(id) }}</span>
+          </label>
+        </div>
+        <span class="hint">取消勾选的标签不在顶部显示，也不能用快捷键切过去；后台任务照常运行。改动需要输入当前密码后保存。</span>
+      </div>
 
       <div v-if="settingsError" class="msg err">{{ settingsError }}</div>
       <div v-else-if="settingsOk" class="msg ok">{{ settingsOk }}</div>
@@ -399,6 +453,21 @@ onUnmounted(() => {
   font-size: 11px;
   color: #64748b;
   line-height: 1.4;
+}
+
+.tab-checks {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px 12px;
+}
+
+.tab-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: #334155;
+  cursor: pointer;
 }
 
 .msg {

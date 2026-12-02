@@ -33,6 +33,8 @@ export interface Tab6PublicConfig {
   serverUrl: string
   hasPassword: boolean
   siteId: '201' | '106'
+  /** true = 已断开远程，Tab6 查看本机 Tab5 的数据 */
+  useLocal: boolean
 }
 
 /** 用户可能只填 IP 或 IP:端口，补全成 http://IP:端口 */
@@ -65,11 +67,17 @@ export class Tab6Controller {
       serverUrl: s.serverUrl || '',
       hasPassword: !!this.getPassword(),
       siteId: s.siteId === '106' ? '106' : '201',
+      useLocal: !!s.useLocal,
     }
   }
 
   /** password 传空字符串表示保持原值不变 */
-  public saveConfig(patch: { serverUrl?: string; password?: string; siteId?: string }): Tab6PublicConfig {
+  public saveConfig(patch: {
+    serverUrl?: string
+    password?: string
+    siteId?: string
+    useLocal?: boolean
+  }): Tab6PublicConfig {
     const s = { ...this.readStored() }
     if (patch.serverUrl !== undefined) s.serverUrl = normalizeServerUrl(patch.serverUrl)
     if (patch.password && patch.password.trim()) {
@@ -78,6 +86,7 @@ export class Tab6Controller {
       s.passwordPlain = k.plain
     }
     if (patch.siteId !== undefined) s.siteId = patch.siteId === '106' ? '106' : '201'
+    if (patch.useLocal !== undefined) s.useLocal = !!patch.useLocal
     writeConfig({ tab6RemoteConfig: s })
     return this.getConfig()
   }
@@ -151,6 +160,7 @@ export class Tab6Controller {
     }
 
     if (this.dbSyncAbort) return { ok: false, error: '已有同步任务在进行', siteId }
+    if (this.getConfig().useLocal) return fail('已断开远程，请先连接对方电脑')
     if (!serverUrl) return fail('还没有填写对方电脑的地址')
     const local = getLocal(siteId)
     if (!local) return fail('本机数据仓库（Tab5）未启用')

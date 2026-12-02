@@ -11,7 +11,7 @@ export class OverviewAnalytics {
       .prepare(
         `SELECT COUNT(*) AS newUsers
          FROM users
-         WHERE register_date >= ? AND register_date <= ?`
+         WHERE is_test = 0 AND register_date >= ? AND register_date <= ?`
       )
       .get(startDate, endDate)
 
@@ -21,7 +21,7 @@ export class OverviewAnalytics {
            COUNT(*) AS firstDepositUsers,
            COALESCE(SUM(first_recharge_amount), 0) AS firstDepositAmount
          FROM users
-         WHERE first_recharge_time != ''
+         WHERE is_test = 0 AND first_recharge_time != ''
            AND substr(first_recharge_time, 1, 10) >= ?
            AND substr(first_recharge_time, 1, 10) <= ?`
       )
@@ -134,7 +134,7 @@ export class OverviewAnalytics {
       .all(effectiveStart, endDate)
 
     const userWdRows: any[] = this.db
-      .prepare(`SELECT account, withdraw_count FROM users WHERE withdraw_count > 0`)
+      .prepare(`SELECT account, withdraw_count FROM users WHERE is_test = 0 AND withdraw_count > 0`)
       .all()
     const totalWdMap = new Map<string, number>()
     for (const u of userWdRows) {
@@ -283,7 +283,7 @@ export class OverviewAnalytics {
         `SELECT register_date AS d, COUNT(*) AS newUsers,
                 SUM(CASE WHEN first_recharge_amount > 0 THEN 1 ELSE 0 END) AS firstDepositUsers
          FROM users
-         WHERE register_date >= ? AND register_date <= ?
+         WHERE is_test = 0 AND register_date >= ? AND register_date <= ?
          GROUP BY register_date`
       )
       .all(startDate, endDate)

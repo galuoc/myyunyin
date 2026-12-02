@@ -169,6 +169,11 @@ function parseTimestampMs(raw: any): number {
   return Number.isFinite(fallback) ? fallback : 0
 }
 
+/** 测试层级会员：照样入库，标记 is_test = 1，统计时排除 */
+function isTestTierUser(u: any): boolean {
+  return String(u?.userTierName ?? u?.tierName ?? '').trim().includes('测试')
+}
+
 function formatDateFromTsOrText(ts: number, rawText?: any): string {
   const text = String(rawText || '').trim()
   const m = /^(\d{4}-\d{2}-\d{2})/.exec(text)
@@ -224,6 +229,31 @@ export class Tab5Controller {
   private activeSourceStatus = new Map<Tab5SyncSource, string>()
   // 自动对账缓存：区间 -> 上次对账完成时的远端 total，远端不变则跳过，避免本地多出记录时反复重拉
   private autoReconcileCache = new Map<string, number>()
+  /**
+   * 会员按注册日整天拉过一遍、没发现缺漏的日期 → 当时远端 / 本地条数。
+   * 自动对账时两者都没变就跳过该日，避免每轮整天重拉；存到配置里，重启后依然有效
+   */
+  private usersNoGainMemo = new Map<string, { remote: number; local: number }>()
+
+  private isUsersDayNoGain(day: string, remote: number): boolean {
+    const memo = this.usersNoGainMemo.get(day) || readConfig().tab5UsersNoGainDays?.[this.siteProfile.id]?.[day]
+    const skip = !!memo && memo.remote === remote && memo.local === this.db.users.countByRegisterDay(day, day)
+    if (skip) this.updateSourceStatus('users', `[会员列表] ${day} 已整天对过账且条数未变，跳过`)
+    return skip
+  }
+
+  private markUsersDayNoGain(day: string, remote: number): void {
+    const entry = { remote, local: this.db.users.countByRegisterDay(day, day) }
+    this.usersNoGainMemo.set(day, entry)
+    const all = { ...(readConfig().tab5UsersNoGainDays || {}) }
+    const site = { ...(all[this.siteProfile.id] || {}) }
+    site[day] = entry
+    // 只保留近 30 天，自动对账只看最近 7 天
+    const cutoff = getUtc7DateString(-30)
+    for (const d of Object.keys(site)) if (d < cutoff) delete site[d]
+    all[this.siteProfile.id] = site
+    writeConfig({ tab5UsersNoGainDays: all })
+  }
   // 渠道统计：已刷新最近几天的日期；本次运行中已尝试补拉过的历史日期（远端没数据的日期不重复请求）
   private channelStatsRefreshedDay = ''
   private channelStatsBackfillTried = new Set<string>()
@@ -611,11 +641,20 @@ export class Tab5Controller {
   }
 
   private pushLog(ok: boolean, message: string): void {
+    const timeText = formatNowTimeText()
     this.logs.unshift({
-      timeText: formatNowTimeText(),
+      timeText,
       ok,
       message,
     })
+    // 同时写到 userData/tab5-sync-<站点>.log，方便排查（超过 2MB 清空重写）
+    try {
+      const logPath = path.join(app.getPath('userData'), `tab5-sync-${this.siteProfile.id}.log`)
+      if (fs.existsSync(logPath) && fs.statSync(logPath).size > 2 * 1024 * 1024) fs.writeFileSync(logPath, '')
+      fs.appendFileSync(logPath, `${timeText} ${ok ? 'OK ' : 'ERR'} ${message}\n`)
+    } catch {
+      // 写日志失败不影响同步
+    }
     if (this.logs.length > 40) {
       this.logs = this.logs.slice(0, 40)
     }
@@ -1553,13 +1592,12 @@ export class Tab5Controller {
   }
 
   /**
-   * 原始行的本地主键，与 mapAndUpsert 中各表主键规则一致；不会入库的行（测试层级会员）返回 ''
+   * 原始行的本地主键，与 mapAndUpsert 中各表主键规则一致
    */
   private rawRowKey(source: Tab5SyncSource, raw: any): string {
     if (source === 'users') {
-      const tierName = String(raw?.userTierName ?? raw?.tierName ?? '').trim()
-      if (tierName.includes('测试')) return ''
-      return String(raw?.userId ?? raw?.id ?? '').trim()
+      const userId = String(raw?.userId ?? raw?.id ?? '').trim()
+      return userId || String(raw?.account ?? raw?.userAccount ?? '').trim()
     }
     if (source === 'recharges') {
       return String(raw?.id ?? raw?.orderNo ?? raw?.orderId ?? raw?.tradeNo ?? raw?.thirdOrderNo ?? '').trim()
@@ -1595,8 +1633,6 @@ export class Tab5Controller {
     if (source === 'users') {
       const records: Tab5UserRecord[] = []
       for (const u of rawRows) {
-        const tierName = String(u?.userTierName ?? u?.tierName ?? '').trim()
-        if (tierName.includes('测试')) continue
         const userId = String(u?.userId ?? u?.id ?? '').trim()
         const account = String(u?.account ?? u?.userAccount ?? '').trim()
         if (!userId && !account) continue
@@ -1638,6 +1674,7 @@ export class Tab5Controller {
           parentAccount: String(u?.parentAccount ?? u?.inviteAccount ?? '').trim(),
           agentAccount: String(u?.agentAccount ?? u?.topAgentAccount ?? '').trim(),
           remark: String(u?.remark ?? '').trim(),
+          isTest: isTestTierUser(u) ? 1 : 0,
         })
       }
       return this.db.users.upsert(records).insertedOrUpdated
@@ -1904,7 +1941,8 @@ export class Tab5Controller {
     localCount: (s: string, e: string) => number,
     onDay: (day: string) => Promise<void>,
     budget: { requests: number; daysLeft: number },
-    knownRemote?: number
+    knownRemote?: number,
+    skipDay?: (day: string, remote: number) => boolean
   ): Promise<number> {
     if (this.shouldStopCurrentCycle || budget.daysLeft <= 0) return knownRemote ?? 0
     let remote = knownRemote
@@ -1916,7 +1954,7 @@ export class Tab5Controller {
     if (remote === local) return remote
     if (startDate === endDate) {
       // 本地多于远端（如会员后来被划入测试层级）无需补拉，仅远端多于本地时才处理
-      if (remote > local) {
+      if (remote > local && !skipDay?.(startDate, remote)) {
         budget.daysLeft--
         await onDay(startDate)
       }
@@ -1926,7 +1964,7 @@ export class Tab5Controller {
     const mid = addDaysToDate(startDate, Math.floor(span / 2))
     const leftRemote = await remoteCount(startDate, mid)
     budget.requests++
-    await this.bisectMismatchedDays(startDate, mid, remoteCount, localCount, onDay, budget, leftRemote)
+    await this.bisectMismatchedDays(startDate, mid, remoteCount, localCount, onDay, budget, leftRemote, skipDay)
     await this.bisectMismatchedDays(
       addDaysToDate(mid, 1),
       endDate,
@@ -1934,7 +1972,8 @@ export class Tab5Controller {
       localCount,
       onDay,
       budget,
-      Math.max(0, remote - leftRemote)
+      Math.max(0, remote - leftRemote),
+      skipDay
     )
     return remote
   }
@@ -2043,31 +2082,65 @@ export class Tab5Controller {
   }
 
   /**
-   * users 单日补齐：正序拉完该注册日全部会员，按 userId 找出本地缺漏
+   * users 单日补齐：正序翻该注册日的会员，按 userId 找出本地缺漏。
+   * - stopWhenCaughtUp：本地该日条数追平远端即停止翻页（自动对账用，缺的通常是最新注册的，在前几页）；否则整天拉完
+   * - 整天拉完仍没发现缺漏（条数口径差异，如本地 userId 合并等），记下该日远端条数，自动对账不再反复整天重拉
    */
   private async reconcileUsersDay(
     label: string,
     day: string,
     localKeys: Set<string>,
-    autoRepair: boolean
+    autoRepair: boolean,
+    stopWhenCaughtUp: boolean
   ): Promise<{ missingRows: any[]; requests: number }> {
     const pageSize = 100
     const missingRows: any[] = []
+    const localBefore = this.db.users.countByRegisterDay(day, day)
+    this.pushLog(true, `[${label}] ${day} 开始整天对账（本地 ${localBefore}，${stopWhenCaughtUp ? '自动' : '手动'}）`)
     let requests = 0
     let totalPages = 1
+    let remoteTotal = 0
+    // 测试层级会员也入库（is_test = 1），这里只统计个数写日志
+    let testTierSeen = 0
+    let reachedEnd = false
+    let caughtUp = false
     for (let p = 1; p <= totalPages && !this.shouldStopCurrentCycle; p++) {
       this.updateSourceStatus('users', `[${label}] 补齐 ${day} 第${p}/${totalPages}页`)
       const res = await this.fetchSourcePage('users', p, pageSize, day, day)
       requests++
+      remoteTotal = res.total
       totalPages = Math.max(1, Math.ceil(res.total / pageSize))
-      if (res.rows.length === 0) break
+      if (res.rows.length === 0) {
+        reachedEnd = true
+        break
+      }
       for (const u of res.rows) {
-        const key = String(u?.userId ?? u?.id ?? '').trim()
+        if (isTestTierUser(u)) testTierSeen++
+        const key = this.rawRowKey('users', u)
         if (!key || localKeys.has(key)) continue
         localKeys.add(key)
         missingRows.push(u)
       }
       if (autoRepair) this.mapAndUpsert('users', res.rows)
+      if (p >= totalPages) reachedEnd = true
+      if (stopWhenCaughtUp) {
+        const localNow = autoRepair ? this.db.users.countByRegisterDay(day, day) : localBefore + missingRows.length
+        if (localNow >= remoteTotal) {
+          caughtUp = true
+          break
+        }
+      }
+    }
+    const localAfter = this.db.users.countByRegisterDay(day, day)
+    this.pushLog(
+      true,
+      `[${label}] ${day} 对账${reachedEnd ? '整天拉完' : '提前结束'}：请求 ${requests} 页 · 远端 ${remoteTotal} · 本地 ${localBefore}→${localAfter}` +
+        ` · 其中测试层级 ${testTierSeen} · 本地没有的 ${missingRows.length}`
+    )
+    // 整天拉过一遍，或本地已追平远端（缺的已经入库）：
+    // 远端、本地条数都不变时再拉也拿不到新东西，记下来以后跳过
+    if ((reachedEnd || caughtUp) && !this.shouldStopCurrentCycle) {
+      this.markUsersDayNoGain(day, remoteTotal)
     }
     return { missingRows, requests }
   }
@@ -2100,14 +2173,19 @@ export class Tab5Controller {
         const res =
           source === 'rewards'
             ? await this.reconcileRewardsDay(label, day, localKeys, autoRepair, stopWhenCaughtUp)
-            : await this.reconcileUsersDay(label, day, localKeys, autoRepair)
+            : await this.reconcileUsersDay(label, day, localKeys, autoRepair, stopWhenCaughtUp)
         budget.requests += res.requests
         missingRows.push(...res.missingRows)
         if (res.missingRows.length > 0) {
           this.pushLog(true, `[${label}] ${day} 发现缺漏 ${res.missingRows.length} 条${autoRepair ? '，已补齐' : ''}`)
         }
       },
-      budget
+      budget,
+      undefined,
+      // 自动对账：该日整天拉过一遍没找到缺漏、远端条数也没变，就不再整天重拉（手动查缺补漏不跳过）
+      stopWhenCaughtUp && source === 'users'
+        ? (day, remote) => this.isUsersDayNoGain(day, remote)
+        : undefined
     )
     return {
       remoteTotal,

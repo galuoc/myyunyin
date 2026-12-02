@@ -676,6 +676,8 @@ export interface AppLockState {
   timeoutMinutes: number
   isLocked: boolean
   retryAfterMs: number
+  /** 软件锁设置里勾掉、不在顶部显示的标签 */
+  hiddenTabs: TabId[]
 }
 
 export type Tab5AiProvider = 'openai' | 'claude'
@@ -859,6 +861,8 @@ export interface Tab6PublicConfig {
   serverUrl: string
   hasPassword: boolean
   siteId: Tab1SiteId
+  /** true = 已断开远程，Tab6 查看本机 Tab5 的数据 */
+  useLocal: boolean
 }
 
 /** Tab6 远程请求失败时统一返回 { ok: false, error } */

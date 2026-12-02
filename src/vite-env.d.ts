@@ -71,6 +71,8 @@ export interface BrowserAPI {
       newPassword?: string
       clearPassword?: boolean
       timeoutMinutes?: number
+      /** 不在顶部显示的标签；有密码才能隐藏，取消密码会恢复全部显示 */
+      hiddenTabs?: TabId[]
     }) => Promise<{ ok: boolean; error?: string; state: AppLockState }>
     onState: (callback: (state: AppLockState) => void) => () => void
     onOpenSettings: (callback: () => void) => () => void
@@ -440,7 +442,12 @@ export interface BrowserAPI {
   tab6: {
     getConfig: () => Promise<Tab6PublicConfig>
     /** password 传空字符串保持原值 */
-    saveConfig: (patch: { serverUrl?: string; password?: string; siteId?: Tab1SiteId }) => Promise<Tab6PublicConfig>
+    saveConfig: (patch: {
+      serverUrl?: string
+      password?: string
+      siteId?: Tab1SiteId
+      useLocal?: boolean
+    }) => Promise<Tab6PublicConfig>
     getInfo: () => Promise<{ ok: true; sites: Tab5WarehouseState[] } | Tab6Error>
     queryAnalytics: (input: {
       menu: 'overview' | 'orders' | 'compare' | 'channels' | 'rewards'
