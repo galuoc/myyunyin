@@ -4,6 +4,7 @@ import type { DatabaseSync } from 'node:sqlite'
  * 召回赠送（超级加倍活动）：筛出首充过、但已经一段时间没充值 / 没登录的会员
  * - 最后充值时间：本地成功充值记录里最晚的一笔；本地没有记录（首充早于同步起点）就用首充时间，表格里标「早于本地记录」
  * - 最后登录时间：users.last_active_ts（后台「最后登录时间」）
+ * - 近两天平均充值：最后一次充值那天和前一天（UTC+7 自然日）的成功充值，平均每笔金额；本地没有记录的用首充金额
  * - 赠送金额方案在前端按档位计算，这里只负责筛人和给出指标
  */
 
@@ -28,6 +29,8 @@ const isDate = (v: any): v is string => typeof v === 'string' && /^\d{4}-\d{2}-\
 
 const MAX_ROWS = 50000
 const DAY_MS = 86_400_000
+/** 后台时间是 UTC+7，按这个算自然日 */
+const TZ_MS = 7 * 3_600_000
 
 const num = (v: any): number | null => {
   if (v === null || v === undefined || v === '') return null
@@ -69,6 +72,15 @@ export class RecallAnalytics {
         WHERE is_success = 1
         GROUP BY user_id
       ),
+      ra AS (
+        SELECT r.user_id, SUM(r.actual_money) AS amt, COUNT(*) AS cnt
+        FROM recharges r
+        JOIN lr ON lr.user_id = r.user_id
+        WHERE r.is_success = 1
+          AND CAST((COALESCE(NULLIF(r.complete_ts, 0), r.create_ts) + ${TZ_MS}) / ${DAY_MS} AS INTEGER)
+              >= CAST((lr.ts + ${TZ_MS}) / ${DAY_MS} AS INTEGER) - 1
+        GROUP BY r.user_id
+      ),
       base AS (
         SELECT
           u.user_id, u.account, u.register_channel, u.vip_level, u.register_time, u.register_date,
@@ -81,9 +93,11 @@ export class RecallAnalytics {
           u.last_login_time,
           NULLIF(u.last_active_ts, 0) AS last_login_ts,
           CASE WHEN lr.ts IS NULL THEN 1 ELSE 0 END AS recharge_from_first,
+          ra.amt AS recent_amt, ra.cnt AS recent_cnt,
           COALESCE(lr.ts, NULLIF(u.first_recharge_ts, 0)) AS last_recharge_ts
         FROM users u
         LEFT JOIN lr ON lr.user_id = u.user_id
+        LEFT JOIN ra ON ra.user_id = u.user_id
         WHERE u.is_test = 0 AND u.first_recharge_amount > 0
       )
       SELECT *,
@@ -106,6 +120,7 @@ export class RecallAnalytics {
       const totalRecharge = Number(Number(r.total_recharge).toFixed(2))
       const totalWithdraw = Number(Number(r.total_withdraw).toFixed(2))
       const netDiff = Number((totalRecharge - totalWithdraw).toFixed(2))
+      const recentCnt = Number(r.recent_cnt ?? 0)
       return {
         userId: String(r.user_id),
         account: String(r.account ?? ''),
@@ -126,6 +141,10 @@ export class RecallAnalytics {
         noRechargeDays: Number(r.no_recharge_days ?? 0),
         lastLoginTime: String(r.last_login_time ?? '') || fmtTs(r.last_login_ts),
         noLoginDays: r.last_login_ts ? Number(r.no_login_days ?? 0) : null,
+        /** 最后充值那天 + 前一天的平均每笔充值；本地没有充值记录时用首充金额 */
+        recentAvgRecharge:
+          recentCnt > 0 ? Number((Number(r.recent_amt) / recentCnt).toFixed(2)) : Number(r.first_recharge_amount ?? 0),
+        recentRechargeCount: recentCnt > 0 ? recentCnt : 1,
       }
     })
     return { rows, truncated, maxRows: MAX_ROWS, nowMs }

@@ -3,7 +3,6 @@ import { computed, ref, watch } from 'vue'
 import { formatNumberWithCommas } from '../tab3/utils/formatters'
 import { buildWorksheetXml, triggerMultiSheetXlsxDownload, type ExcelCellItem } from '../tab3/utils/excelExport'
 import { useVirtualRows } from '../../composables/useVirtualRows'
-import Tab6RulePicker from './Tab6RulePicker.vue'
 
 /**
  * 召回赠送（超级加倍）：① 按「距今未充值 / 未登录天数、累计充值」筛出首充过的老会员
@@ -32,15 +31,22 @@ interface RecallRow {
   noRechargeDays: number
   lastLoginTime: string
   noLoginDays: number | null
+  /** 最后充值那天 + 前一天的平均每笔充值（本地没有充值记录时是首充金额） */
+  recentAvgRecharge: number
+  recentRechargeCount: number
 }
 
-type Basis = 'recharge' | 'net' | 'surplus' | 'days'
+type Basis = 'recharge' | 'net' | 'surplus' | 'days' | 'avgRecharge'
 type InactiveType = 'recharge' | 'login'
 type DateType = 'firstRecharge' | 'register'
 interface Tier {
+  /** 这一档按什么分（每档自己选） */
+  basis: Basis
   min: string
   max: string
-  amount: string
+  /** 赠送金额范围：每条赠送在 [最少, 最多] 里随机一个（只填一个 = 固定金额） */
+  amountMin: string
+  amountMax: string
   percent: string
   cap: string
   /** 赠送下限：固定金额 + 比例算出来不足下限就按下限（如固定 0、只送充提差比例时保底） */
@@ -49,15 +55,14 @@ interface Tier {
   randMin: string
   randMax: string
   /**
-   * 档次占比上限（%）：赠送金额 × 档次最大赠送倍数 ÷ 档次最大充值金额 超过它就不能命中这个档次，
-   * 换所选的其他档次；都超过则档次留空（空 = 不限制）
+   * 档次占比范围（%）：占比 = 赠送金额 × 档次里最大倍数那条的 bonusMultiple ÷ 那条的 rechargeAmount；
+   * 程序在所有启用的超级加倍档次里找占比落在范围内的，命中多个随机一个，没有就留空（都空 = 不分配档次）
    */
+  ratioMin: string
   ratioMax: string
   /** 赠送次数范围：每个会员在 [最少, 最多] 里随机抽次数，名单里就出现几条（都空 = 1 次） */
   timesMin: string
   timesMax: string
-  /** 超级加倍档次 ID（可多选；会员每条赠送从中随机命中一个，空 = 不选） */
-  ruleIds: string[]
   /** 这一档抽赠送次数用的随机种子：保存这一档时换新的，这一档的会员次数重新抽 */
   seed: number
   /** 按天数细分（未充值 / 未登录天数）：填了就按细分给档次和金额，没命中任何一段的会员不送 */
@@ -66,8 +71,8 @@ interface Tier {
 interface DayRule {
   daysMin: string
   daysMax: string
-  ruleIds: string[]
-  amount: string
+  amountMin: string
+  amountMax: string
 }
 interface SuperDoubleRule {
   id: number
@@ -87,7 +92,6 @@ interface Plan {
   dateType: DateType
   startDate: string
   endDate: string
-  basis: Basis
   tiers: Tier[]
   roundTo: number
   onlyHit: boolean
@@ -99,6 +103,8 @@ const BASIS_OPTIONS: { value: Basis; label: string; unit: string }[] = [
   { value: 'net', label: '充提差', unit: '' },
   { value: 'recharge', label: '累计充值', unit: '' },
   { value: 'surplus', label: '盈余率', unit: '%' },
+  // 最后充值那天和前一天的平均每笔充值
+  { value: 'avgRecharge', label: '近两天平均充值', unit: '' },
   // 跟着上面筛选选的「未充值 / 未登录」走
   { value: 'days', label: '天数', unit: '天' },
 ]
@@ -106,8 +112,12 @@ const BASIS_OPTIONS: { value: Basis; label: string; unit: string }[] = [
 const LIST_ROW_HEIGHT = 32
 
 const newSeed = () => Math.floor(Math.random() * 2 ** 31)
-const emptyTier = (): Tier => ({ min: '', max: '', amount: '', percent: '', cap: '', floor: '', randMin: '', randMax: '', ratioMax: '', timesMin: '', timesMax: '', ruleIds: [], dayRules: [], seed: newSeed() })
-const emptyDayRule = (): DayRule => ({ daysMin: '', daysMax: '', ruleIds: [], amount: '' })
+const emptyTier = (): Tier => ({
+  basis: 'avgRecharge',
+  min: '', max: '', amountMin: '', amountMax: '', percent: '', cap: '', floor: '', randMin: '', randMax: '',
+  ratioMin: '', ratioMax: '', timesMin: '', timesMax: '', dayRules: [], seed: newSeed(),
+})
+const emptyDayRule = (): DayRule => ({ daysMin: '', daysMax: '', amountMin: '', amountMax: '' })
 const defaultPlan = (): Plan => ({
   inactiveType: 'recharge',
   minDays: '7',
@@ -116,18 +126,25 @@ const defaultPlan = (): Plan => ({
   dateType: 'firstRecharge',
   startDate: '',
   endDate: '',
-  basis: 'net',
   tiers: [],
   roundTo: 1,
   onlyHit: true,
   seed: newSeed(),
 })
 
-const toRuleIds = (x: any): string[] =>
-  Array.isArray(x?.ruleIds) ? x.ruleIds.map(String) : x?.ruleId ? [String(x.ruleId)] : []
+/** 旧版单个赠送金额 amount 转成范围；旧版手动选的档次 ruleId / ruleIds 不再使用 */
+function migrateAmount<T extends { amountMin: string; amountMax: string }>(x: any, base: T): T {
+  const { amount, ruleId, ruleIds, ...rest } = x || {}
+  const out = { ...base, ...rest }
+  if (amount !== undefined && rest.amountMin === undefined && rest.amountMax === undefined) {
+    out.amountMin = String(amount ?? '')
+    out.amountMax = String(amount ?? '')
+  }
+  return out
+}
 
 const isBlankTier = (t: Tier) =>
-  !t.min && !t.max && !t.amount && !t.percent && !t.cap && t.ruleIds.length === 0 && !t.timesMin && !t.timesMax && t.dayRules.length === 0
+  !t.min && !t.max && !t.amountMin && !t.amountMax && !t.percent && !t.cap && !t.timesMin && !t.timesMax && t.dayRules.length === 0
 
 const storageKey = () => `tab6RecallPlan_${props.siteId}`
 function loadPlan(): Plan {
@@ -146,12 +163,11 @@ function loadPlan(): Plan {
       if (!Array.isArray(p.tiers)) p.tiers = []
       p.tiers = p.tiers
         .map((t: any) => ({
-          ...emptyTier(),
-          ...t,
+          ...migrateAmount(t, emptyTier()),
+          // 旧版整个方案共用一个分档依据
+          basis: BASIS_OPTIONS.some((b) => b.value === t.basis) ? t.basis : BASIS_OPTIONS.some((b) => b.value === saved.basis) ? saved.basis : 'net',
           seed: Number(t.seed) || newSeed(),
-          ruleIds: toRuleIds(t),
-          // 旧版单选档次 ruleId 转成多选 ruleIds
-          dayRules: (Array.isArray(t.dayRules) ? t.dayRules : []).map((d: any) => ({ ...emptyDayRule(), ...d, ruleIds: toRuleIds(d) })),
+          dayRules: (Array.isArray(t.dayRules) ? t.dayRules : []).map((d: any) => migrateAmount(d, emptyDayRule())),
         }))
         // 旧版默认留的空白档位
         .filter((t: Tier) => !isBlankTier(t))
@@ -240,6 +256,10 @@ async function query() {
       throw new Error('对方电脑的程序版本较旧，还不支持召回筛选，请先更新对方程序')
     }
     rows.value = res.data.rows
+    // 查数据的那台电脑（本机主进程或远程对方）还是旧版本：没有近两天平均充值
+    if (res.data.rows.length > 0 && res.data.rows[0].recentAvgRecharge === undefined) {
+      error.value = '查数据的程序还是旧版本，没有「近两天平均充值」，按它分档的档位都不会命中。本机请完全退出程序再打开；连远程的请对方更新程序并重启'
+    }
     truncated.value = !!res.data.truncated
     queriedText.value = conditionText()
   } catch (err: any) {
@@ -278,26 +298,33 @@ async function loadRules(force = false) {
 
 const ruleById = computed(() => new Map(rules.value.map((r) => [String(r.id), r])))
 const ruleName = (id: string) => (id ? ruleById.value.get(String(id))?.name || `#${id}（后台已没有）` : '')
-/** 档次的最大赠送倍数 / 最大充值金额（取阶梯里各自的最大值） */
-function ruleMax(id: string): { mult: number; recharge: number } | null {
-  const r = ruleById.value.get(id)
-  if (!r || r.tiers.length === 0) return null
-  return {
-    mult: Math.max(...r.tiers.map((t) => Number(t.bonusMultiple) || 0)),
-    recharge: Math.max(...r.tiers.map((t) => Number(t.rechargeAmount) || 0)),
+/**
+ * 档次阶梯里赠送倍数最大的那一条（倍数一样取充值金额大的）；没有可用阶梯返回 null
+ */
+function ruleBase(r: SuperDoubleRule): { mult: number; recharge: number } | null {
+  let best: { mult: number; recharge: number } | null = null
+  for (const t of r.tiers) {
+    const mult = Number(t.bonusMultiple) || 0
+    const recharge = Number(t.rechargeAmount) || 0
+    if (mult <= 0 || recharge <= 0) continue
+    if (!best || mult > best.mult || (mult === best.mult && recharge > best.recharge)) best = { mult, recharge }
   }
+  return best
 }
 
-/** 占比 = 赠送金额 × 最大赠送倍数 ÷ 最大充值金额（小数）；档次没有阶梯数据时返回 null（不限制） */
+/** 参与自动匹配的档次：后台启用的、并且有可用阶梯 */
+const candidateRules = computed(() =>
+  rules.value
+    .filter((r) => r.status === 1)
+    .map((r) => ({ id: String(r.id), base: ruleBase(r) }))
+    .filter((c): c is { id: string; base: { mult: number; recharge: number } } => c.base !== null)
+)
+
+/** 占比 = 赠送金额 × 最大倍数那条的 bonusMultiple ÷ 那条的 rechargeAmount（小数） */
 function ruleRatio(id: string, bonus: number): number | null {
-  const m = ruleMax(id)
-  if (!m || m.recharge <= 0) return null
-  return (bonus * m.mult) / m.recharge
+  const c = candidateRules.value.find((x) => x.id === id)
+  return c ? (bonus * c.base.mult) / c.base.recharge : null
 }
-
-const ruleNames = (ids: string[]) => ids.map(ruleName).join('、')
-const ruleNamesShort = (ids: string[]) =>
-  ids.length === 0 ? '不选档次' : ids.length === 1 ? ruleName(ids[0]) : `${ruleName(ids[0])} 等 ${ids.length} 个`
 const ruleTitleById = (id: string) => {
   const r = ruleById.value.get(id)
   return r ? ruleTitle(r) : ''
@@ -325,23 +352,24 @@ watch(
 
 // ===== 赠送方案 =====
 const daysLabel = computed(() => (plan.value.inactiveType === 'login' ? '未登录天数' : '未充值天数'))
-const basisMeta = computed(() => {
-  const b = BASIS_OPTIONS.find((x) => x.value === plan.value.basis) || BASIS_OPTIONS[0]
+function basisMeta(basis: Basis) {
+  const b = BASIS_OPTIONS.find((x) => x.value === basis) || BASIS_OPTIONS[0]
   return b.value === 'days' ? { ...b, label: daysLabel.value } : b
-})
+}
 
-function basisValue(r: RecallRow): number {
-  if (plan.value.basis === 'days') {
+function basisValue(r: RecallRow, basis: Basis): number {
+  if (basis === 'days') {
     const d = plan.value.inactiveType === 'login' ? r.noLoginDays : r.noRechargeDays
     return d === null ? NaN : d
   }
-  if (plan.value.basis === 'recharge') return r.totalRecharge
-  if (plan.value.basis === 'surplus') return Number((r.surplusRate * 100).toFixed(4))
+  if (basis === 'recharge') return r.totalRecharge
+  if (basis === 'surplus') return Number((r.surplusRate * 100).toFixed(4))
+  if (basis === 'avgRecharge') return r.recentAvgRecharge ?? NaN
   return r.netDiff
 }
 
 function tierLabel(t: Tier): string {
-  const unit = basisMeta.value.unit
+  const unit = basisMeta(t.basis).unit
   const a = toNum(t.min)
   const b = toNum(t.max)
   const f = (n: number) => (unit ? `${n}${unit}` : formatNumberWithCommas(n))
@@ -365,8 +393,19 @@ interface Resolved {
   tierIdx: number
   /** 命中的天数细分行，-1 = 档位没细分 */
   dayIdx: number
-  ruleIds: string[]
-  amount: number | null
+  /** 赠送金额范围，没填 = null（只送比例 / 下限） */
+  amount: [number, number] | null
+}
+
+/** 金额范围：只填一个 = 固定金额，都没填 = null */
+function amountRange(minS: string, maxS: string): [number, number] | null {
+  const lo = toNum(minS)
+  const hi = toNum(maxS)
+  if (lo === null && hi === null) return null
+  let a = Math.max(0, lo ?? hi!)
+  let b = Math.max(0, hi ?? lo!)
+  if (a > b) [a, b] = [b, a]
+  return [a, b]
 }
 
 /**
@@ -374,22 +413,22 @@ interface Resolved {
  * 用那一段的档次和金额，否则用档位自己的
  */
 function resolveTier(r: RecallRow): Resolved | null {
-  const v = basisValue(r)
-  if (Number.isNaN(v)) return null
   const days = userDays(r)
   for (let i = 0; i < plan.value.tiers.length; i++) {
     const t = plan.value.tiers[i]
-    if (!inRange(v, t.min, t.max)) continue
+    const v = basisValue(r, t.basis)
+    if (Number.isNaN(v) || !inRange(v, t.min, t.max)) continue
     if (t.dayRules.length > 0) {
       if (days === null) continue
       const j = t.dayRules.findIndex(
-        (d) => inRange(days, d.daysMin, d.daysMax) && (toNum(d.amount) !== null || d.ruleIds.length > 0)
+        (d) => inRange(days, d.daysMin, d.daysMax) && amountRange(d.amountMin, d.amountMax) !== null
       )
       if (j < 0) continue
-      return { tierIdx: i, dayIdx: j, ruleIds: t.dayRules[j].ruleIds, amount: toNum(t.dayRules[j].amount) }
+      return { tierIdx: i, dayIdx: j, amount: amountRange(t.dayRules[j].amountMin, t.dayRules[j].amountMax) }
     }
-    if (toNum(t.amount) !== null || toNum(t.percent) !== null || t.ruleIds.length > 0) {
-      return { tierIdx: i, dayIdx: -1, ruleIds: t.ruleIds, amount: toNum(t.amount) }
+    const amount = amountRange(t.amountMin, t.amountMax)
+    if (amount !== null || toNum(t.percent) !== null || toNum(t.floor) !== null) {
+      return { tierIdx: i, dayIdx: -1, amount }
     }
   }
   return null
@@ -407,13 +446,11 @@ function randRange(t: Tier): [number, number] | null {
 }
 
 /**
- * 基础金额（不含随机部分）：固定金额 + 充提差 × 比例，不足下限按下限；
- * 封顶时先扣掉随机最多值（封顶 - 随机最大），保证加上随机后也不超过封顶
+ * 基础金额（不含随机加的部分）：抽到的赠送金额 + 充提差 × 比例，不足下限按下限；
+ * 封顶时先扣掉随机加的最多值（封顶 - 随机最大），保证加上随机后也不超过封顶
  */
-function calcBonus(r: RecallRow, res: Resolved | null): number {
-  if (!res) return 0
-  const t = plan.value.tiers[res.tierIdx]
-  let bonus = res.amount ?? 0
+function calcBonus(r: RecallRow, t: Tier, amount: number): number {
+  let bonus = amount
   const pct = toNum(t.percent)
   // 比例按充提差算，会员赢钱（充提差 ≤ 0）时比例部分为 0
   if (pct !== null && r.netDiff > 0) bonus += (r.netDiff * pct) / 100
@@ -442,13 +479,13 @@ function randKey(seed: number, userId: string): number {
   return h >>> 0
 }
 
-type MatchedRow = RecallRow & { tierIdx: number; dayIdx: number; bonus: number; ruleIds: string[] }
+type MatchedRow = RecallRow & { tierIdx: number; dayIdx: number; amount: [number, number] | null }
 
-/** 命中档位后的全部会员（抽次数前） */
+/** 命中档位后的全部会员（抽次数、抽金额前） */
 const matchedRows = computed<MatchedRow[]>(() =>
   rows.value.map((r) => {
     const res = resolveTier(r)
-    return { ...r, tierIdx: res?.tierIdx ?? -1, dayIdx: res?.dayIdx ?? -1, bonus: calcBonus(r, res), ruleIds: res?.ruleIds || [] }
+    return { ...r, tierIdx: res?.tierIdx ?? -1, dayIdx: res?.dayIdx ?? -1, amount: res?.amount ?? null }
   })
 )
 
@@ -463,35 +500,77 @@ function drawTimes(t: Tier, seed: number, userId: string): number {
   return min + (randKey((seed ^ t.seed) >>> 0, userId) % (max - min + 1))
 }
 
-/** 名单：一个会员抽到几次就展开成几条 */
+type ListRow = MatchedRow & {
+  bonus: number
+  times: number
+  seq: number
+  rowKey: string
+  ruleId: string
+  ruleRatio: number | null
+  /** 设了占比范围但没有档次落在范围内（档次留空） */
+  ruleMiss: boolean
+}
+
+/**
+ * 名单：一个会员抽到几次就展开成几条；每条各自随机赠送金额，再按占比范围自动匹配超级加倍档次
+ * （同一种子结果不变，保存这一档 / 重新随机时重抽）
+ */
 const computedRows = computed(() => {
   const seed = plan.value.seed
-  const out: (MatchedRow & { times: number; seq: number; rowKey: string; ruleId: string; ruleRatio: number | null })[] = []
+  const step = plan.value.roundTo > 0 ? plan.value.roundTo : 1
+  const out: ListRow[] = []
   const users = matchedRows.value
-    .filter(
-      (r) =>
-        !plan.value.onlyHit ||
-        r.bonus > 0 ||
-        (r.tierIdx >= 0 && (r.ruleIds.length > 0 || (randRange(plan.value.tiers[r.tierIdx])?.[1] ?? 0) > 0))
-    )
-    .sort((a, b) => a.tierIdx - b.tierIdx || b.bonus - a.bonus || b.netDiff - a.netDiff)
+    .filter((r) => !plan.value.onlyHit || r.tierIdx >= 0)
+    .sort((a, b) => a.tierIdx - b.tierIdx || b.netDiff - a.netDiff)
   for (const r of users) {
     const tier = r.tierIdx >= 0 ? plan.value.tiers[r.tierIdx] : null
-    const times = tier ? drawTimes(tier, seed, r.userId) : 1
-    // 选了多个档次：每一条各自随机命中一个（同一种子结果不变，保存这一档 / 重新随机时重抽）
-    const ids = r.ruleIds
-    for (let k = 1; k <= times; k++) {
-      // 每条再随机加一个整数金额（同一种子结果不变）
-      const rr = tier ? randRange(tier) : null
-      const extra = rr ? rr[0] + (randKey((seed ^ tier!.seed ^ Math.imul(k, 0x85ebca6b) ^ 0x5bd1e995) >>> 0, r.userId) % (rr[1] - rr[0] + 1)) : 0
-      const bonus = r.bonus + extra
-      // 选了多个档次：只在占比不超上限的档次里随机命中一个；都超了就留空
-      const limit = tier ? toNum(tier.ratioMax) : null
-      const eligible = limit === null ? ids : ids.filter((id) => (ruleRatio(id, bonus) ?? 0) <= limit / 100)
-      const pick = eligible.length > 1 && tier ? randKey((seed ^ tier.seed ^ Math.imul(k, 0x9e3779b9)) >>> 0, r.userId) % eligible.length : 0
-      const ruleId = eligible.length ? eligible[pick] : ''
-      out.push({ ...r, bonus, times, seq: k, rowKey: `${r.userId}#${k}`, ruleId, ruleRatio: ruleId ? ruleRatio(ruleId, bonus) : null })
+    if (!tier) {
+      out.push({ ...r, bonus: 0, times: 1, seq: 1, rowKey: `${r.userId}#1`, ruleId: '', ruleRatio: null, ruleMiss: false })
+      continue
     }
+    const times = drawTimes(tier, seed, r.userId)
+    const rr = randRange(tier)
+    const ratioLo = toNum(tier.ratioMin)
+    const ratioHi = toNum(tier.ratioMax)
+    const useRatio = ratioLo !== null || ratioHi !== null
+    const userRows: ListRow[] = []
+    for (let k = 1; k <= times; k++) {
+      const rand = (salt: number) => randKey((seed ^ tier.seed ^ Math.imul(k, salt)) >>> 0, r.userId)
+      // 赠送金额在范围里随机：范围够大时按取整单位抽（如取整 100 就抽 100 的倍数）
+      let amount = 0
+      if (r.amount) {
+        const [lo, hi] = r.amount
+        const a = Math.ceil(lo / step)
+        const b = Math.floor(hi / step)
+        amount = a <= b ? (a + (rand(0x27d4eb2d) % (b - a + 1))) * step : Math.round(lo) + (rand(0x27d4eb2d) % (Math.round(hi) - Math.round(lo) + 1))
+      }
+      // 再随机加一个整数金额
+      const extra = rr ? rr[0] + (randKey((seed ^ tier.seed ^ Math.imul(k, 0x85ebca6b) ^ 0x5bd1e995) >>> 0, r.userId) % (rr[1] - rr[0] + 1)) : 0
+      const bonus = calcBonus(r, tier, amount) + extra
+      // 占比落在范围内的档次里随机命中一个；都不在就留空
+      let ruleId = ''
+      if (useRatio) {
+        const eps = 1e-9
+        const eligible = candidateRules.value.filter((c) => {
+          const pct = ((bonus * c.base.mult) / c.base.recharge) * 100
+          return (ratioLo === null || pct >= ratioLo - eps) && (ratioHi === null || pct <= ratioHi + eps)
+        })
+        if (eligible.length) ruleId = eligible[rand(0x9e3779b9) % eligible.length].id
+      }
+      userRows.push({
+        ...r,
+        bonus,
+        times,
+        seq: k,
+        rowKey: `${r.userId}#${k}`,
+        ruleId,
+        ruleRatio: ruleId ? ruleRatio(ruleId, bonus) : null,
+        ruleMiss: useRatio && !ruleId,
+      })
+    }
+    // 只列有赠送的：金额全是 0 又没档次的会员不列
+    if (plan.value.onlyHit && userRows.every((x) => x.bonus <= 0 && !x.ruleId)) continue
+    out.push(...userRows)
   }
   return out
 })
@@ -546,7 +625,7 @@ function closeTierDialog() {
 }
 function saveTier() {
   const t: Tier = JSON.parse(JSON.stringify(draft.value))
-  t.dayRules = t.dayRules.filter((d) => d.daysMin || d.daysMax || d.ruleIds.length > 0 || d.amount)
+  t.dayRules = t.dayRules.filter((d) => d.daysMin || d.daysMax || d.amountMin || d.amountMax)
   // 保存后这一档的会员赠送次数重新抽
   t.seed = newSeed()
   if (editingIdx.value !== null && editingIdx.value >= 0) plan.value.tiers.splice(editingIdx.value, 1, t)
@@ -572,6 +651,18 @@ const rangeText = (min: string, max: string, unit = '') => {
   return a !== null ? `≥ ${f(a)}` : `< ${f(b!)}`
 }
 const amountText = (v: string) => (toNum(v) !== null ? formatNumberWithCommas(toNum(v)!) : '-')
+const amountRangeText = (min: string, max: string) => {
+  const r = amountRange(min, max)
+  if (!r) return '-'
+  return r[0] === r[1] ? formatNumberWithCommas(r[0]) : `${formatNumberWithCommas(r[0])} ~ ${formatNumberWithCommas(r[1])}`
+}
+const ratioRangeText = (t: Tier) => {
+  const a = toNum(t.ratioMin)
+  const b = toNum(t.ratioMax)
+  if (a === null && b === null) return ''
+  if (a !== null && b !== null) return `${a}% ~ ${b}%`
+  return a !== null ? `≥ ${a}%` : `≤ ${b}%`
+}
 const timesText = (t: Tier) =>
   !t.timesMin && !t.timesMax ? '1 次' : t.timesMin && t.timesMax && t.timesMin !== t.timesMax ? `${t.timesMin}~${t.timesMax} 次` : `${t.timesMin || t.timesMax} 次`
 function resetPlan() {
@@ -601,11 +692,11 @@ function exportExcel() {
   if (list.length === 0) return
   const headers = [
     '会员ID', '账号', '注册渠道', 'VIP', '注册时间', '首充时间', '首充金额', '累计充值', '累计提现', '充提差', '盈余率',
-    '余额', '充值笔数', '最后充值时间', '未充值天数', '最后登录时间', '未登录天数', '命中档位', '档次ID', '档次名称', '档次占比', '第几次', '赠送金额',
+    '余额', '充值笔数', '近两天平均充值', '最后充值时间', '未充值天数', '最后登录时间', '未登录天数', '命中档位', '档次ID', '档次名称', '档次占比', '第几次', '赠送金额',
   ]
   const title: ExcelCellItem[] = [
     {
-      value: `召回赠送名单（${props.siteId}）　｜　${queriedText.value}　｜　按${basisMeta.value.label}分档　｜　${list.length} 条（${userCount.value} 人），赠送合计 ${formatNumberWithCommas(totalBonus.value)}`,
+      value: `召回赠送名单（${props.siteId}）　｜　${queriedText.value}　｜　${list.length} 条（${userCount.value} 人），赠送合计 ${formatNumberWithCommas(totalBonus.value)}`,
       isHeader: true,
     },
   ]
@@ -624,18 +715,19 @@ function exportExcel() {
     { value: r.surplusRate, isPercent: true } as ExcelCellItem,
     r.balance,
     r.rechargeCount,
+    r.recentAvgRecharge,
     r.lastRechargeFromFirst ? `${r.lastRechargeTime}（早于本地记录）` : r.lastRechargeTime,
     r.noRechargeDays,
     r.lastLoginTime || '-',
     r.noLoginDays ?? '-',
-    r.tierIdx >= 0 ? `${tierText(r.tierIdx, r.dayIdx)}（${basisMeta.value.label} ${tierLabel(plan.value.tiers[r.tierIdx])}）` : '未命中',
+    r.tierIdx >= 0 ? `${tierText(r.tierIdx, r.dayIdx)}（${basisMeta(plan.value.tiers[r.tierIdx].basis).label} ${tierLabel(plan.value.tiers[r.tierIdx])}）` : '未命中',
     r.ruleId || '',
     ruleName(r.ruleId),
     r.ruleRatio === null ? '' : ({ value: r.ruleRatio, isPercent: true } as ExcelCellItem),
     `${r.seq}/${r.times}`,
     { value: r.bonus, customStyleIdx: 22 } as ExcelCellItem,
   ])
-  const widths = [12, 16, 16, 6, 20, 20, 12, 14, 14, 14, 10, 12, 9, 30, 10, 20, 10, 22, 8, 36, 10, 8, 12]
+  const widths = [12, 16, 16, 6, 20, 20, 12, 14, 14, 14, 10, 12, 9, 14, 30, 10, 20, 10, 22, 8, 36, 10, 8, 12]
   const last = String.fromCharCode(64 + headers.length)
   const xml = buildWorksheetXml([title, head, ...dataRows], widths, 1, [`A1:${last}1`], 22, 2)
   const d = new Date()
@@ -694,11 +786,7 @@ function exportExcel() {
       <div class="panel-header">
         <span>② 赠送金额方案</span>
         <div class="header-tools">
-          <span class="tool-label">按</span>
-          <select v-model="plan.basis" class="select-input">
-            <option v-for="b in BASIS_OPTIONS" :key="b.value" :value="b.value">{{ b.value === 'days' ? daysLabel : b.label }}</option>
-          </select>
-          <span class="tool-label">分档，金额取整到</span>
+          <span class="tool-label">金额取整到</span>
           <select v-model.number="plan.roundTo" class="select-input">
             <option :value="1">1</option>
             <option :value="100">100</option>
@@ -715,10 +803,10 @@ function exportExcel() {
           <thead>
             <tr>
               <th>档位</th>
-              <th>{{ basisMeta.label }}</th>
-              <th>{{ daysLabel }} → 超级加倍档次 / 赠送金额</th>
+              <th>分档条件</th>
+              <th>{{ daysLabel }} → 赠送金额</th>
               <th>赠送次数</th>
-              <th>额外：比例 / 下限 / 封顶 / 随机</th>
+              <th>额外：比例 / 下限 / 封顶 / 随机加</th>
               <th class="text-right">人数 / 条数</th>
               <th class="text-right">赠送小计</th>
               <th></th>
@@ -730,26 +818,24 @@ function exportExcel() {
             </tr>
             <tr v-for="(t, i) in plan.tiers" :key="i" class="tier-row">
               <td class="mono">第 {{ i + 1 }} 档</td>
-              <td class="mono">{{ rangeText(t.min, t.max, basisMeta.unit) }}</td>
+              <td class="mono">{{ basisMeta(t.basis).label }} {{ rangeText(t.min, t.max, basisMeta(t.basis).unit) }}</td>
               <td>
                 <template v-if="t.dayRules.length > 0">
                   <div v-for="(d, j) in t.dayRules" :key="j" class="day-line">
                     <span class="mono day-range">{{ rangeText(d.daysMin, d.daysMax, '天') }}</span>
-                    <span :title="ruleNames(d.ruleIds)">→ {{ ruleNamesShort(d.ruleIds) }}</span>
-                    <b class="mono">{{ amountText(d.amount) }}</b>
+                    <b class="mono">→ {{ amountRangeText(d.amountMin, d.amountMax) }}</b>
                   </div>
                 </template>
                 <div v-else class="day-line">
                   <span class="text-muted">不分天数</span>
-                  <span :title="ruleNames(t.ruleIds)">→ {{ ruleNamesShort(t.ruleIds) }}</span>
-                  <b class="mono">{{ amountText(t.amount) }}</b>
+                  <b class="mono">→ {{ amountRangeText(t.amountMin, t.amountMax) }}</b>
                 </div>
               </td>
               <td class="mono">{{ timesText(t) }}</td>
               <td class="mono">
                 {{ t.percent ? `+${t.percent}%` : '-' }} / {{ t.floor ? amountText(t.floor) : '-' }} /
                 {{ t.cap ? amountText(t.cap) : '不封顶' }} / {{ t.randMin || t.randMax ? `+${t.randMin || 0}~${t.randMax || t.randMin}` : '-' }}
-                <div v-if="t.ratioMax" class="text-muted text-xs">档次占比 ≤ {{ t.ratioMax }}%</div>
+                <div class="text-muted text-xs">档次占比 {{ ratioRangeText(t) || '不分配档次' }}</div>
               </td>
               <td class="text-right mono">
                 {{ formatNumberWithCommas(tierSummary[i]?.users || 0) }} 人 / {{ formatNumberWithCommas(tierSummary[i]?.count || 0) }} 条
@@ -774,7 +860,7 @@ function exportExcel() {
       </div>
       <div class="tier-actions rules-bar">
         <span class="text-xs">
-          超级加倍档次 {{ rules.length }} 个，{{ rulesLoading ? '正在从后台同步...' : `上次同步 ${rulesSyncedText}` }}
+          超级加倍档次 {{ rules.length }} 个（启用且有阶梯、参与自动匹配的 {{ candidateRules.length }} 个），{{ rulesLoading ? '正在从后台同步...' : `上次同步 ${rulesSyncedText}` }}
         </span>
         <button class="btn-mini" :disabled="rulesLoading" @click="loadRules(true)">🔄 刷新档次</button>
         <span v-if="rulesError" class="text-red text-xs">⚠️ {{ rulesError }}</span>
@@ -790,12 +876,16 @@ function exportExcel() {
         </div>
         <div class="modal-body">
           <div class="form-row">
-            <span class="form-label">{{ basisMeta.label }}</span>
+            <select v-model="draft.basis" class="select-input">
+              <option v-for="b in BASIS_OPTIONS" :key="b.value" :value="b.value">{{ b.value === 'days' ? daysLabel : b.label }}</option>
+            </select>
             <input v-model="draft.min" class="num-input wide" placeholder="不限" />
             <span class="cond-sep">≤ 值 &lt;</span>
             <input v-model="draft.max" class="num-input wide" placeholder="不限" />
-            <span class="cond-unit">{{ basisMeta.unit }}</span>
-            <span class="text-muted text-xs">都空 = 所有会员</span>
+            <span class="cond-unit">{{ basisMeta(draft.basis).unit }}</span>
+            <span class="text-muted text-xs">
+              都空 = 所有会员<template v-if="draft.basis === 'avgRecharge'">；近两天平均充值 = 最后一次充值那天和前一天的成功充值 ÷ 笔数</template>
+            </span>
           </div>
 
           <div class="form-section">
@@ -807,8 +897,7 @@ function exportExcel() {
               <thead>
                 <tr>
                   <th>{{ daysLabel }}</th>
-                  <th>超级加倍档次（可多选）</th>
-                  <th>赠送金额</th>
+                  <th>赠送金额范围</th>
                   <th></th>
                 </tr>
               </thead>
@@ -820,14 +909,15 @@ function exportExcel() {
                     <input v-model="d.daysMax" class="num-input short" placeholder="不限" />
                     <span class="cond-unit">天</span>
                   </td>
-                  <td>
-                    <Tab6RulePicker v-model="d.ruleIds" :rules="rules" :site-id="siteId" :rule-title="ruleTitleById" />
+                  <td class="times-cell">
+                    <input v-model="d.amountMin" class="num-input wide" placeholder="最少" />
+                    <span class="cond-sep">~</span>
+                    <input v-model="d.amountMax" class="num-input wide" placeholder="最多" />
                   </td>
-                  <td><input v-model="d.amount" class="num-input wide" placeholder="0" /></td>
                   <td><button class="btn-mini" @click="draft.dayRules.splice(j, 1)">删除</button></td>
                 </tr>
                 <tr v-if="draft.dayRules.length === 0">
-                  <td colspan="4" class="empty-cell">不分天数：用下面的「不分天数时」设置</td>
+                  <td colspan="3" class="empty-cell">不分天数：用下面的「不分天数时」设置</td>
                 </tr>
               </tbody>
             </table>
@@ -836,8 +926,10 @@ function exportExcel() {
 
           <div v-if="draft.dayRules.length === 0" class="form-row">
             <span class="form-label">不分天数时</span>
-            <Tab6RulePicker v-model="draft.ruleIds" :rules="rules" :site-id="siteId" :rule-title="ruleTitleById" />
-            <input v-model="draft.amount" class="num-input wide" placeholder="赠送金额" />
+            <input v-model="draft.amountMin" class="num-input wide" placeholder="最少" />
+            <span class="cond-sep">~</span>
+            <input v-model="draft.amountMax" class="num-input wide" placeholder="最多" />
+            <span class="text-muted text-xs">赠送金额范围</span>
           </div>
 
           <div class="form-row">
@@ -869,11 +961,14 @@ function exportExcel() {
           </div>
 
           <div class="form-row">
-            <span class="form-label">档次占比上限</span>
+            <span class="form-label">档次占比范围</span>
+            <input v-model="draft.ratioMin" class="num-input short" placeholder="不限" />
+            <span class="cond-sep">~</span>
             <input v-model="draft.ratioMax" class="num-input short" placeholder="不限" />
             <span class="cond-unit">%</span>
             <span class="text-muted text-xs">
-              占比 = 赠送金额 × 档次最大赠送倍数 ÷ 档次最大充值金额；超过的档次不命中，换所选的其他档次，都超过则档次留空
+              赠送金额在范围里随机，每条算一遍：占比 = 赠送金额 × 档次里最大倍数那条的倍数 ÷ 那条的充值金额；
+              占比在范围内的超级加倍档次随机命中一个，都不在就留空；两个都空 = 不分配档次
             </span>
           </div>
 
@@ -912,6 +1007,7 @@ function exportExcel() {
               <th class="text-right">充提差</th>
               <th class="text-right">盈余率</th>
               <th class="text-right">余额</th>
+              <th class="text-right">近两天均充</th>
               <th>最后充值</th>
               <th class="text-right">未充值</th>
               <th>最后登录</th>
@@ -926,15 +1022,15 @@ function exportExcel() {
           </thead>
           <tbody>
             <tr v-if="isLoading">
-              <td colspan="20" class="empty-cell">查询中...</td>
+              <td colspan="21" class="empty-cell">查询中...</td>
             </tr>
             <tr v-else-if="computedRows.length === 0">
-              <td colspan="20" class="empty-cell">
+              <td colspan="21" class="empty-cell">
                 {{ rows.length > 0 ? '没有会员命中赠送档位，请检查方案' : '没有符合条件的会员' }}
               </td>
             </tr>
             <template v-else>
-              <tr v-if="padTop > 0" class="pad-row" :style="{ height: `${padTop}px` }"><td colspan="20"></td></tr>
+              <tr v-if="padTop > 0" class="pad-row" :style="{ height: `${padTop}px` }"><td colspan="21"></td></tr>
               <tr v-for="{ row: r, index: i } in visibleRows" :key="r.rowKey" :style="{ height: `${LIST_ROW_HEIGHT}px` }">
                 <td class="mono">{{ i + 1 }}</td>
                 <td class="mono">{{ r.userId }}</td>
@@ -948,6 +1044,12 @@ function exportExcel() {
                 </td>
                 <td class="text-right mono">{{ fmtRate(r.surplusRate) }}</td>
                 <td class="text-right mono">{{ formatNumberWithCommas(r.balance) }}</td>
+                <td
+                  class="text-right mono"
+                  :title="r.lastRechargeFromFirst ? '本地没有充值记录，用首充金额' : `最后充值那天和前一天共 ${r.recentRechargeCount} 笔`"
+                >
+                  {{ r.recentAvgRecharge === undefined ? "-" : formatNumberWithCommas(r.recentAvgRecharge) }}
+                </td>
                 <td class="mono" :title="r.lastRechargeFromFirst ? '本地没有这个会员的充值记录（早于同步起点），按首充时间算' : ''">
                   {{ r.lastRechargeTime }}<span v-if="r.lastRechargeFromFirst" class="text-muted">*</span>
                 </td>
@@ -957,17 +1059,17 @@ function exportExcel() {
                 <td :title="tierText(r.tierIdx, r.dayIdx)">{{ tierText(r.tierIdx, r.dayIdx) }}</td>
                 <td class="text-right mono">{{ r.seq }}/{{ r.times }}</td>
                 <td class="mono">{{ r.ruleId || '-' }}</td>
-                <td :title="ruleName(r.ruleId)">{{ ruleName(r.ruleId) || (r.ruleIds.length ? '（占比超限，留空）' : '-') }}</td>
+                <td :title="r.ruleId ? ruleTitleById(r.ruleId) : ''">{{ ruleName(r.ruleId) || (r.ruleMiss ? '（没有档次在占比范围内，留空）' : '-') }}</td>
                 <td class="text-right mono">{{ r.ruleRatio === null ? '-' : fmtRate(r.ruleRatio) }}</td>
                 <td class="text-right mono font-bold text-emerald">{{ formatNumberWithCommas(r.bonus) }}</td>
               </tr>
-              <tr v-if="padBottom > 0" class="pad-row" :style="{ height: `${padBottom}px` }"><td colspan="20"></td></tr>
+              <tr v-if="padBottom > 0" class="pad-row" :style="{ height: `${padBottom}px` }"><td colspan="21"></td></tr>
             </template>
           </tbody>
         </table>
       </div>
       <div class="panel-note">
-        最后充值带 * 的：本地没有该会员的充值记录（早于同步起点），按首充时间算，实际未充值天数可能更短。按赠送金额从高到低排。
+        最后充值带 * 的：本地没有该会员的充值记录（早于同步起点），按首充时间算，实际未充值天数可能更短。按档位、充提差从高到低排。
       </div>
     </div>
   </div>
