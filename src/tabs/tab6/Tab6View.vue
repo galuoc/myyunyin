@@ -13,13 +13,14 @@ import Tab5RewardsPanel from '../tab5/components/Tab5RewardsPanel.vue'
 import Tab5RawOrdersPanel, { type Tab5RawFilterState } from '../tab5/components/Tab5RawOrdersPanel.vue'
 import Tab5FourTabComparePanel from '../tab5/components/Tab5FourTabComparePanel.vue'
 import Tab5ChannelsPanel from '../tab5/components/Tab5ChannelsPanel.vue'
+import Tab6RecallPanel from './Tab6RecallPanel.vue'
 
 /**
  * 窗口 6：远程数据（只读）。连另一台电脑 Tab5 开启的「数据共享服务」，复用 Tab5 的 5 个页面查看对方的数据库；
  * 平时本机不存业务数据。隐藏功能（Shift+Alt+K）可把对方的库整库同步到本机 Tab5
  */
 
-type Tab6Menu = 'overview' | 'orders' | 'compare' | 'channels' | 'rewards'
+type Tab6Menu = 'overview' | 'orders' | 'compare' | 'channels' | 'rewards' | 'recall'
 
 const MENU_ITEMS: { id: Tab6Menu; icon: string; label: string; desc: string }[] = [
   { id: 'overview', icon: '📊', label: '原始数据纵览', desc: '核心 KPI 与充提、优惠概况' },
@@ -27,6 +28,7 @@ const MENU_ITEMS: { id: Tab6Menu; icon: string; label: string; desc: string }[] 
   { id: 'compare', icon: '📋', label: '运营报表统计', desc: '4-Tab 运营报表、首充养客分析' },
   { id: 'channels', icon: '🔀', label: '渠道与来源分析', desc: '充值三方通道 & 注册来源转化' },
   { id: 'rewards', icon: '🎁', label: '优惠彩金结构', desc: '各优惠类型金额、领取率与占比' },
+  { id: 'recall', icon: '🔥', label: '召回赠送', desc: '超级加倍：筛选回归会员、分档算赠送、导出名单' },
 ]
 
 // ===== 连接设置 =====
@@ -193,6 +195,11 @@ function applyQuickRange(range: 'today' | '7d' | '30d' | '90d') {
 
 async function loadAnalytics() {
   if (!isConnected.value) return
+  // 召回赠送不按日期查，由面板自己按筛选条件查询
+  if (activeMenu.value === 'recall') {
+    void refreshInfo()
+    return
+  }
   isQuerying.value = true
   try {
     const [res] = await Promise.all([
@@ -478,7 +485,7 @@ onMounted(async () => {
           <span v-if="isConnected" class="query-badge mono" :title="`${dataSideLabel}电脑上的 SQLite 查询耗时`">SQL {{ lastQueryMs }}ms</span>
         </div>
 
-        <div class="topbar-filters">
+        <div v-if="activeMenu !== 'recall'" class="topbar-filters">
           <div class="quick-range-group">
             <button class="range-btn" :class="{ active: activeQuickRange === 'today' }" @click="applyQuickRange('today')">
               今天
@@ -554,6 +561,8 @@ onMounted(async () => {
           <Tab5ChannelsPanel v-else-if="activeMenu === 'channels'" :data="analyticsData" />
 
           <Tab5RewardsPanel v-else-if="activeMenu === 'rewards'" :data="analyticsData" />
+
+          <Tab6RecallPanel v-else-if="activeMenu === 'recall'" :key="`${activeSiteId}-${useLocal}`" :site-id="activeSiteId" />
 
           <Tab5RawOrdersPanel
             v-else-if="activeMenu === 'orders'"

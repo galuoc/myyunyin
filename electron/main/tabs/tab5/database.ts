@@ -13,8 +13,10 @@ import { DailyOpReportRepository } from './db/repositories/dailyOpReportReposito
 import { MaintenanceRepository } from './db/repositories/maintenanceRepository'
 import { FirstDepositPatronSnapshotRepository } from './db/repositories/firstDepositPatronSnapshotRepository'
 import { ChannelStatsRepository } from './db/repositories/channelStatsRepository'
+import { SuperDoubleRuleRepository } from './db/repositories/superDoubleRuleRepository'
 import { OverviewAnalytics } from './db/analytics/overviewAnalytics'
 import { ChannelAnalytics } from './db/analytics/channelAnalytics'
+import { RecallAnalytics } from './db/analytics/recallAnalytics'
 import { RankingAnalytics } from './db/analytics/rankingAnalytics'
 import { ReportAnalytics } from './db/analytics/reportAnalytics'
 import { SqlQuery } from './db/analytics/sqlQuery'
@@ -51,11 +53,15 @@ export class Tab5Database {
   public readonly patronSnapshots: FirstDepositPatronSnapshotRepository
   /** 渠道留存 / 转化统计（后台注册渠道统计） */
   public readonly channelStats: ChannelStatsRepository
+  /** 超级加倍档次（召回赠送选档次用，按需同步） */
+  public readonly superDoubleRules: SuperDoubleRuleRepository
 
   /** 概览与每日趋势 */
   public readonly overview: OverviewAnalytics
   /** 渠道分析与留存 */
   public readonly channels: ChannelAnalytics
+  /** 召回赠送：长期未充值 / 未登录的首充会员 */
+  public readonly recall: RecallAnalytics
   /** 优惠分布与会员排行 */
   public readonly ranking: RankingAnalytics
   /** 四表汇总报表 */
@@ -79,9 +85,11 @@ export class Tab5Database {
     this.maintenance = new MaintenanceRepository(this.db, this.dbPath)
     this.patronSnapshots = new FirstDepositPatronSnapshotRepository(this.db)
     this.channelStats = new ChannelStatsRepository(this.db)
+    this.superDoubleRules = new SuperDoubleRuleRepository(this.db)
 
     this.overview = new OverviewAnalytics(this.db)
     this.channels = new ChannelAnalytics(this.db)
+    this.recall = new RecallAnalytics(this.db)
     this.ranking = new RankingAnalytics(this.db)
     this.report = new ReportAnalytics(this.db, this.dailyOp, this.patronSnapshots)
     this.sql = new SqlQuery(this.db)

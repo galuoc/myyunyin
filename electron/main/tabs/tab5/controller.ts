@@ -94,6 +94,8 @@ const REWARD_OFFSET_CAP = 10000
 
 // 渠道统计（/register/channel/static/list）：单页上限，一天的渠道数远小于它，一次拿完
 const CHANNEL_STATS_PAGE_SIZE = 500
+/** 超级加倍档次：Tab6 打开召回赠送时，距上次同步超过这个时间才重拉后台 */
+const SUPER_DOUBLE_SYNC_INTERVAL_MS = 10 * 60_000
 // 后台约 00:24 (UTC+7) 生成前一天的最终数据，过了这个时间再刷新最近几天
 const CHANNEL_STATS_REFRESH_TIME = '00:40'
 const CHANNEL_STATS_REFRESH_DAYS = 3
@@ -2899,6 +2901,49 @@ export class Tab5Controller {
     }
   }
 
+  private superDoubleSyncing: Promise<void> | null = null
+
+  /**
+   * 超级加倍档次：距上次同步超过 SUPER_DOUBLE_SYNC_INTERVAL_MS（或 force）就从后台重拉一次再返回本地表；
+   * 不放进常规同步循环。后台拉取失败时返回本地已有的档次并带上错误
+   */
+  private async getSuperDoubleRules(force: boolean) {
+    let syncError = ''
+    const { syncedAt } = this.db.superDoubleRules.list()
+    if (force || Date.now() - syncedAt > SUPER_DOUBLE_SYNC_INTERVAL_MS) {
+      // 多个人同时打开只拉一次
+      if (!this.superDoubleSyncing) {
+        this.superDoubleSyncing = this.syncSuperDoubleRules().finally(() => {
+          this.superDoubleSyncing = null
+        })
+      }
+      try {
+        await this.superDoubleSyncing
+      } catch (err: any) {
+        syncError = err?.message || String(err)
+      }
+    }
+    return { ...this.db.superDoubleRules.list(), syncError }
+  }
+
+  private async syncSuperDoubleRules(): Promise<void> {
+    const pageSize = 100
+    const rows: any[] = []
+    for (let page = 1; page <= 50; page++) {
+      const resp = await this.requestTab1Json({
+        pathnameAndSearch: `/superDoubleReward/list?searchType=1&searchValue=&pageNumber=${page}&pageSize=${pageSize}`,
+        method: 'GET',
+      })
+      if (!resp || resp.code !== 200) throw new Error(resp?.msg || '超级加倍档次接口请求失败，请确认窗口 1 已登录')
+      const list: any[] = Array.isArray(resp.data?.result) ? resp.data.result : []
+      rows.push(...list)
+      const totalPages = Number(resp.data?.totalPages ?? 1)
+      if (list.length === 0 || page >= totalPages) break
+    }
+    this.db.superDoubleRules.replaceAll(rows)
+    this.pushLog(true, `已同步超级加倍档次 ${rows.length} 条`)
+  }
+
   /** 拉取一天的渠道统计并写入渠道留存 / 转化两张表，返回写入行数 */
   private async syncChannelStatsDay(day: string): Promise<number> {
     const rows: any[] = []
@@ -3028,7 +3073,7 @@ export class Tab5Controller {
   }
 
   public async queryAnalytics(input: {
-    menu: 'overview' | 'daily' | 'channels' | 'rewards' | 'users' | 'orders' | 'compare' | 'sql' | 'ai' | 'local' | 'telegram'
+    menu: 'overview' | 'daily' | 'channels' | 'rewards' | 'users' | 'orders' | 'compare' | 'recall' | 'sql' | 'ai' | 'local' | 'telegram'
     startDate?: string
     endDate?: string
     sortBy?: 'recharge' | 'withdraw' | 'net' | 'reward'
@@ -3104,6 +3149,12 @@ export class Tab5Controller {
         data = input.filters?.giftCohortUsers
           ? this.db.report.getNewUserGiftCohortUsers(startDate)
           : this.db.report.getFourTabLocalSummary(startDate, endDate)
+        break
+      case 'recall':
+        // 召回赠送：superDoubleRules = 取超级加倍档次（打开页面时按需同步后台），否则筛会员
+        data = input.filters?.superDoubleRules
+          ? await this.getSuperDoubleRules(!!input.filters?.forceSync)
+          : this.db.recall.getRecallCandidates(input.filters || {})
         break
       case 'sql':
         data = { schema: this.db.sql.getSchemaInfo() }
