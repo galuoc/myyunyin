@@ -7,7 +7,7 @@ const form = ref({
   rootDir: '',
   modelFile: '',
   ctxSize: 32768,
-  gpuLayers: 99,
+  gpuLayers: -1,
   autoStart: true,
   idleStopMinutes: 30,
 })
@@ -204,8 +204,8 @@ onUnmounted(() => {
         </label>
         <label class="field">
           <span class="field-label">GPU 层数 (-ngl)</span>
-          <input v-model.number="form.gpuLayers" type="number" min="0" max="999" class="field-input mono" />
-          <span class="field-hint">99 = 全部放显卡（最快）；0 = 只用 CPU（很慢）。</span>
+          <input v-model.number="form.gpuLayers" type="number" min="-1" max="999" class="field-input mono" />
+          <span class="field-hint">-1 = 按显存自动分配（推荐，模型比显存大时必须用）；99 = 全部放显卡；0 = 只用 CPU（很慢）。</span>
         </label>
         <label class="field">
           <span class="field-label">空闲自动停止（分钟）</span>

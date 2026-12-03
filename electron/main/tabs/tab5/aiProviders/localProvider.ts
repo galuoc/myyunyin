@@ -44,16 +44,19 @@ export interface LocalAiState {
 
 const DEFAULT_CONFIG: LocalAiConfig = {
   rootDir: 'C:\\Users\\galuo\\Documents\\Codex\\2026-12-02\\w\\outputs\\LocalDataAI',
-  modelFile: 'Qwen3.5-9B-Q4_K_M.gguf',
+  modelFile: 'Qwen3.6-27B-Q4_K_M.gguf',
   ctxSize: 32768,
-  gpuLayers: 99,
+  // 27B 放不进 10GB 显存：-1 = 交给 llama-server 按显存自动决定（-ngl auto + --fit）
+  gpuLayers: -1,
   autoStart: true,
   idleStopMinutes: 30,
 }
 
 export const LOCAL_MODEL_ALIAS = 'local-qwen'
 const START_TIMEOUT_MS = 180_000
-const REQUEST_TIMEOUT_MS = 300_000
+/** 开启深度思考后单轮生成更长，超时放宽 */
+const REQUEST_TIMEOUT_MS = 1_200_000
+const REASONING_BUDGET = 4096
 const LOG_TAIL_CHARS = 4000
 
 function freePort(): Promise<number> {
@@ -137,7 +140,7 @@ export class LocalLlamaServer {
       rootDir: String(s.rootDir ?? DEFAULT_CONFIG.rootDir).trim(),
       modelFile: String(s.modelFile ?? DEFAULT_CONFIG.modelFile).trim(),
       ctxSize: clampInt(s.ctxSize, 2048, 262144, DEFAULT_CONFIG.ctxSize),
-      gpuLayers: clampInt(s.gpuLayers, 0, 999, DEFAULT_CONFIG.gpuLayers),
+      gpuLayers: clampInt(s.gpuLayers, -1, 999, DEFAULT_CONFIG.gpuLayers),
       autoStart: s.autoStart ?? DEFAULT_CONFIG.autoStart,
       idleStopMinutes: clampInt(s.idleStopMinutes, 0, 24 * 60, DEFAULT_CONFIG.idleStopMinutes),
     }
@@ -149,7 +152,7 @@ export class LocalLlamaServer {
       rootDir: String(patch.rootDir ?? cur.rootDir).trim().replace(/^"|"$/g, ''),
       modelFile: String(patch.modelFile ?? cur.modelFile).trim().replace(/^"|"$/g, ''),
       ctxSize: clampInt(patch.ctxSize ?? cur.ctxSize, 2048, 262144, DEFAULT_CONFIG.ctxSize),
-      gpuLayers: clampInt(patch.gpuLayers ?? cur.gpuLayers, 0, 999, DEFAULT_CONFIG.gpuLayers),
+      gpuLayers: clampInt(patch.gpuLayers ?? cur.gpuLayers, -1, 999, DEFAULT_CONFIG.gpuLayers),
       autoStart: patch.autoStart ?? cur.autoStart,
       idleStopMinutes: clampInt(patch.idleStopMinutes ?? cur.idleStopMinutes, 0, 24 * 60, DEFAULT_CONFIG.idleStopMinutes),
     }
@@ -253,13 +256,16 @@ export class LocalLlamaServer {
       '-m', model,
       '--host', '127.0.0.1',
       '--port', String(this.port),
-      '-ngl', String(cfg.gpuLayers),
+      '-ngl', cfg.gpuLayers < 0 ? 'auto' : String(cfg.gpuLayers),
       '-c', String(cfg.ctxSize),
       '-np', '1',
       '--alias', LOCAL_MODEL_ALIAS,
       '--api-key', this.apiKey,
       '--jinja',
-      '--reasoning', 'off',
+      // 深度思考默认开启；思考内容由 llama-server 拆到 reasoning_content，不混进正文
+      '--reasoning', 'on',
+      // 27B 部分层在内存里跑得慢，单轮思考限 4096 token，避免一次提问等太久
+      '--reasoning-budget', String(REASONING_BUDGET),
       '--offline',
       '--no-ui',
     ]
@@ -355,7 +361,15 @@ export class LocalLlamaServer {
 
   /** POST /v1/chat/completions；未启动时按配置自动启动 */
   public async chatCompletion(
-    body: { messages: LocalChatMessage[]; tools?: any[]; tool_choice?: 'auto' | 'none'; max_tokens?: number; temperature?: number },
+    body: {
+      messages: LocalChatMessage[]
+      tools?: any[]
+      tool_choice?: 'auto' | 'none'
+      max_tokens?: number
+      temperature?: number
+      /** 深度思考，默认开启（每次提问都思考） */
+      thinking?: boolean
+    },
     signal: AbortSignal
   ): Promise<any> {
     if (this.status !== 'running') {
@@ -366,12 +380,14 @@ export class LocalLlamaServer {
     this.lastUsedAt = Date.now()
     this.emit()
     try {
+      const thinking = body.thinking ?? true
       const payload: Record<string, any> = {
         model: LOCAL_MODEL_ALIAS,
         temperature: body.temperature ?? 0.2,
-        max_tokens: body.max_tokens ?? 2048,
+        // 思考过程也计入输出 token，上限要留足
+        max_tokens: body.max_tokens ?? (thinking ? 12288 : 2048),
         messages: body.messages,
-        chat_template_kwargs: { enable_thinking: false },
+        chat_template_kwargs: { enable_thinking: thinking },
       }
       if (body.tools?.length) {
         payload.tools = body.tools
@@ -404,7 +420,7 @@ export class LocalLlamaServer {
     const t0 = Date.now()
     try {
       const json = await this.chatCompletion(
-        { messages: [{ role: 'user', content: '只回复「连接成功」四个字' }], max_tokens: 32 },
+        { messages: [{ role: 'user', content: '只回复「连接成功」四个字' }], max_tokens: 32, thinking: false },
         AbortSignal.timeout(START_TIMEOUT_MS + 60_000)
       )
       return { ok: true, reply: String(json?.choices?.[0]?.message?.content || '').trim(), elapsedMs: Date.now() - t0 }
