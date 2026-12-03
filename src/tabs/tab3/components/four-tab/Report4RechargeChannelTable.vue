@@ -2,6 +2,7 @@
 import { computed } from 'vue'
 import type { Tab3RechargeChannelDayRow } from '../../../../types/browser'
 import { formatNumberWithCommas, formatRatioValue } from '../../utils/formatters'
+import { collectRechargeChannels, findRechargeChannel } from '../../utils/fourTabComputations'
 
 const props = defineProps<{
   rows: Tab3RechargeChannelDayRow[]
@@ -33,19 +34,14 @@ export interface ComputedRechargeDayGroup {
   channels: ComputedChannelItem[]
 }
 
-const DEFAULT_CHANNELS = [
-  { tripartiteId: '1000017', channelName: 'BANKPAY' },
-  { tripartiteId: '1000016', channelName: 'TARSPAY' },
-  { tripartiteId: '1000015', channelName: 'YPAY' },
-  { tripartiteId: '1000013', channelName: 'Cas9' },
-]
+// 渠道按当前展示日期里实际有拉单的渠道动态生成
+const activeChannels = computed(() => collectRechargeChannels(props.rows))
 
 const dayGroups = computed<ComputedRechargeDayGroup[]>(() => {
+  if (activeChannels.value.length === 0) return []
   return props.rows.map((dayRow) => {
-    const rawChannels = DEFAULT_CHANNELS.map((def) => {
-      const found = dayRow.channels?.find(
-        (c) => c.tripartiteId === def.tripartiteId || c.channelName === def.channelName
-      )
+    const rawChannels = activeChannels.value.map((def) => {
+      const found = findRechargeChannel(dayRow.channels, def)
       return {
         tripartiteId: def.tripartiteId,
         channelName: def.channelName,
@@ -80,7 +76,7 @@ const dayGroups = computed<ComputedRechargeDayGroup[]>(() => {
 })
 
 /**
- * 右侧汇总表：对当前展示的所有日期按 4 个渠道分别汇总
+ * 右侧汇总表：对当前展示的所有日期按渠道分别汇总
  */
 const summaryRangeLabel = computed(() => {
   if (props.rows.length === 0) return '-'
@@ -93,7 +89,7 @@ const summaryRangeLabel = computed(() => {
 })
 
 const summaryChannels = computed<ComputedChannelItem[]>(() => {
-  const agg = DEFAULT_CHANNELS.map((def) => ({
+  const agg = activeChannels.value.map((def) => ({
     tripartiteId: def.tripartiteId,
     channelName: def.channelName,
     orderCount: 0,
@@ -103,10 +99,8 @@ const summaryChannels = computed<ComputedChannelItem[]>(() => {
   }))
 
   for (const dayRow of props.rows) {
-    DEFAULT_CHANNELS.forEach((def, idx) => {
-      const found = dayRow.channels?.find(
-        (c) => c.tripartiteId === def.tripartiteId || c.channelName === def.channelName
-      )
+    activeChannels.value.forEach((def, idx) => {
+      const found = findRechargeChannel(dayRow.channels, def)
       if (found) {
         agg[idx].orderCount += Number(found.orderCount ?? 0)
         agg[idx].orderAmount = Number(
@@ -135,20 +129,20 @@ const summaryChannels = computed<ComputedChannelItem[]>(() => {
 <template>
   <div class="sub-section">
     <div class="sub-header">
-      <span>📊 报表四：充值渠道数据 (左表：每日渠道明细 | 右表：当前展示日期 4 渠道汇总)</span>
+      <span>📊 报表四：充值渠道数据 (左表：每日渠道明细 | 右表：当前展示日期渠道汇总)</span>
       <span class="sub-note">
-        接口：POST /transferMoney/list | 成功单数/金额 = 支付成功(2) + 补单完成(13) | 导出 Excel 时右侧隔一格自动生成 4 渠道 SUMIF 汇总表
+        接口：POST /transferMoney/list | 成功单数/金额 = 支付成功(2) + 补单完成(13) | 渠道按实际有拉单的渠道生成 | 导出 Excel 时右侧隔一格自动生成渠道 SUMIF 汇总表
       </span>
     </div>
     <div class="table-scroll max-h-table">
       <div class="report4-dual-layout">
-        <!-- 左表：每日 4 渠道明细表 (A1:I1) -->
+        <!-- 左表：每日渠道明细表 (A1:I1) -->
         <div class="dual-table-col">
           <table class="data-table">
             <thead>
               <tr>
-                <th title="A1 日期 (占4个渠道行数合并)">日期 (A1)</th>
-                <th title="B1 渠道名称 (BANKPAY / TARSPAY / YPAY / Cas9)">渠道名称 (B1)</th>
+                <th title="A1 日期 (按当日渠道行数合并)">日期 (A1)</th>
+                <th title="B1 渠道名称 (按实际有拉单的渠道生成)">渠道名称 (B1)</th>
                 <th class="text-right" title="C1 拉单数 (orderStatus为空时的 data.total)">
                   拉单数 (C1)
                 </th>
@@ -158,7 +152,7 @@ const summaryChannels = computed<ComputedChannelItem[]>(() => {
                 >
                   拉单金额 (D1)
                 </th>
-                <th class="text-right" title="E1 单数比例 = 该渠道拉单数 / 当日4渠道总拉单数">
+                <th class="text-right" title="E1 单数比例 = 该渠道拉单数 / 当日渠道总拉单数">
                   单数比例 (E1)
                 </th>
                 <th
@@ -174,7 +168,7 @@ const summaryChannels = computed<ComputedChannelItem[]>(() => {
                   成功金额 (G1)
                 </th>
                 <th class="text-right" title="H1 成功率 = 成功单数 / 拉单数">成功率 (H1)</th>
-                <th class="text-right" title="I1 金额占比 = 该渠道成功金额 / 当日4渠道总成功金额">
+                <th class="text-right" title="I1 金额占比 = 该渠道成功金额 / 当日渠道总成功金额">
                   金额占比 (I1)
                 </th>
               </tr>
@@ -241,12 +235,12 @@ const summaryChannels = computed<ComputedChannelItem[]>(() => {
         <!-- 中间间隔一格 (对应 Excel 的 J 列空白间隔列) -->
         <div class="dual-table-spacer" title="对应 Excel 第 J 列空白间隔格"></div>
 
-        <!-- 右表：当前展示范围 4 渠道数据汇总表 (K1:S5) -->
+        <!-- 右表：当前展示范围渠道数据汇总表 (K1:S{渠道数+1}) -->
         <div class="dual-table-col summary-table-col">
           <table class="data-table">
             <thead>
               <tr>
-                <th title="K1 汇总日期范围 (占4行合并)">汇总范围 (K1)</th>
+                <th title="K1 汇总日期范围 (按渠道行数合并)">汇总范围 (K1)</th>
                 <th title="L1 渠道名称">渠道名称 (L1)</th>
                 <th class="text-right" title="M1 拉单数汇总 = SUMIF(B列, 渠道, C列)">
                   拉单数汇总 (M1)
@@ -254,7 +248,7 @@ const summaryChannels = computed<ComputedChannelItem[]>(() => {
                 <th class="text-right" title="N1 拉单金额汇总 = SUMIF(B列, 渠道, D列)">
                   拉单金额汇总 (N1)
                 </th>
-                <th class="text-right" title="O1 单数比例 = M / SUM(M2:M5)">单数比例 (O1)</th>
+                <th class="text-right" title="O1 单数比例 = M / SUM(M列汇总)">单数比例 (O1)</th>
                 <th class="text-right" title="P1 成功单数汇总 = SUMIF(B列, 渠道, F列)">
                   成功单数汇总 (P1)
                 </th>
@@ -262,7 +256,7 @@ const summaryChannels = computed<ComputedChannelItem[]>(() => {
                   成功金额汇总 (Q1)
                 </th>
                 <th class="text-right" title="R1 成功率 = P / M">成功率 (R1)</th>
-                <th class="text-right" title="S1 金额占比 = Q / SUM(Q2:Q5)">金额占比 (S1)</th>
+                <th class="text-right" title="S1 金额占比 = Q / SUM(Q列汇总)">金额占比 (S1)</th>
               </tr>
             </thead>
             <tbody>
@@ -371,7 +365,7 @@ const summaryChannels = computed<ComputedChannelItem[]>(() => {
   margin-top: 2px;
 }
 
-/* 4个渠道各自的浅色背景区分 */
+/* 渠道浅色背景区分（超过 4 个渠道时循环使用） */
 .data-table tbody tr.channel-row-0 {
   background: rgba(59, 130, 246, 0.1) !important; /* BANKPAY: 浅蓝 */
 }

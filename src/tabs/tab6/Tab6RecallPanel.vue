@@ -55,8 +55,8 @@ interface Tier {
   randMin: string
   randMax: string
   /**
-   * 档次占比范围（%）：占比 = 赠送金额 × 档次里最大倍数那条的 bonusMultiple ÷ 那条的 rechargeAmount；
-   * 程序在所有启用的超级加倍档次里找占比落在范围内的，命中多个随机一个，没有就留空（都空 = 不分配档次）
+   * 档次占比范围（%）：每一阶占比 = 赠送金额 × 这一阶 bonusMultiple ÷ 这一阶 rechargeAmount；
+   * 程序在所有启用的超级加倍档次里找每一阶占比都在范围内的，命中多个随机一个，没有就留空（都空 = 不分配档次）
    */
   ratioMin: string
   ratioMax: string
@@ -298,32 +298,25 @@ async function loadRules(force = false) {
 
 const ruleById = computed(() => new Map(rules.value.map((r) => [String(r.id), r])))
 const ruleName = (id: string) => (id ? ruleById.value.get(String(id))?.name || `#${id}（后台已没有）` : '')
-/**
- * 档次阶梯里赠送倍数最大的那一条（倍数一样取充值金额大的）；没有可用阶梯返回 null
- */
-function ruleBase(r: SuperDoubleRule): { mult: number; recharge: number } | null {
-  let best: { mult: number; recharge: number } | null = null
-  for (const t of r.tiers) {
-    const mult = Number(t.bonusMultiple) || 0
-    const recharge = Number(t.rechargeAmount) || 0
-    if (mult <= 0 || recharge <= 0) continue
-    if (!best || mult > best.mult || (mult === best.mult && recharge > best.recharge)) best = { mult, recharge }
-  }
-  return best
+/** 档次的全部可用阶梯（倍数、充值金额都 > 0） */
+function ruleSteps(r: SuperDoubleRule): { mult: number; recharge: number }[] {
+  return r.tiers
+    .map((t) => ({ mult: Number(t.bonusMultiple) || 0, recharge: Number(t.rechargeAmount) || 0 }))
+    .filter((t) => t.mult > 0 && t.recharge > 0)
 }
 
 /** 参与自动匹配的档次：后台启用的、并且有可用阶梯 */
 const candidateRules = computed(() =>
   rules.value
     .filter((r) => r.status === 1)
-    .map((r) => ({ id: String(r.id), base: ruleBase(r) }))
-    .filter((c): c is { id: string; base: { mult: number; recharge: number } } => c.base !== null)
+    .map((r) => ({ id: String(r.id), steps: ruleSteps(r) }))
+    .filter((c) => c.steps.length > 0)
 )
 
-/** 占比 = 赠送金额 × 最大倍数那条的 bonusMultiple ÷ 那条的 rechargeAmount（小数） */
-function ruleRatio(id: string, bonus: number): number | null {
+/** 每一阶的占比 = 赠送金额 × 这一阶 bonusMultiple ÷ 这一阶 rechargeAmount（小数） */
+function ruleRatios(id: string, bonus: number): number[] | null {
   const c = candidateRules.value.find((x) => x.id === id)
-  return c ? (bonus * c.base.mult) / c.base.recharge : null
+  return c ? c.steps.map((t) => (bonus * t.mult) / t.recharge) : null
 }
 const ruleTitleById = (id: string) => {
   const r = ruleById.value.get(id)
@@ -506,7 +499,8 @@ type ListRow = MatchedRow & {
   seq: number
   rowKey: string
   ruleId: string
-  ruleRatio: number | null
+  /** 命中档次每一阶的占比 */
+  ruleRatios: number[] | null
   /** 设了占比范围但没有档次落在范围内（档次留空） */
   ruleMiss: boolean
 }
@@ -525,7 +519,7 @@ const computedRows = computed(() => {
   for (const r of users) {
     const tier = r.tierIdx >= 0 ? plan.value.tiers[r.tierIdx] : null
     if (!tier) {
-      out.push({ ...r, bonus: 0, times: 1, seq: 1, rowKey: `${r.userId}#1`, ruleId: '', ruleRatio: null, ruleMiss: false })
+      out.push({ ...r, bonus: 0, times: 1, seq: 1, rowKey: `${r.userId}#1`, ruleId: '', ruleRatios: null, ruleMiss: false })
       continue
     }
     const times = drawTimes(tier, seed, r.userId)
@@ -551,10 +545,13 @@ const computedRows = computed(() => {
       let ruleId = ''
       if (useRatio) {
         const eps = 1e-9
-        const eligible = candidateRules.value.filter((c) => {
-          const pct = ((bonus * c.base.mult) / c.base.recharge) * 100
-          return (ratioLo === null || pct >= ratioLo - eps) && (ratioHi === null || pct <= ratioHi + eps)
-        })
+        // 每一阶的占比都要在范围内才算命中
+        const eligible = candidateRules.value.filter((c) =>
+          c.steps.every((t) => {
+            const pct = ((bonus * t.mult) / t.recharge) * 100
+            return (ratioLo === null || pct >= ratioLo - eps) && (ratioHi === null || pct <= ratioHi + eps)
+          })
+        )
         if (eligible.length) ruleId = eligible[rand(0x9e3779b9) % eligible.length].id
       }
       userRows.push({
@@ -564,7 +561,7 @@ const computedRows = computed(() => {
         seq: k,
         rowKey: `${r.userId}#${k}`,
         ruleId,
-        ruleRatio: ruleId ? ruleRatio(ruleId, bonus) : null,
+        ruleRatios: ruleId ? ruleRatios(ruleId, bonus) : null,
         ruleMiss: useRatio && !ruleId,
       })
     }
@@ -680,6 +677,8 @@ const tierText = (idx: number, dayIdx = -1, ruleId = '') => {
 }
 
 const fmtRate = (r: number) => `${(r * 100).toFixed(2)}%`
+/** 各阶占比，如 6.00% / 11.00% / 9.00% / 8.00% */
+const ratiosText = (list: number[] | null) => (list ? list.map(fmtRate).join(' / ') : '')
 const fmtDays = (d: number | null) => (d === null ? '-' : `${d} 天`)
 
 function copyColumn(key: 'userId' | 'account') {
@@ -723,7 +722,7 @@ function exportExcel() {
     r.tierIdx >= 0 ? `${tierText(r.tierIdx, r.dayIdx)}（${basisMeta(plan.value.tiers[r.tierIdx].basis).label} ${tierLabel(plan.value.tiers[r.tierIdx])}）` : '未命中',
     r.ruleId || '',
     ruleName(r.ruleId),
-    r.ruleRatio === null ? '' : ({ value: r.ruleRatio, isPercent: true } as ExcelCellItem),
+    ratiosText(r.ruleRatios),
     `${r.seq}/${r.times}`,
     { value: r.bonus, customStyleIdx: 22 } as ExcelCellItem,
   ])
@@ -967,8 +966,8 @@ function exportExcel() {
             <input v-model="draft.ratioMax" class="num-input short" placeholder="不限" />
             <span class="cond-unit">%</span>
             <span class="text-muted text-xs">
-              赠送金额在范围里随机，每条算一遍：占比 = 赠送金额 × 档次里最大倍数那条的倍数 ÷ 那条的充值金额；
-              占比在范围内的超级加倍档次随机命中一个，都不在就留空；两个都空 = 不分配档次
+              赠送金额在范围里随机，每条算一遍：每一阶占比 = 赠送金额 × 这一阶倍数 ÷ 这一阶充值金额；
+              每一阶占比都在范围内的超级加倍档次随机命中一个，都不满足就留空；两个都空 = 不分配档次
             </span>
           </div>
 
@@ -1060,7 +1059,7 @@ function exportExcel() {
                 <td class="text-right mono">{{ r.seq }}/{{ r.times }}</td>
                 <td class="mono">{{ r.ruleId || '-' }}</td>
                 <td :title="r.ruleId ? ruleTitleById(r.ruleId) : ''">{{ ruleName(r.ruleId) || (r.ruleMiss ? '（没有档次在占比范围内，留空）' : '-') }}</td>
-                <td class="text-right mono">{{ r.ruleRatio === null ? '-' : fmtRate(r.ruleRatio) }}</td>
+                <td class="text-right mono" :title="ratiosText(r.ruleRatios)">{{ ratiosText(r.ruleRatios) || '-' }}</td>
                 <td class="text-right mono font-bold text-emerald">{{ formatNumberWithCommas(r.bonus) }}</td>
               </tr>
               <tr v-if="padBottom > 0" class="pad-row" :style="{ height: `${padBottom}px` }"><td colspan="21"></td></tr>

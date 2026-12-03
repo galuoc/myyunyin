@@ -202,7 +202,7 @@ export class ReportAnalytics {
         return { reportDate, totalAmount, tasks }
       })
 
-    // 3. 4 大充值渠道按日聚合（与 Tab3 报表四对齐）
+    // 3. 充值渠道按日聚合（与 Tab3 报表四对齐，渠道按实际订单动态生成）
     const chRows: any[] = this.db
       .prepare(
         `SELECT event_date AS d,
@@ -218,43 +218,44 @@ export class ReportAnalytics {
       )
       .all(startDate, endDate)
 
-    const DEFAULT_CHANNELS = [
-      { tripartiteId: '1000017', channelName: 'BANKPAY' },
-      { tripartiteId: '1000016', channelName: 'TARSPAY' },
-      { tripartiteId: '1000015', channelName: 'YPAY' },
-      { tripartiteId: '1000013', channelName: 'Cas9' },
-    ]
     const chDates = new Set<string>()
     for (const r of chRows) if (r.d) chDates.add(String(r.d))
 
+    // 渠道不写死：当天订单里出现的渠道都输出，同名渠道（忽略大小写）合并，渠道名为空时用 tripartiteId
     const rechargeChannels = Array.from(chDates)
       .sort((a, b) => b.localeCompare(a))
       .map((reportDate) => {
-        const dayRows = chRows.filter((r) => String(r.d) === reportDate)
-        const channels = DEFAULT_CHANNELS.map((def) => {
-          const matched = dayRows.filter(
-            (r) =>
-              String(r.tripartiteId) === def.tripartiteId ||
-              String(r.channelName).toUpperCase() === def.channelName.toUpperCase()
-          )
-          const orderCount = matched.reduce((s, r) => s + Number(r.orderCount ?? 0), 0)
-          const orderAmount = Number(
-            matched.reduce((s, r) => s + Number(r.orderAmount ?? 0), 0).toFixed(2)
-          )
-          const successCount = matched.reduce((s, r) => s + Number(r.successCount ?? 0), 0)
-          const successAmount = Number(
-            matched.reduce((s, r) => s + Number(r.successAmount ?? 0), 0).toFixed(2)
-          )
-          return {
-            tripartiteId: def.tripartiteId,
-            channelName: def.channelName,
-            orderCount,
-            orderAmount,
-            successCount,
-            successAmount,
-            successRate: orderCount > 0 ? successCount / orderCount : 0,
+        const merged = new Map<
+          string,
+          { tripartiteId: string; channelName: string; orderCount: number; orderAmount: number; successCount: number; successAmount: number }
+        >()
+        for (const r of chRows) {
+          if (String(r.d) !== reportDate) continue
+          const tripartiteId = String(r.tripartiteId ?? '').trim()
+          const channelName = String(r.channelName ?? '').trim() || tripartiteId || '未知渠道'
+          const key = channelName.toUpperCase()
+          const prev = merged.get(key) ?? {
+            tripartiteId,
+            channelName,
+            orderCount: 0,
+            orderAmount: 0,
+            successCount: 0,
+            successAmount: 0,
           }
-        })
+          prev.orderCount += Number(r.orderCount ?? 0)
+          prev.orderAmount += Number(r.orderAmount ?? 0)
+          prev.successCount += Number(r.successCount ?? 0)
+          prev.successAmount += Number(r.successAmount ?? 0)
+          merged.set(key, prev)
+        }
+        const channels = Array.from(merged.values())
+          .sort((a, b) => b.orderCount - a.orderCount)
+          .map((c) => ({
+            ...c,
+            orderAmount: Number(c.orderAmount.toFixed(2)),
+            successAmount: Number(c.successAmount.toFixed(2)),
+            successRate: c.orderCount > 0 ? c.successCount / c.orderCount : 0,
+          }))
         return { reportDate, channels }
       })
 

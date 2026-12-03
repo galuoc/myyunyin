@@ -354,6 +354,52 @@ export function computeBonusTableSummary(
   }
 }
 
+export interface RechargeChannelDef {
+  tripartiteId: string
+  channelName: string
+}
+
+function rechargeChannelKey(c: { tripartiteId?: string; channelName?: string }): string {
+  return String(c.channelName || c.tripartiteId || '').trim().toUpperCase()
+}
+
+/** 在某天的渠道明细里找到对应渠道（渠道名优先，名称为空时用 tripartiteId） */
+export function findRechargeChannel<T extends { tripartiteId?: string; channelName?: string }>(
+  channels: T[] | undefined,
+  def: RechargeChannelDef
+): T | undefined {
+  const key = rechargeChannelKey(def)
+  return (channels || []).find((c) => rechargeChannelKey(c) === key)
+}
+
+/**
+ * 报表四要展示的渠道：取这批日期里实际有拉单的渠道（并集），按总拉单数从多到少排。
+ * 所有日期共用同一份渠道列表，左侧明细、右侧汇总和 Excel SUMIF 才能一一对应
+ */
+export function collectRechargeChannels(rows: Tab3RechargeChannelDayRow[]): RechargeChannelDef[] {
+  const agg = new Map<string, RechargeChannelDef & { orderCount: number }>()
+  for (const dayRow of rows || []) {
+    for (const c of dayRow.channels || []) {
+      const key = rechargeChannelKey(c)
+      if (!key) continue
+      const prev = agg.get(key)
+      if (prev) {
+        prev.orderCount += Number(c.orderCount ?? 0)
+      } else {
+        agg.set(key, {
+          tripartiteId: String(c.tripartiteId ?? ''),
+          channelName: String(c.channelName || c.tripartiteId),
+          orderCount: Number(c.orderCount ?? 0),
+        })
+      }
+    }
+  }
+  return Array.from(agg.values())
+    .filter((c) => c.orderCount > 0)
+    .sort((a, b) => b.orderCount - a.orderCount || a.channelName.localeCompare(b.channelName))
+    .map(({ tripartiteId, channelName }) => ({ tripartiteId, channelName }))
+}
+
 export function exportFourTabExcel(params: {
   dailyOpRows: DailyOpComputedRow[]
   dailyOpSummary: DailyOpSummaryRow | null
@@ -775,7 +821,7 @@ export function exportFourTabExcel(params: {
   ]
   const sheet3Xml = buildWorksheetXml(sheet3Rows, sheet3ColWidths, 1)
 
-  // ==================== Tab 4: 充值渠道数据 (左表 A~I: 每日渠道明细 | J列空白间隔 | 右表 K~S: 4渠道汇总表) ====================
+  // ==================== Tab 4: 充值渠道数据 (左表 A~I: 每日渠道明细 | J列空白间隔 | 右表 K~S: 渠道汇总表) ====================
   const tab4LeftHeaders = [
     '日期',
     '渠道名称',
@@ -815,18 +861,15 @@ export function exportFourTabExcel(params: {
   const sheet4Rows: (string | number | null | ExcelCellItem)[][] = [tab4HeaderRow]
   const sheet4MergeRanges: string[] = []
 
-  const defaultChannels = [
-    { tripartiteId: '1000017', channelName: 'BANKPAY' },
-    { tripartiteId: '1000016', channelName: 'TARSPAY' },
-    { tripartiteId: '1000015', channelName: 'YPAY' },
-    { tripartiteId: '1000013', channelName: 'Cas9' },
-  ]
-
   const chAsc = [...(rechargeChannelHistory || [])].sort((a, b) =>
     a.reportDate.localeCompare(b.reportDate)
   )
+  // 渠道按这批日期里实际有拉单的渠道动态生成
+  const defaultChannels = collectRechargeChannels(chAsc)
+  const channelCount = defaultChannels.length
+  const summaryLastRow = 1 + channelCount
 
-  // 计算右侧 4 渠道汇总数据 (对应当前导出的 chAsc 日期范围)
+  // 计算右侧渠道汇总数据 (对应当前导出的 chAsc 日期范围)
   const summaryAgg = defaultChannels.map((def) => ({
     channelName: def.channelName,
     orderCount: 0,
@@ -837,9 +880,7 @@ export function exportFourTabExcel(params: {
 
   for (const dayRow of chAsc) {
     defaultChannels.forEach((def, idx) => {
-      const found = dayRow.channels?.find(
-        (c) => c.tripartiteId === def.tripartiteId || c.channelName === def.channelName
-      )
+      const found = findRechargeChannel(dayRow.channels, def)
       if (found) {
         summaryAgg[idx].orderCount += Number(found.orderCount ?? 0)
         summaryAgg[idx].orderAmount = Number(
@@ -855,7 +896,7 @@ export function exportFourTabExcel(params: {
 
   const grandTotalOrderCount = summaryAgg.reduce((sum, c) => sum + c.orderCount, 0)
   const grandTotalSuccessAmount = summaryAgg.reduce((sum, c) => sum + c.successAmount, 0)
-  const lastChDataRow = Math.max(5, 1 + chAsc.length * defaultChannels.length)
+  const lastChDataRow = Math.max(summaryLastRow, 1 + chAsc.length * channelCount)
   const summaryDateRangeText =
     chAsc.length > 0
       ? chAsc[0].reportDate === chAsc[chAsc.length - 1].reportDate
@@ -863,19 +904,17 @@ export function exportFourTabExcel(params: {
         : `${chAsc[0].reportDate} ~ ${chAsc[chAsc.length - 1].reportDate}`
       : '汇总'
 
-  if (chAsc.length > 0) {
-    sheet4MergeRanges.push('K2:K5')
+  if (chAsc.length > 0 && channelCount > 1) {
+    sheet4MergeRanges.push(`K2:K${summaryLastRow}`)
   }
 
   chAsc.forEach((dayRow, dayIdx) => {
     const dayStartRow = 2 + dayIdx * defaultChannels.length
-    const dayEndRow = dayStartRow + defaultChannels.length - 1
-    sheet4MergeRanges.push(`A${dayStartRow}:A${dayEndRow}`)
+    const dayEndRow = dayStartRow + channelCount - 1
+    if (channelCount > 1) sheet4MergeRanges.push(`A${dayStartRow}:A${dayEndRow}`)
 
     const rawChannels = defaultChannels.map((def) => {
-      const found = dayRow.channels?.find(
-        (c) => c.tripartiteId === def.tripartiteId || c.channelName === def.channelName
-      )
+      const found = findRechargeChannel(dayRow.channels, def)
       return {
         channelName: def.channelName,
         orderCount: Number(found?.orderCount ?? 0),
@@ -894,12 +933,14 @@ export function exportFourTabExcel(params: {
       const successRate = ch.orderCount > 0 ? ch.successCount / ch.orderCount : 0
       const amountRatio = totalSuccessAmount > 0 ? ch.successAmount / totalSuccessAmount : 0
 
-      // 渠道浅色背景样式索引：0=BANKPAY(浅蓝 15..17), 1=TARSPAY(浅紫 18..20), 2=YPAY(浅琥珀 21..23), 3=Cas9(浅青绿+下粗边框 24..26)
+      // 渠道浅色背景样式索引：前面的行轮流用 浅蓝(15..17)/浅紫(18..20)/浅琥珀(21..23)，
+      // 每天最后一个渠道固定用 浅青绿+下粗边框(24..26) 作为日期分隔
       const isLastRowOfDay = chIdx === rawChannels.length - 1
       const dateCellStyle = isLastRowOfDay ? 27 : 14
-      const textStyle = 15 + (chIdx % 4) * 3
-      const numStyle = 16 + (chIdx % 4) * 3
-      const pctStyle = 17 + (chIdx % 4) * 3
+      const colorIdx = isLastRowOfDay ? 3 : chIdx % 3
+      const textStyle = 15 + colorIdx * 3
+      const numStyle = 16 + colorIdx * 3
+      const pctStyle = 17 + colorIdx * 3
 
       const rowCells: (string | number | null | ExcelCellItem)[] = [
         {
@@ -931,7 +972,7 @@ export function exportFourTabExcel(params: {
         },
       ]
 
-      // 第 1 天的前 4 行 (excelRowNum = 2..5) 同时在右侧 K~S 列输出 4 渠道汇总表
+      // 第 1 天的各渠道行 (excelRowNum = 2..summaryLastRow) 同时在右侧 K~S 列输出渠道汇总表
       if (dayIdx === 0) {
         const sumCh = summaryAgg[chIdx]
         const sumOrderRatio = grandTotalOrderCount > 0 ? sumCh.orderCount / grandTotalOrderCount : 0
@@ -943,7 +984,7 @@ export function exportFourTabExcel(params: {
           { value: null, isBlankSpacer: true }, // J 列空白间隔
           {
             value: chIdx === 0 ? summaryDateRangeText : null,
-            customStyleIdx: dateCellStyle, // K2:K5 合并汇总范围 (底部带下粗边框)
+            customStyleIdx: dateCellStyle, // K 列合并汇总范围 (底部带下粗边框)
           },
           { value: sumCh.channelName, customStyleIdx: textStyle }, // L 列渠道名称
           {
@@ -958,7 +999,7 @@ export function exportFourTabExcel(params: {
           }, // N 列拉单金额汇总
           {
             value: sumOrderRatio,
-            formula: `IFERROR(M${excelRowNum}/SUM($M$2:$M$5),0)`,
+            formula: `IFERROR(M${excelRowNum}/SUM($M$2:$M$${summaryLastRow}),0)`,
             isPercent: true,
             customStyleIdx: pctStyle,
           }, // O 列单数比例
@@ -980,7 +1021,7 @@ export function exportFourTabExcel(params: {
           }, // R 列成功率
           {
             value: sumAmountRatio,
-            formula: `IFERROR(Q${excelRowNum}/SUM($Q$2:$Q$5),0)`,
+            formula: `IFERROR(Q${excelRowNum}/SUM($Q$2:$Q$${summaryLastRow}),0)`,
             isPercent: true,
             customStyleIdx: pctStyle,
           } // S 列金额占比

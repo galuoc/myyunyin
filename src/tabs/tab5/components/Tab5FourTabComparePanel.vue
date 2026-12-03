@@ -15,11 +15,13 @@ import {
   parseRawNum,
 } from '../../tab3/utils/formatters'
 import {
+  collectRechargeChannels,
   computeBonusTableRows,
   computeBonusTableSummary,
   computeDailyOpRows,
   computeDailyOpSummary,
   exportFourTabExcel,
+  findRechargeChannel,
 } from '../../tab3/utils/fourTabComputations'
 import RawOpMappingPanel from '../../tab3/components/four-tab/RawOpMappingPanel.vue'
 import Report1DailyOpTable from '../../tab3/components/four-tab/Report1DailyOpTable.vue'
@@ -244,17 +246,13 @@ const localRechargeChannelRows = computed<Tab3RechargeChannelDayRow[]>(() => {
   for (const ch of props.localData?.rechargeChannels || []) {
     localChMap.set(ch.reportDate, ch)
   }
-  const DEFAULT_CHANNELS = [
-    { tripartiteId: '1000017', channelName: 'BANKPAY' },
-    { tripartiteId: '1000016', channelName: 'TARSPAY' },
-    { tripartiteId: '1000015', channelName: 'YPAY' },
-    { tripartiteId: '1000013', channelName: 'Cas9' },
-  ]
+  // 渠道按本地库这批日期里实际有拉单的渠道动态生成
+  const activeChannels = collectRechargeChannels(props.localData?.rechargeChannels || [])
 
   return localOps.map((r) => {
     const lCh = localChMap.get(r.reportDate)
-    const rawChannels = DEFAULT_CHANNELS.map((def) => {
-      const found = (lCh?.channels || []).find((c: any) => c.channelName === def.channelName)
+    const rawChannels = activeChannels.map((def) => {
+      const found = findRechargeChannel<any>(lCh?.channels, def)
       return {
         tripartiteId: def.tripartiteId,
         channelName: def.channelName,
@@ -494,13 +492,20 @@ const channelCompareRows = computed(() => {
     for (const d of t5Map.keys()) dates.add(d)
   }
 
+  const sortedDates = Array.from(dates).sort((a, b) => b.localeCompare(a))
+  // 对比的渠道 = Tab5 与 Tab3 两边这些日期里有拉单的渠道并集
+  const activeChannels = collectRechargeChannels(
+    sortedDates.flatMap((d) => [t5Map.get(d), t3Map.get(d)].filter(Boolean))
+  )
+
   const out: any[] = []
-  for (const date of Array.from(dates).sort((a, b) => b.localeCompare(a))) {
+  for (const date of sortedDates) {
     const t5Channels = t5Map.get(date)?.channels || []
     const t3Channels = t3Map.get(date)?.channels || []
-    for (const chName of ['BANKPAY', 'TARSPAY', 'YPAY', 'Cas9']) {
-      const c5 = t5Channels.find((c: any) => c.channelName === chName)
-      const c3 = t3Channels.find((c: any) => c.channelName === chName)
+    for (const def of activeChannels) {
+      const chName = def.channelName
+      const c5 = findRechargeChannel<any>(t5Channels, def)
+      const c3 = findRechargeChannel<any>(t3Channels, def)
       const t5Orders = Number(c5?.orderCount ?? 0)
       const t3Orders = c3 ? Number(c3.orderCount ?? 0) : null
       const t5Succ = Number(c5?.successCount ?? 0)
@@ -660,7 +665,7 @@ const channelCompareRows = computed(() => {
             :class="{ active: activeCompareSubTab === 'channel' }"
             @click="activeCompareSubTab = 'channel'"
           >
-            ③ 4大充值渠道对比
+            ③ 充值渠道对比
           </button>
         </div>
 
@@ -814,7 +819,7 @@ const channelCompareRows = computed(() => {
         </table>
       </div>
 
-      <!-- ③ 4 大充值渠道对比 -->
+      <!-- ③ 充值渠道对比 -->
       <div v-else class="table-wrap">
         <table class="data-table">
           <thead>
