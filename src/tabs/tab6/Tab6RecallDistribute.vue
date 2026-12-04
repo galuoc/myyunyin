@@ -23,6 +23,8 @@ const props = defineProps<{
   statsError: string
   /** 重新读配送记录 */
   reloadStats: () => Promise<void>
+  /** 记进配送记录的来源：召回 / 按充值日期 / 导入配送 */
+  source: 'recall' | 'recharge' | 'import'
 }>()
 const emit = defineEmits<{ (e: 'close'): void }>()
 
@@ -174,6 +176,7 @@ async function sendBatch(b: Batch): Promise<void> {
       const saveErr = await saveRecallRecords(
         props.siteId,
         b.users.map((u) => ({
+          source: props.source,
           tag: String(s.tag).trim(),
           account: u.account,
           userId: u.userId,

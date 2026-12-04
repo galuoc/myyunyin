@@ -290,6 +290,7 @@ contextBridge.exposeInMainWorld('browserAPI', {
     queryAnalytics: (input: any) => ipcRenderer.invoke('tab6:query-analytics', input),
     getTab3Reports: () => ipcRenderer.invoke('tab6:get-tab3-reports'),
     pickSuperDoubleImport: () => ipcRenderer.invoke('tab6:super-double-pick-import'),
+    pickGiftImport: () => ipcRenderer.invoke('tab6:gift-import-pick'),
     createSuperDoubleRule: (input: any) => ipcRenderer.invoke('tab6:super-double-create', input),
     recallDistribute: (input: any) => ipcRenderer.invoke('tab6:recall-distribute', input),
     recallLocalRecords: (afterId: number) => ipcRenderer.invoke('tab6:recall-local-records', afterId),

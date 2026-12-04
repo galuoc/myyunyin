@@ -5,6 +5,8 @@ import type { DatabaseSync } from 'node:sqlite'
  * - 最后充值时间：本地成功充值记录里最晚的一笔；本地没有记录（首充早于同步起点）就用首充时间，表格里标「早于本地记录」
  * - 最后登录时间：users.last_active_ts（后台「最后登录时间」）
  * - 天数两种算法：hours = 满 24 小时算一天；calendar = 按日历（UTC+7 自然日）差几天，昨天充的今天就是 1 天
+ * - 区间充值：填了 rechargeStartDate / rechargeEndDate 就只要这几天（UTC+7 充值日期，含首尾）有成功充值的会员，并给出区间内充值笔数和金额
+ * - 充值日期：每个会员最近 RECHARGE_DATES_DAYS 天里有成功充值的日期（UTC+7，去重），给档位「按充值日期细分」用
  * - 近两天平均充值：最后一次充值那天和前一天（UTC+7 自然日）的成功充值，平均每笔金额；本地没有记录的用首充金额
  * - 赠送金额方案在前端按档位计算，这里只负责筛人和给出指标
  */
@@ -20,6 +22,9 @@ export interface RecallFilters {
   maxNoLoginDays?: number | null
   /** 天数算法：hours 满 24 小时算一天（默认）；calendar 按 UTC+7 日历日相差几天 */
   dayMode?: 'hours' | 'calendar'
+  /** 只要这几天有成功充值的会员（YYYY-MM-DD，含首尾；只填一头 = 不限另一头） */
+  rechargeStartDate?: string | null
+  rechargeEndDate?: string | null
   /** 累计充值 ≥ */
   minTotalRecharge?: number | null
   /** 只处理这段时间首充 / 注册的会员（YYYY-MM-DD，含首尾） */
@@ -31,6 +36,8 @@ export interface RecallFilters {
 const isDate = (v: any): v is string => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v)
 
 const MAX_ROWS = 50000
+/** 返回最近多少天的充值日期 */
+const RECHARGE_DATES_DAYS = 120
 const DAY_MS = 86_400_000
 /** 后台时间是 UTC+7，按这个算自然日 */
 const TZ_MS = 7 * 3_600_000
@@ -70,8 +77,35 @@ export class RecallAnalytics {
     if (isDate(filters.startDate)) where.push(`${dateCol} >= ?`), params.push(filters.startDate)
     if (isDate(filters.endDate)) where.push(`${dateCol} <= ?`), params.push(filters.endDate)
 
+    // 区间充值：按充值日期（event_date，UTC+7）统计；没填区间时是空表、不参与筛选
+    const rangeParams: any[] = []
+    const rangeConds: string[] = []
+    if (isDate(filters.rechargeStartDate)) rangeConds.push('event_date >= ?'), rangeParams.push(filters.rechargeStartDate)
+    if (isDate(filters.rechargeEndDate)) rangeConds.push('event_date <= ?'), rangeParams.push(filters.rechargeEndDate)
+    const useRange = rangeConds.length > 0
+    const rangeCte = useRange
+      ? `SELECT user_id, SUM(actual_money) AS amt, COUNT(*) AS cnt
+         FROM recharges
+         WHERE is_success = 1 AND ${rangeConds.join(' AND ')}
+         GROUP BY user_id`
+      : `SELECT '' AS user_id, 0 AS amt, 0 AS cnt WHERE 0`
+    if (useRange) where.push('range_cnt > 0')
+
+    const datesFrom = new Date(nowMs + TZ_MS - RECHARGE_DATES_DAYS * DAY_MS).toISOString().slice(0, 10)
+
     const sql = `
-      WITH lr AS (
+      WITH rr AS (${rangeCte}),
+      rd AS (
+        SELECT user_id, GROUP_CONCAT(d) AS dates
+        FROM (
+          SELECT DISTINCT user_id, event_date AS d
+          FROM recharges
+          WHERE is_success = 1 AND event_date >= ?
+          ORDER BY user_id, d
+        )
+        GROUP BY user_id
+      ),
+      lr AS (
         SELECT user_id,
                MAX(COALESCE(NULLIF(complete_ts, 0), create_ts)) AS ts,
                COUNT(*) AS cnt
@@ -101,10 +135,14 @@ export class RecallAnalytics {
           NULLIF(u.last_active_ts, 0) AS last_login_ts,
           CASE WHEN lr.ts IS NULL THEN 1 ELSE 0 END AS recharge_from_first,
           ra.amt AS recent_amt, ra.cnt AS recent_cnt,
+          COALESCE(rr.amt, 0) AS range_amt, COALESCE(rr.cnt, 0) AS range_cnt,
+          COALESCE(rd.dates, '') AS recharge_dates,
           COALESCE(lr.ts, NULLIF(u.first_recharge_ts, 0)) AS last_recharge_ts
         FROM users u
         LEFT JOIN lr ON lr.user_id = u.user_id
         LEFT JOIN ra ON ra.user_id = u.user_id
+        LEFT JOIN rr ON rr.user_id = u.user_id
+        LEFT JOIN rd ON rd.user_id = u.user_id
         WHERE u.is_test = 0 AND u.first_recharge_amount > 0
       )
       SELECT *,
@@ -115,7 +153,7 @@ export class RecallAnalytics {
       ORDER BY (total_recharge - total_withdraw) DESC
       LIMIT ${MAX_ROWS + 1}`
 
-    const raw: any[] = this.db.prepare(sql).all(nowMs, nowMs, ...params)
+    const raw: any[] = this.db.prepare(sql).all(...rangeParams, datesFrom, nowMs, nowMs, ...params)
     const truncated = raw.length > MAX_ROWS
     const fmtTs = (ts: number | null) => {
       if (!ts) return ''
@@ -152,8 +190,21 @@ export class RecallAnalytics {
         recentAvgRecharge:
           recentCnt > 0 ? Number((Number(r.recent_amt) / recentCnt).toFixed(2)) : Number(r.first_recharge_amount ?? 0),
         recentRechargeCount: recentCnt > 0 ? recentCnt : 1,
+        /** 区间（rechargeStartDate ~ rechargeEndDate）内的成功充值；没填区间时为 0 */
+        rangeRechargeCount: Number(r.range_cnt ?? 0),
+        rangeRechargeAmount: Number(Number(r.range_amt ?? 0).toFixed(2)),
+        /** 最近 RECHARGE_DATES_DAYS 天有成功充值的日期，逗号分隔、从早到晚 */
+        rechargeDates: String(r.recharge_dates ?? ''),
       }
     })
-    return { rows, truncated, maxRows: MAX_ROWS, nowMs, dayMode: filters.dayMode === 'calendar' ? 'calendar' : 'hours' }
+    return {
+      rows,
+      truncated,
+      maxRows: MAX_ROWS,
+      nowMs,
+      dayMode: filters.dayMode === 'calendar' ? 'calendar' : 'hours',
+      rechargeRange: useRange,
+      rechargeDatesFrom: datesFrom,
+    }
   }
 }

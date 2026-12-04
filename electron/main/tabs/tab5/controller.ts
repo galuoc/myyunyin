@@ -29,6 +29,8 @@ import {
 } from './database'
 import { streamParseUserReportExcel } from './userExcelImporter'
 import { parseXlsxBufferToRows } from '../tab4/controller'
+import { parseXlsxAllSheets } from '../tab2/ppBetLimitHelper'
+import { normalizeSource } from './db/repositories/recallDistributionRepository'
 import type { Tab5AiContext } from './aiAnalyst'
 
 export interface Tab5SyncLogItem {
@@ -2963,6 +2965,52 @@ export class Tab5Controller {
    * 召回赠送「导入超级加倍档次」：选表格并读出每行的档次名称和 4 阶充值金额 / 倍数（只读文件，不请求后台）
    * 表头按本程序生成的方案表：档次名称（建议）、第N阶 充值金额、第N阶 倍数
    */
+  /**
+   * 导入配送：选一个 .xlsx，读所有工作表；每个表第一行是表头，按「会员账号」「彩金」（必须）、「会员ID」（可选）取列
+   * 只解析，不写任何数据
+   */
+  public async pickGiftImportFile() {
+    const picked = await dialog.showOpenDialog({
+      title: '选择要配送的会员表格',
+      filters: [{ name: 'Excel', extensions: ['xlsx'] }],
+      properties: ['openFile'],
+    })
+    if (picked.canceled || !picked.filePaths[0]) return { ok: true, canceled: true, fileName: '', sheets: [] }
+    const file = picked.filePaths[0]
+    let sheets: { name: string; rows: string[][] }[]
+    try {
+      sheets = parseXlsxAllSheets(fs.readFileSync(file))
+    } catch (err: any) {
+      return { ok: false, error: `读不了这个表格：${err?.message || err}` }
+    }
+    const num = (v: any) => Number(String(v ?? '').replace(/,/g, '').trim())
+    const out = sheets.map((sh) => {
+      const header = (sh.rows[0] || []).map((h) => String(h || '').trim())
+      const cAcc = header.indexOf('会员账号')
+      const cAmt = header.indexOf('彩金')
+      const cId = header.indexOf('会员ID')
+      const rows: { line: number; userId: string; account: string; amount: number }[] = []
+      const errors: string[] = []
+      if (cAcc < 0 || cAmt < 0) {
+        errors.push('表头没有「会员账号」或「彩金」列，整个表跳过')
+        return { name: sh.name, rows, errors }
+      }
+      for (let r = 1; r < sh.rows.length; r++) {
+        const line = sh.rows[r] || []
+        const account = String(line[cAcc] ?? '').trim()
+        const amount = num(line[cAmt])
+        if (!account && !String(line[cAmt] ?? '').trim()) continue
+        if (!account || !(amount > 0)) {
+          errors.push(`第 ${r + 1} 行：账号「${account || '空'}」彩金「${line[cAmt] ?? ''}」不对，已跳过`)
+          continue
+        }
+        rows.push({ line: r + 1, userId: cId >= 0 ? String(line[cId] ?? '').trim() : '', account, amount })
+      }
+      return { name: sh.name, rows, errors: errors.slice(0, 50) }
+    })
+    return { ok: true, canceled: false, fileName: path.basename(file), sheets: out }
+  }
+
   public async pickSuperDoubleImportFile() {
     const picked = await dialog.showOpenDialog({
       title: '选择超级加倍档次表格',
@@ -3182,6 +3230,7 @@ export class Tab5Controller {
     const list: any[] = Array.isArray(input) ? input.slice(0, 5000) : []
     const records = list
       .map((r) => ({
+        source: normalizeSource(r?.source),
         tag: String(r?.tag ?? '').trim().slice(0, 50),
         account: String(r?.account ?? '').trim().slice(0, 100),
         userId: String(r?.userId ?? '').trim().slice(0, 50),

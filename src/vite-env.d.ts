@@ -41,6 +41,8 @@ import type {
 
 /** 召回赠送配送记录（存在 Tab6 数据来源库） */
 export interface RecallDistributionRecord {
+  /** 配送来源：召回 / 按充值日期 / 导入表格（旧记录没有 = 召回） */
+  source?: 'recall' | 'recharge' | 'import'
   tag: string
   account: string
   userId: string
@@ -473,6 +475,16 @@ export interface BrowserAPI {
     }) => Promise<{ ok: true; menu: string; startDate: string; endDate: string; queryMs: number; data: any } | Tab6Error>
     getTab3Reports: () => Promise<({ ok: true } & Tab6ReportHistories) | Tab6Error>
     /** 召回赠送：选超级加倍档次表格并读出来（本机） */
+    /** 导入配送：选 .xlsx，解析所有工作表的会员账号 / 彩金 / 会员ID */
+    pickGiftImport: () => Promise<
+      | {
+          ok: true
+          canceled: boolean
+          fileName: string
+          sheets: { name: string; rows: { line: number; userId: string; account: string; amount: number }[]; errors: string[] }[]
+        }
+      | { ok: false; error: string }
+    >
     pickSuperDoubleImport: () => Promise<
       | {
           ok: true

@@ -4,7 +4,15 @@ import { formatNumberWithCommas } from '../tab3/utils/formatters'
 import { buildWorksheetXml, triggerMultiSheetXlsxDownload, type ExcelCellItem } from '../tab3/utils/excelExport'
 import { useVirtualRows } from '../../composables/useVirtualRows'
 import { dateText } from './recallDistributeSettings'
-import { fetchClaims, flushPendingRecords, localRecordsToUpload, uploadLocalRecords, type RecallClaimRow } from './recallRecords'
+import {
+  RECALL_SOURCE_LABELS,
+  fetchClaims,
+  flushPendingRecords,
+  localRecordsToUpload,
+  uploadLocalRecords,
+  type RecallClaimRow,
+  type RecallSource,
+} from './recallRecords'
 
 /**
  * 召回领取：召回赠送「立即配送」记下的配送记录，对上同一个库的优惠明细和充值（都在 Tab6 的数据来源库）
@@ -24,6 +32,58 @@ const endDate = ref(dateText(today))
 const tag = ref('')
 const statusFilter = ref<'' | 'claimed' | 'unclaimed' | 'notFound'>('')
 const keyword = ref('')
+
+/** 顶部菜单：按配送来源看（召回 / 按充值日期 / 导入配送），all = 全部 */
+type SourceTab = RecallSource | 'all'
+const SOURCE_TABS: { id: SourceTab; label: string }[] = [
+  { id: 'recall', label: `🔥 ${RECALL_SOURCE_LABELS.recall}` },
+  { id: 'recharge', label: `📅 ${RECALL_SOURCE_LABELS.recharge}` },
+  { id: 'import', label: `📥 ${RECALL_SOURCE_LABELS.import}` },
+  { id: 'all', label: '全部' },
+]
+const sourceKey = () => `tab6ClaimsSource_${props.siteId}`
+const sourceTab = ref<SourceTab>(
+  (() => {
+    try {
+      const v = localStorage.getItem(sourceKey())
+      return SOURCE_TABS.some((t) => t.id === v) ? (v as SourceTab) : 'recall'
+    } catch {
+      return 'recall'
+    }
+  })()
+)
+function setSource(t: SourceTab) {
+  sourceTab.value = t
+  try {
+    localStorage.setItem(sourceKey(), t)
+  } catch {}
+}
+const rowSource = (r: ClaimRow): RecallSource => r.source || 'recall'
+/** 每个菜单的条数（只按配送日期 / 标识，不算下面的筛选） */
+const sourceCounts = computed(() => {
+  const c: Record<SourceTab, number> = { recall: 0, recharge: 0, import: 0, all: rows.value.length }
+  for (const r of rows.value) c[rowSource(r)]++
+  return c
+})
+/** 有没有超级加倍奖励 / 配送后充值 */
+const superDoubleFilter = ref<'' | 'yes' | 'no'>('')
+const rechargeFilter = ref<'' | 'yes' | 'no'>('')
+
+/** 点表头排序：再点一次换方向，第三次恢复默认（配送时间从新到旧）；没领取 / 没有的始终排最后 */
+type SortKey = 'claimTime' | 'superDouble'
+const sortKey = ref<SortKey | null>(null)
+const sortDesc = ref(true)
+function toggleSort(key: SortKey) {
+  if (sortKey.value !== key) {
+    sortKey.value = key
+    sortDesc.value = true
+  } else if (sortDesc.value) {
+    sortDesc.value = false
+  } else {
+    sortKey.value = null
+  }
+}
+const sortMark = (key: SortKey) => (sortKey.value !== key ? '↕' : sortDesc.value ? '↓' : '↑')
 
 const rows = ref<ClaimRow[]>([])
 const tags = ref<string[]>([])
@@ -100,9 +160,27 @@ const filtered = computed(() => {
   const k = keyword.value.trim().toLowerCase()
   return rows.value.filter(
     (r) =>
+      (sourceTab.value === 'all' || rowSource(r) === sourceTab.value) &&
       (!statusFilter.value || r.claimStatus === statusFilter.value) &&
+      (!superDoubleFilter.value || (r.superDoubleCount > 0) === (superDoubleFilter.value === 'yes')) &&
+      (!rechargeFilter.value || (r.rechargeCount > 0) === (rechargeFilter.value === 'yes')) &&
       (!k || r.account.toLowerCase().includes(k) || r.userId.includes(k))
   )
+})
+
+const sorted = computed(() => {
+  const key = sortKey.value
+  if (!key) return filtered.value
+  const dir = sortDesc.value ? -1 : 1
+  const has = (r: ClaimRow) => (key === 'claimTime' ? !!r.claimTime : r.superDoubleCount > 0)
+  return [...filtered.value].sort((a, b) => {
+    const ha = has(a)
+    const hb = has(b)
+    if (ha !== hb) return ha ? -1 : 1
+    if (!ha) return 0
+    if (key === 'claimTime') return a.claimTime < b.claimTime ? -dir : a.claimTime > b.claimTime ? dir : 0
+    return (a.superDoubleAmount - b.superDoubleAmount || a.superDoubleCount - b.superDoubleCount) * dir
+  })
 })
 
 const summary = computed(() => {
@@ -124,25 +202,26 @@ const summary = computed(() => {
   }
 })
 
-const { containerRef, onScroll, visibleRows, padTop, padBottom } = useVirtualRows(filtered, ROW_HEIGHT)
+const { containerRef, onScroll, visibleRows, padTop, padBottom } = useVirtualRows(sorted, ROW_HEIGHT)
 
 const statusText = (r: ClaimRow) => (r.claimStatus === 'claimed' ? '已领取' : r.claimStatus === 'unclaimed' ? '未领取' : '未找到')
 const ruleText = (r: ClaimRow) => (r.ruleId ? `${r.ruleId}${r.ruleName ? ` ${r.ruleName}` : ''}` : '-')
 const pct = (v: number) => `${(v * 100).toFixed(1)}%`
 
 function exportExcel() {
-  const list = filtered.value
+  const list = sorted.value
   if (list.length === 0) return
-  const headers = ['配送时间', '标识', '账号', '会员ID', '配送金额', '超级加倍档次', '领取状态', '领取时间', '实际领取金额', '超级加倍奖励次数', '超级加倍奖励金额', '配送后充值笔数', '配送后充值金额']
+  const headers = ['来源', '配送时间', '标识', '账号', '会员ID', '配送金额', '超级加倍档次', '领取状态', '领取时间', '实际领取金额', '超级加倍奖励次数', '超级加倍奖励金额', '配送后充值笔数', '配送后充值金额']
   const s = summary.value
   const title: ExcelCellItem[] = [
     {
-      value: `召回领取（${props.siteId}）　｜　${startDate.value} ~ ${endDate.value}${tag.value ? `　｜　标识 ${tag.value}` : ''}　｜　${s.count} 条，领取率 ${pct(s.claimRate)}，实际领取 ${formatNumberWithCommas(s.claimedAmount)}`,
+      value: `赠送领取 ${SOURCE_TABS.find((t) => t.id === sourceTab.value)?.label ?? ''}（${props.siteId}）　｜　${startDate.value} ~ ${endDate.value}${tag.value ? `　｜　标识 ${tag.value}` : ''}　｜　${s.count} 条，领取率 ${pct(s.claimRate)}，实际领取 ${formatNumberWithCommas(s.claimedAmount)}`,
       isHeader: true,
     },
   ]
   const head: ExcelCellItem[] = headers.map((h) => ({ value: h, isHeader: true }))
   const data = list.map((r) => [
+    RECALL_SOURCE_LABELS[rowSource(r)],
     r.distributeTime,
     r.tag,
     r.account,
@@ -157,21 +236,26 @@ function exportExcel() {
     r.rechargeCount,
     r.rechargeAmount,
   ])
-  const widths = [20, 18, 24, 12, 12, 36, 10, 20, 14, 12, 14, 12, 14]
+  const widths = [10, 20, 18, 24, 12, 12, 36, 10, 20, 14, 12, 14, 12, 14]
   const last = String.fromCharCode(64 + headers.length)
   const xml = buildWorksheetXml([title, head, ...data], widths, 1, [`A1:${last}1`], 22, 2)
   const d = new Date()
   const pad = (n: number) => String(n).padStart(2, '0')
   const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}`
-  triggerMultiSheetXlsxDownload([{ name: '召回领取', xml }], `召回领取_${props.siteId}_${stamp}.xlsx`)
+  triggerMultiSheetXlsxDownload([{ name: '赠送领取', xml }], `赠送领取_${props.siteId}_${stamp}.xlsx`)
 }
 </script>
 
 <template>
   <div class="claims-wrap">
+    <div class="mode-tabs">
+      <button v-for="t in SOURCE_TABS" :key="t.id" class="mode-tab" :class="{ active: sourceTab === t.id }" @click="setSource(t.id)">
+        {{ t.label }} <span class="tab-count">{{ formatNumberWithCommas(sourceCounts[t.id]) }}</span>
+      </button>
+    </div>
     <div class="panel-card">
       <div class="panel-header">
-        <span>📬 召回领取（召回赠送「立即配送」的记录，对上本机优惠明细和充值）</span>
+        <span>📬 赠送领取 · {{ SOURCE_TABS.find((t) => t.id === sourceTab)?.label }}（活动赠送「立即配送」的记录，对上本机优惠明细和充值）</span>
         <div class="header-tools">
           <button class="btn-mini" :disabled="loading || syncing" @click="query">{{ loading ? '查询中...' : '🔍 查询' }}</button>
           <button v-if="local" class="btn-mini" :disabled="loading || syncing" title="跑一轮本机 Tab5 增量同步后再查" @click="syncAndQuery">
@@ -199,6 +283,18 @@ function exportExcel() {
           <option value="claimed">已领取</option>
           <option value="unclaimed">未领取</option>
           <option value="notFound">未找到</option>
+        </select>
+        <span class="tool-label">超级加倍</span>
+        <select v-model="superDoubleFilter" class="text-input">
+          <option value="">全部</option>
+          <option value="yes">有奖励</option>
+          <option value="no">没有</option>
+        </select>
+        <span class="tool-label">配送后充值</span>
+        <select v-model="rechargeFilter" class="text-input">
+          <option value="">全部</option>
+          <option value="yes">有充值</option>
+          <option value="no">没充值</option>
         </select>
         <input v-model="keyword" class="text-input" placeholder="搜账号 / 会员ID" />
       </div>
@@ -234,9 +330,13 @@ function exportExcel() {
               <th class="text-right">配送金额</th>
               <th>超级加倍档次</th>
               <th>领取状态</th>
-              <th>领取时间</th>
+              <th class="sort-th" title="点击排序" @click="toggleSort('claimTime')">
+                领取时间 <span class="sort-mark" :class="{ active: sortKey === 'claimTime' }">{{ sortMark('claimTime') }}</span>
+              </th>
               <th class="text-right">实际领取金额</th>
-              <th class="text-right">超级加倍奖励</th>
+              <th class="text-right sort-th" title="点击排序（按奖励金额）" @click="toggleSort('superDouble')">
+                超级加倍奖励 <span class="sort-mark" :class="{ active: sortKey === 'superDouble' }">{{ sortMark('superDouble') }}</span>
+              </th>
               <th class="text-right">配送后充值</th>
             </tr>
           </thead>
@@ -277,6 +377,40 @@ function exportExcel() {
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+.mode-tabs {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mode-tab {
+  padding: 6px 16px;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  background: #ffffff;
+  color: #475569;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.mode-tab:hover {
+  border-color: #93c5fd;
+}
+
+.mode-tab.active {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #ffffff;
+}
+
+.tab-count {
+  font-size: 11px;
+  font-weight: 500;
+  opacity: 0.8;
 }
 
 .header-tools {
@@ -339,7 +473,9 @@ function exportExcel() {
 }
 
 .list-wrap {
-  max-height: 600px;
+  /* 表格自己滚动、表头固定：高度跟着窗口，不让外层页面一起滚 */
+  max-height: calc(100vh - 220px);
+  min-height: 320px;
   overflow: auto;
 }
 
@@ -354,9 +490,30 @@ function exportExcel() {
   border: none;
 }
 
-.list-wrap .data-table th {
+.list-wrap .data-table thead th {
   position: sticky;
   top: 0;
-  z-index: 1;
+  z-index: 2;
+  background: #f1f5f9;
+  /* border-collapse 下边框不跟着 sticky 走，用阴影画底线 */
+  box-shadow: inset 0 -1px 0 #cbd5e1;
+}
+
+.sort-th {
+  cursor: pointer;
+  user-select: none;
+}
+
+.sort-th:hover {
+  color: #0f172a;
+}
+
+.sort-mark {
+  color: #cbd5e1;
+  font-size: 11px;
+}
+
+.sort-mark.active {
+  color: #2563eb;
 }
 </style>

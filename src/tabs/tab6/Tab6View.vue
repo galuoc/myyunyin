@@ -30,8 +30,8 @@ const MENU_ITEMS: { id: Tab6Menu; icon: string; label: string; desc: string }[] 
   { id: 'compare', icon: '📋', label: '运营报表统计', desc: '4-Tab 运营报表、首充养客分析' },
   { id: 'channels', icon: '🔀', label: '渠道与来源分析', desc: '充值三方通道 & 注册来源转化' },
   { id: 'rewards', icon: '🎁', label: '优惠彩金结构', desc: '各优惠类型金额、领取率与占比' },
-  { id: 'recallClaims', icon: '📬', label: '召回领取', desc: '召回配送后的领取、超级加倍和回充情况' },
-  { id: 'recall', icon: '🔥', label: '召回赠送', desc: '超级加倍：筛选回归会员、分档算赠送、导出名单' },
+  { id: 'recallClaims', icon: '📬', label: '赠送领取', desc: '活动赠送配送后的领取、超级加倍和回充情况' },
+  { id: 'recall', icon: '🔥', label: '活动赠送', desc: '超级加倍：筛选会员（召回 / 某几天有充值）、分档算赠送、配送' },
 ]
 
 // ===== 连接设置 =====

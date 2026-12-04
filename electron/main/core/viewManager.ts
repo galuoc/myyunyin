@@ -1660,6 +1660,10 @@ export class ViewManager {
       const c = tab6SuperDoubleController()
       return c ? c.pickSuperDoubleImportFile() : { ok: false, error: '本机数据仓库（Tab5）未启用，无法导入' }
     })
+    ipcMain.handle('tab6:gift-import-pick', () => {
+      const c = tab6SuperDoubleController()
+      return c ? c.pickGiftImportFile() : { ok: false, error: '本机数据仓库（Tab5）未启用，无法读取表格' }
+    })
     ipcMain.handle('tab6:reward-audit-list', () => {
       const c = tab6SuperDoubleController()
       return c ? c.listPendingRewardAudits() : { ok: false, error: '本机数据仓库（Tab5）未启用', items: [], total: 0, skipped: 0 }

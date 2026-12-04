@@ -8,7 +8,13 @@ import { withTransaction } from '../transaction'
  * 用来在名单里标记送过的会员、按「时间范围 + 标识」限制重复配送，以及召回领取统计
  */
 
+/** 配送来源：召回 / 按充值日期 / 导入表格 */
+export type RecallDistributionSource = 'recall' | 'recharge' | 'import'
+export const normalizeSource = (v: any): RecallDistributionSource => (v === 'recharge' || v === 'import' ? v : 'recall')
+
 export interface RecallDistributionRecord {
+  /** 旧记录没有，按 recall */
+  source?: RecallDistributionSource
   tag: string
   account: string
   userId: string
@@ -31,6 +37,7 @@ export interface RecallDistributionStat {
 
 export interface RecallClaimRow {
   id: number
+  source: RecallDistributionSource
   tag: string
   account: string
   userId: string
@@ -77,10 +84,13 @@ export class RecallDistributionRepository {
       CREATE INDEX IF NOT EXISTS idx_recall_dist_account_ts ON recall_distributions(user_account, distribute_ts);
       CREATE INDEX IF NOT EXISTS idx_recall_dist_ts ON recall_distributions(distribute_ts);
     `)
-    // 旧表补 record_uid 列（去重用）
+    // 旧表补 record_uid 列（去重用）、source 列（配送来源）
     const cols: any[] = this.db.prepare('PRAGMA table_info(recall_distributions)').all()
     if (!cols.some((c) => c.name === 'record_uid')) {
       this.db.exec(`ALTER TABLE recall_distributions ADD COLUMN record_uid TEXT NOT NULL DEFAULT ''`)
+    }
+    if (!cols.some((c) => c.name === 'source')) {
+      this.db.exec(`ALTER TABLE recall_distributions ADD COLUMN source TEXT NOT NULL DEFAULT 'recall'`)
     }
     // 每次启动都按统一格式重算一遍 record_uid（和 recordUid() 一致，金额整数不带 .0），再去重建唯一索引
     this.db.exec(`
@@ -102,11 +112,11 @@ export class RecallDistributionRepository {
     withTransaction(this.db, () => {
       const stmt = this.db.prepare(
         `INSERT OR IGNORE INTO recall_distributions
-           (record_uid, tag, user_account, user_id, amount, rule_id, activity_id, distribute_time, distribute_ts, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           (record_uid, source, tag, user_account, user_id, amount, rule_id, activity_id, distribute_time, distribute_ts, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       for (const r of records) {
-        const res = stmt.run(recordUid(r), r.tag, r.account, r.userId, r.amount, r.ruleId, r.activityId, r.distributeTime, r.distributeTs, now)
+        const res = stmt.run(recordUid(r), normalizeSource(r.source), r.tag, r.account, r.userId, r.amount, r.ruleId, r.activityId, r.distributeTime, r.distributeTs, now)
         added += Number(res.changes ?? 0)
       }
     })
@@ -117,13 +127,14 @@ export class RecallDistributionRepository {
   public listRecords(afterId = 0): { maxId: number; records: RecallDistributionRecord[] } {
     const rows: any[] = this.db
       .prepare(
-        `SELECT id, tag, user_account, user_id, amount, rule_id, activity_id, distribute_time, distribute_ts
+        `SELECT id, source, tag, user_account, user_id, amount, rule_id, activity_id, distribute_time, distribute_ts
          FROM recall_distributions WHERE id > ? ORDER BY id`
       )
       .all(afterId)
     return {
       maxId: rows.reduce((m, r) => Math.max(m, Number(r.id)), afterId),
       records: rows.map((r) => ({
+        source: normalizeSource(r.source),
         tag: String(r.tag),
         account: String(r.user_account),
         userId: String(r.user_id),
@@ -194,7 +205,7 @@ export class RecallDistributionRepository {
     }
     const dists: any[] = this.db
       .prepare(
-        `SELECT d.id, d.tag, d.user_account, d.user_id, d.amount, d.rule_id, d.activity_id, d.distribute_time, d.distribute_ts,
+        `SELECT d.id, d.source, d.tag, d.user_account, d.user_id, d.amount, d.rule_id, d.activity_id, d.distribute_time, d.distribute_ts,
                 COALESCE(r.name, '') AS rule_name
          FROM recall_distributions d
          LEFT JOIN super_double_rules r ON CAST(r.id AS TEXT) = d.rule_id
@@ -231,6 +242,7 @@ export class RecallDistributionRepository {
     for (const d of dists) {
       result.set(Number(d.id), {
         id: Number(d.id),
+        source: normalizeSource(d.source),
         tag: String(d.tag),
         account: String(d.user_account),
         userId: String(d.user_id),

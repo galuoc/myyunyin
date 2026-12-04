@@ -87,8 +87,13 @@ export async function fetchRecordStats(input: { startTs: number; endTs: number; 
   return res.data as { stats: { account: string; count: number; lastTime: string; tags: string[] }[]; tags: string[] }
 }
 
+export type RecallSource = 'recall' | 'recharge' | 'import'
+export const RECALL_SOURCE_LABELS: Record<RecallSource, string> = { recall: '召回', recharge: '按充值日期', import: '导入配送' }
+
 export interface RecallClaimRow {
   id: number
+  /** 旧版本数据端没有，按召回 */
+  source?: RecallSource
   tag: string
   account: string
   userId: string
