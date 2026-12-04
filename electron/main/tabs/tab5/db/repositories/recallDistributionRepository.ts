@@ -162,6 +162,14 @@ export class RecallDistributionRepository {
     }))
   }
 
+  /** 整张表的条数和时间范围（排查「看不到记录」用） */
+  public overview(): { total: number; first: string; last: string } {
+    const r: any = this.db
+      .prepare('SELECT COUNT(*) AS c, MIN(distribute_time) AS f, MAX(distribute_time) AS l FROM recall_distributions')
+      .get()
+    return { total: Number(r?.c ?? 0), first: String(r?.f ?? ''), last: String(r?.l ?? '') }
+  }
+
   /** 用过的标识（最近的在前），给输入框做候选 */
   public tags(limit = 30): string[] {
     const rows: any[] = this.db

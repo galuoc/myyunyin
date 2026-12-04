@@ -111,5 +111,11 @@ export async function fetchClaims(input: { startTs: number; endTs: number; tag: 
   const res: any = await window.browserAPI.tab6.queryAnalytics({ menu: 'recall', filters: { recallClaims: input } })
   if (!res?.ok) throw new Error(res?.error || '查询失败')
   if (!res.data || !Array.isArray(res.data.rows)) throw new Error(res.data?.error || '数据来源的程序版本较旧，不支持召回领取，请先更新')
-  return res.data as { rows: RecallClaimRow[]; rewardsLatest: string; tags: string[] }
+  return res.data as {
+    rows: RecallClaimRow[]
+    rewardsLatest: string
+    tags: string[]
+    /** 库里全部配送记录的条数和时间范围（旧版本没有） */
+    overview?: { total: number; first: string; last: string }
+  }
 }

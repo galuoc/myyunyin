@@ -28,6 +28,7 @@ const keyword = ref('')
 const rows = ref<ClaimRow[]>([])
 const tags = ref<string[]>([])
 const rewardsLatest = ref('')
+const overview = ref<{ total: number; first: string; last: string } | null>(null)
 const loading = ref(false)
 const syncing = ref(false)
 const error = ref('')
@@ -42,6 +43,7 @@ async function query() {
       tag: tag.value.trim() || null,
     })
     rows.value = res.rows
+    overview.value = res.overview || null
     tags.value = res.tags
     rewardsLatest.value = res.rewardsLatest
   } catch (err: any) {
@@ -203,6 +205,9 @@ function exportExcel() {
       <div class="cond-row text-xs text-muted">
         {{ local ? '本机' : '对方电脑' }}优惠明细最新到 <b>{{ rewardsLatest || '无数据' }}</b>；在这之后领取的还看不到{{ local ? '，点「同步最新数据」更新' : '，等对方同步' }}。
         「未找到」= 优惠明细里还没有这笔配送的记录（还没同步到，或后台还没审核）。
+        <template v-if="overview">
+          现在查的库（{{ local ? '本机' : '对方电脑' }}，站点 {{ siteId }}）里共有配送记录 <b>{{ formatNumberWithCommas(overview.total) }}</b> 条<template v-if="overview.total">，{{ overview.first }} ~ {{ overview.last }}</template>。
+        </template>
       </div>
       <div v-if="error" class="cond-row text-red text-xs">⚠️ {{ error }}</div>
       <div class="summary-row">

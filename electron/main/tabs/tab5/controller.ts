@@ -3202,7 +3202,12 @@ export class Tab5Controller {
     const endTs = Number(input?.endTs)
     if (!Number.isFinite(startTs) || !Number.isFinite(endTs)) return { ok: false, error: '时间范围不对', rows: [], rewardsLatest: '', tags: [] }
     const tag = input?.tag === null || input?.tag === undefined || String(input.tag).trim() === '' ? null : String(input.tag).trim()
-    return { ok: true, ...this.db.recallDistributions.claims(startTs, endTs, tag), tags: this.db.recallDistributions.tags() }
+    return {
+      ok: true,
+      ...this.db.recallDistributions.claims(startTs, endTs, tag),
+      tags: this.db.recallDistributions.tags(),
+      overview: this.db.recallDistributions.overview(),
+    }
   }
 
   /** 召回赠送配送记录：时间范围内每个账号的配送次数（tag 为 null 不限标识），附带用过的标识 */
