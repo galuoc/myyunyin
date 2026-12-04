@@ -1,0 +1,307 @@
+import type { DatabaseSync } from 'node:sqlite'
+import { withTransaction } from '../transaction'
+
+/**
+ * 召回赠送配送记录 recall_distributions：Tab6「立即配送」每成功一批，按账号各记一行
+ * - 写在 Tab6 的数据来源库（连远程就是对方电脑的库），几台电脑看到的是同一份
+ * - record_uid 由配送时间 + 账号 + 金额 + 档次生成，重复写入会忽略（补传旧记录不会重复）
+ * 用来在名单里标记送过的会员、按「时间范围 + 标识」限制重复配送，以及召回领取统计
+ */
+
+export interface RecallDistributionRecord {
+  tag: string
+  account: string
+  userId: string
+  amount: number
+  ruleId: string
+  activityId: string
+  distributeTime: string
+  distributeTs: number
+}
+
+const recordUid = (r: { distributeTs: number; account: string; amount: number; ruleId: string }) =>
+  `${Number(r.distributeTs)}_${r.account}_${Number(r.amount)}_${r.ruleId}`
+
+export interface RecallDistributionStat {
+  account: string
+  count: number
+  lastTime: string
+  tags: string[]
+}
+
+export interface RecallClaimRow {
+  id: number
+  tag: string
+  account: string
+  userId: string
+  amount: number
+  ruleId: string
+  ruleName: string
+  activityId: string
+  distributeTime: string
+  /** 配送的彩金：已领取 / 未领取 / 本机优惠明细里还没找到 */
+  claimStatus: 'claimed' | 'unclaimed' | 'notFound'
+  claimTime: string
+  claimedAmount: number
+  /** 配送后（到这个会员下一次配送前）的超级加倍奖励 */
+  superDoubleCount: number
+  superDoubleAmount: number
+  /** 配送后（到下一次配送前）的成功充值 */
+  rechargeCount: number
+  rechargeAmount: number
+}
+
+/** 后台时间是 UTC+7 */
+const parseBackendTime = (t: string): number => {
+  const ms = Date.parse(`${String(t).trim().replace(' ', 'T')}+07:00`)
+  return Number.isFinite(ms) ? ms : 0
+}
+/** 配送和优惠记录的时间允许有几分钟误差 */
+const MATCH_TOLERANCE_MS = 5 * 60_000
+
+export class RecallDistributionRepository {
+  constructor(private readonly db: DatabaseSync) {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS recall_distributions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        tag TEXT NOT NULL DEFAULT '',
+        user_account TEXT NOT NULL DEFAULT '',
+        user_id TEXT NOT NULL DEFAULT '',
+        amount REAL NOT NULL DEFAULT 0,
+        rule_id TEXT NOT NULL DEFAULT '',
+        activity_id TEXT NOT NULL DEFAULT '',
+        distribute_time TEXT NOT NULL DEFAULT '',
+        distribute_ts INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_recall_dist_account_ts ON recall_distributions(user_account, distribute_ts);
+      CREATE INDEX IF NOT EXISTS idx_recall_dist_ts ON recall_distributions(distribute_ts);
+    `)
+    // 旧表补 record_uid 列（去重用）
+    const cols: any[] = this.db.prepare('PRAGMA table_info(recall_distributions)').all()
+    if (!cols.some((c) => c.name === 'record_uid')) {
+      this.db.exec(`ALTER TABLE recall_distributions ADD COLUMN record_uid TEXT NOT NULL DEFAULT ''`)
+    }
+    // 每次启动都按统一格式重算一遍 record_uid（和 recordUid() 一致，金额整数不带 .0），再去重建唯一索引
+    this.db.exec(`
+      DROP INDEX IF EXISTS idx_recall_dist_uid;
+      UPDATE recall_distributions
+         SET record_uid = distribute_ts || '_' || user_account || '_' ||
+             (CASE WHEN amount = CAST(amount AS INTEGER) THEN CAST(CAST(amount AS INTEGER) AS TEXT) ELSE CAST(amount AS TEXT) END) ||
+             '_' || rule_id;
+      DELETE FROM recall_distributions
+       WHERE id NOT IN (SELECT MIN(id) FROM recall_distributions GROUP BY record_uid);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_recall_dist_uid ON recall_distributions(record_uid);
+    `)
+  }
+
+  /** 写入配送记录，重复的（同 record_uid）忽略；返回新写入条数 */
+  public insertRecords(records: RecallDistributionRecord[]): number {
+    const now = Date.now()
+    let added = 0
+    withTransaction(this.db, () => {
+      const stmt = this.db.prepare(
+        `INSERT OR IGNORE INTO recall_distributions
+           (record_uid, tag, user_account, user_id, amount, rule_id, activity_id, distribute_time, distribute_ts, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      for (const r of records) {
+        const res = stmt.run(recordUid(r), r.tag, r.account, r.userId, r.amount, r.ruleId, r.activityId, r.distributeTime, r.distributeTs, now)
+        added += Number(res.changes ?? 0)
+      }
+    })
+    return added
+  }
+
+  /** 本表全部记录（id > afterId），补传到数据来源库用 */
+  public listRecords(afterId = 0): { maxId: number; records: RecallDistributionRecord[] } {
+    const rows: any[] = this.db
+      .prepare(
+        `SELECT id, tag, user_account, user_id, amount, rule_id, activity_id, distribute_time, distribute_ts
+         FROM recall_distributions WHERE id > ? ORDER BY id`
+      )
+      .all(afterId)
+    return {
+      maxId: rows.reduce((m, r) => Math.max(m, Number(r.id)), afterId),
+      records: rows.map((r) => ({
+        tag: String(r.tag),
+        account: String(r.user_account),
+        userId: String(r.user_id),
+        amount: Number(r.amount),
+        ruleId: String(r.rule_id),
+        activityId: String(r.activity_id),
+        distributeTime: String(r.distribute_time),
+        distributeTs: Number(r.distribute_ts),
+      })),
+    }
+  }
+
+  /** 时间范围内每个账号的配送次数（tag 不为 null 时只算这个标识） */
+  public stats(startTs: number, endTs: number, tag: string | null): RecallDistributionStat[] {
+    const params: any[] = [startTs, endTs]
+    let tagSql = ''
+    if (tag !== null) {
+      tagSql = 'AND tag = ?'
+      params.push(tag)
+    }
+    const rows: any[] = this.db
+      .prepare(
+        `SELECT user_account AS account, COUNT(*) AS cnt, MAX(distribute_time) AS lastTime, GROUP_CONCAT(DISTINCT tag) AS tags
+         FROM recall_distributions
+         WHERE distribute_ts >= ? AND distribute_ts <= ? ${tagSql}
+         GROUP BY user_account`
+      )
+      .all(...params)
+    return rows.map((r) => ({
+      account: String(r.account),
+      count: Number(r.cnt ?? 0),
+      lastTime: String(r.lastTime ?? ''),
+      tags: String(r.tags ?? '')
+        .split(',')
+        .filter((t) => t !== ''),
+    }))
+  }
+
+  /** 用过的标识（最近的在前），给输入框做候选 */
+  public tags(limit = 30): string[] {
+    const rows: any[] = this.db
+      .prepare(
+        `SELECT tag, MAX(distribute_ts) AS ts FROM recall_distributions WHERE tag <> '' GROUP BY tag ORDER BY ts DESC LIMIT ?`
+      )
+      .all(limit)
+    return rows.map((r) => String(r.tag))
+  }
+
+  /**
+   * 配送后的领取情况：时间范围内的配送记录（tag 为 null 不限标识），逐条对上本机同步的优惠明细和充值
+   * - 配送的彩金：同账号、活动领取 (6-0)、金额相同、配送后创建的第一条优惠记录
+   * - 超级加倍奖励 (6-52)、成功充值：归到这个会员在它之前最近的一次配送
+   */
+  public claims(startTs: number, endTs: number, tag: string | null) {
+    const params: any[] = [startTs, endTs]
+    let tagSql = ''
+    if (tag !== null) {
+      tagSql = 'AND d.tag = ?'
+      params.push(tag)
+    }
+    const dists: any[] = this.db
+      .prepare(
+        `SELECT d.id, d.tag, d.user_account, d.user_id, d.amount, d.rule_id, d.activity_id, d.distribute_time, d.distribute_ts,
+                COALESCE(r.name, '') AS rule_name
+         FROM recall_distributions d
+         LEFT JOIN super_double_rules r ON CAST(r.id AS TEXT) = d.rule_id
+         WHERE d.distribute_ts >= ? AND d.distribute_ts <= ? ${tagSql}
+         ORDER BY d.distribute_ts DESC, d.id DESC`
+      )
+      .all(...params)
+    const rewardsLatest = String((this.db.prepare('SELECT MAX(create_time) AS t FROM rewards').get() as any)?.t ?? '')
+    if (dists.length === 0) return { rows: [] as RecallClaimRow[], rewardsLatest }
+
+    const minTs = Math.min(...dists.map((d) => Number(d.distribute_ts))) - MATCH_TOLERANCE_MS
+    const accounts = new Set(dists.map((d) => String(d.user_account)))
+
+    // 每个会员的配送按时间排好，找「某时刻之前最近的一次配送」
+    const byAccount = new Map<string, any[]>()
+    for (const d of dists) {
+      const acc = String(d.user_account)
+      if (!byAccount.has(acc)) byAccount.set(acc, [])
+      byAccount.get(acc)!.push(d)
+    }
+    for (const list of byAccount.values()) list.sort((a, b) => Number(a.distribute_ts) - Number(b.distribute_ts))
+    const ownerOf = (acc: string, ts: number) => {
+      const list = byAccount.get(acc)
+      if (!list) return null
+      let hit: any = null
+      for (const d of list) {
+        if (Number(d.distribute_ts) - MATCH_TOLERANCE_MS <= ts) hit = d
+        else break
+      }
+      return hit
+    }
+
+    const result = new Map<number, RecallClaimRow>()
+    for (const d of dists) {
+      result.set(Number(d.id), {
+        id: Number(d.id),
+        tag: String(d.tag),
+        account: String(d.user_account),
+        userId: String(d.user_id),
+        amount: Number(d.amount),
+        ruleId: String(d.rule_id),
+        ruleName: String(d.rule_name),
+        activityId: String(d.activity_id),
+        distributeTime: String(d.distribute_time),
+        claimStatus: 'notFound',
+        claimTime: '',
+        claimedAmount: 0,
+        superDoubleCount: 0,
+        superDoubleAmount: 0,
+        rechargeCount: 0,
+        rechargeAmount: 0,
+      })
+    }
+
+    // 优惠明细：活动领取 6-0（配送的彩金）和超级加倍 6-52
+    const minTime = new Date(minTs + 7 * 3_600_000).toISOString().slice(0, 19).replace('T', ' ')
+    const rewards: any[] = this.db
+      .prepare(
+        `SELECT user_account, task_son_type, prize_amount, is_claimed, get_time, create_time, event_ts
+         FROM rewards
+         WHERE task_type = 6 AND task_son_type IN (0, 52) AND create_time >= ?
+         ORDER BY create_time ASC`
+      )
+      .all(minTime)
+    const usedDist = new Set<number>()
+    for (const rw of rewards) {
+      const acc = String(rw.user_account)
+      if (!accounts.has(acc)) continue
+      const ts = Number(rw.event_ts) || parseBackendTime(rw.create_time)
+      if (Number(rw.task_son_type) === 52) {
+        const owner = ownerOf(acc, ts)
+        if (!owner) continue
+        const row = result.get(Number(owner.id))!
+        row.superDoubleCount++
+        row.superDoubleAmount += Number(rw.prize_amount) || 0
+        continue
+      }
+      // 配送的彩金：金额相同、还没对上的最早一次配送
+      const amount = Number(rw.prize_amount) || 0
+      const cand = (byAccount.get(acc) || []).find(
+        (d) => !usedDist.has(Number(d.id)) && Math.abs(Number(d.amount) - amount) < 0.01 && Number(d.distribute_ts) - MATCH_TOLERANCE_MS <= ts
+      )
+      if (!cand) continue
+      usedDist.add(Number(cand.id))
+      const row = result.get(Number(cand.id))!
+      const claimed = Number(rw.is_claimed) === 1
+      row.claimStatus = claimed ? 'claimed' : 'unclaimed'
+      row.claimTime = claimed ? String(rw.get_time || '') : ''
+      row.claimedAmount = claimed ? amount : 0
+    }
+
+    // 配送后的成功充值
+    const recharges: any[] = this.db
+      .prepare(
+        `SELECT user_account, actual_money, COALESCE(NULLIF(complete_ts, 0), create_ts) AS ts
+         FROM recharges
+         WHERE is_success = 1 AND COALESCE(NULLIF(complete_ts, 0), create_ts) >= ?`
+      )
+      .all(minTs)
+    for (const rc of recharges) {
+      const acc = String(rc.user_account)
+      if (!accounts.has(acc)) continue
+      const owner = ownerOf(acc, Number(rc.ts) + MATCH_TOLERANCE_MS)
+      if (!owner || Number(rc.ts) < Number(owner.distribute_ts)) continue
+      const row = result.get(Number(owner.id))!
+      row.rechargeCount++
+      row.rechargeAmount += Number(rc.actual_money) || 0
+    }
+
+    const rows = dists.map((d) => {
+      const r = result.get(Number(d.id))!
+      r.superDoubleAmount = Number(r.superDoubleAmount.toFixed(2))
+      r.rechargeAmount = Number(r.rechargeAmount.toFixed(2))
+      return r
+    })
+    return { rows, rewardsLatest }
+  }
+}

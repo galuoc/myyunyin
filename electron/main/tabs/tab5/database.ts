@@ -14,6 +14,7 @@ import { MaintenanceRepository } from './db/repositories/maintenanceRepository'
 import { FirstDepositPatronSnapshotRepository } from './db/repositories/firstDepositPatronSnapshotRepository'
 import { ChannelStatsRepository } from './db/repositories/channelStatsRepository'
 import { SuperDoubleRuleRepository } from './db/repositories/superDoubleRuleRepository'
+import { RecallDistributionRepository } from './db/repositories/recallDistributionRepository'
 import { OverviewAnalytics } from './db/analytics/overviewAnalytics'
 import { ChannelAnalytics } from './db/analytics/channelAnalytics'
 import { RecallAnalytics } from './db/analytics/recallAnalytics'
@@ -55,6 +56,7 @@ export class Tab5Database {
   public readonly channelStats: ChannelStatsRepository
   /** 超级加倍档次（召回赠送选档次用，按需同步） */
   public readonly superDoubleRules: SuperDoubleRuleRepository
+  public readonly recallDistributions: RecallDistributionRepository
 
   /** 概览与每日趋势 */
   public readonly overview: OverviewAnalytics
@@ -86,6 +88,7 @@ export class Tab5Database {
     this.patronSnapshots = new FirstDepositPatronSnapshotRepository(this.db)
     this.channelStats = new ChannelStatsRepository(this.db)
     this.superDoubleRules = new SuperDoubleRuleRepository(this.db)
+    this.recallDistributions = new RecallDistributionRepository(this.db)
 
     this.overview = new OverviewAnalytics(this.db)
     this.channels = new ChannelAnalytics(this.db)

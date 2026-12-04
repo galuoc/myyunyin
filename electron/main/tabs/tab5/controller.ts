@@ -1331,6 +1331,8 @@ export class Tab5Controller {
     pathnameAndSearch: string
     method: 'GET' | 'POST'
     body?: any
+    /** 只在窗口 1 页面里请求，失败不改用 Cookie 重发（发钱类写操作用，避免重复提交） */
+    noFallback?: boolean
   }): Promise<any> {
     const allowedOrigin = this.siteProfile.allowedOrigin
     const view = this.tab1ViewGetter()
@@ -1374,9 +1376,16 @@ export class Tab5Controller {
         if (res && typeof res === 'object') {
           return res
         }
-      } catch {
+        if (options.noFallback) throw new Error('后台没有返回 JSON')
+      } catch (err: any) {
         // fallback to session cookie fetch
+        if (options.noFallback) {
+          throw new Error(`请求结果未知（${err?.message || err}），请到后台核对是否已经生效，不要直接重试`)
+        }
       }
+    }
+    if (options.noFallback) {
+      throw new Error(`请先把窗口 1 切到 ${this.siteProfile.id} 后台页面并登录（没有发出请求）`)
     }
 
     const ses = session.fromPartition(PARTITION_NAME)
@@ -3045,6 +3054,166 @@ export class Tab5Controller {
     }
   }
 
+  /**
+   * 召回赠送「立即配送」：调用后台活动配送 /activity/distribute，给一批账号配送同一金额 + 同一超级加倍档次。
+   * 只走窗口 1 页面请求、不自动重试，避免重复发钱
+   */
+  public async distributeActivity(input: any) {
+    const activityId = String(input?.activityId ?? '').trim()
+    // users: [{ account, userId }]，同一账号只留一个
+    const userMap = new Map<string, string>()
+    for (const u of Array.isArray(input?.users) ? input.users : []) {
+      const account = String(u?.account ?? '').trim()
+      if (account && !userMap.has(account)) userMap.set(account, String(u?.userId ?? '').trim())
+    }
+    const accounts = Array.from(userMap.keys())
+    const tag = String(input?.tag ?? '').trim().slice(0, 50)
+    const amount = Number(input?.amount)
+    const playCodeMul = Number(input?.playCodeMul)
+    const playCodeLimit = Number(input?.playCodeLimit ?? 0)
+    const ruleId = String(input?.superDoubleRuleId ?? '').trim()
+    if (!/^\d+$/.test(activityId)) return { ok: false, message: '活动 ID 要是数字' }
+    if (accounts.length === 0 || accounts.length > 200) return { ok: false, message: '账号数量不对（1~200 个）' }
+    if (accounts.some((a) => /[,，\s]/.test(a))) return { ok: false, message: '账号里不能有逗号或空格' }
+    if (!(amount > 0)) return { ok: false, message: '配送金额要大于 0' }
+    if (!(playCodeMul >= 0)) return { ok: false, message: '打码倍数不对' }
+    if (!(playCodeLimit >= 0)) return { ok: false, message: '打码限制不对' }
+    if (ruleId && !/^\d+$/.test(ruleId)) return { ok: false, message: '超级加倍档次 ID 要是数字' }
+    const d = new Date()
+    const pad = (n: number) => String(n).padStart(2, '0')
+    const distributeTime = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+    const body = {
+      activityId,
+      distributeType: '0',
+      userType: '0',
+      userTypeContent: accounts.join(','),
+      amount: String(amount),
+      distributeTime,
+      playCodeMul: String(playCodeMul),
+      superDoubleEnabled: ruleId ? '1' : '0',
+      superDoubleRuleId: ruleId,
+      playCodeLimit: String(playCodeLimit),
+      platforms: [],
+      frontRemark: String(input?.frontRemark ?? ''),
+      backendRemark: String(input?.backendRemark ?? ''),
+    }
+    const label = `活动 ${activityId} 配送 ${accounts.length} 人 × ${amount}${ruleId ? `（超级加倍 ${ruleId}）` : ''}`
+    try {
+      const resp = await this.requestTab1Json({ pathnameAndSearch: '/activity/distribute', method: 'POST', body, noFallback: true })
+      const ok = !!resp && (resp.code === 200 || resp.code === 0)
+      const message = String(resp?.msg ?? resp?.message ?? (resp ? `code ${resp.code}` : '后台没有返回'))
+      this.pushLog(ok, `${label}${tag ? `［${tag}］` : ''} ${ok ? '成功' : `失败：${message}`}`)
+      // 配送记录由 Tab6 写到它的数据来源库（可能是远程），这里不写
+      return { ok, code: resp?.code ?? null, message, distributeTime, distributeTs: d.getTime() }
+    } catch (err: any) {
+      const message = err?.message || String(err)
+      this.pushLog(false, `${label} 失败：${message}`)
+      return { ok: false, message, distributeTime }
+    }
+  }
+
+  /**
+   * 召回赠送配送后的审核：拉后台「奖励审核」里待审核（auditStatus=1）的全部记录，只读
+   * 字段名按常见写法取（id / activityId / userAccount / amount），取不到活动 ID 的记录不返回
+   */
+  public async listPendingRewardAudits() {
+    const pick = (o: any, keys: string[]) => {
+      for (const k of keys) if (o?.[k] !== undefined && o?.[k] !== null && o?.[k] !== '') return o[k]
+      return undefined
+    }
+    const limit = 100
+    const items: { id: string; activityId: string; activityName: string; account: string; amount: number; createTime: string }[] = []
+    let total = 0
+    for (let page = 0; page < 100; page++) {
+      const resp = await this.requestTab1Json({
+        pathnameAndSearch: `/rewardRecordAudit/list?offset=${page * limit}&limit=${limit}&startTime=&endTime=&timeSearchType=3&searchType=2&searchValue=&auditStatus=1&_=${Date.now()}`,
+        method: 'GET',
+      })
+      if (!resp || resp.code !== 200) return { ok: false, error: resp?.msg || '审核列表接口请求失败，请确认窗口 1 已登录', items: [], total: 0, skipped: 0 }
+      const data = resp.data
+      const list: any[] = Array.isArray(data) ? data : data?.list || data?.result || data?.rows || data?.records || []
+      total = Number(data?.total ?? data?.totalCount ?? total)
+      for (const r of list) {
+        items.push({
+          id: String(pick(r, ['id']) ?? ''),
+          activityId: String(pick(r, ['activityId', 'activity_id', 'activityID']) ?? ''),
+          activityName: String(pick(r, ['activityName', 'activityTitle', 'name']) ?? ''),
+          account: String(pick(r, ['userAccount', 'account', 'userName', 'username', 'loginName']) ?? ''),
+          amount: Number(pick(r, ['amount', 'rewardAmount', 'prizeAmount', 'money', 'bonusAmount']) ?? 0),
+          createTime: String(pick(r, ['createTime', 'createdTime', 'distributeTime', 'createTimeStr']) ?? ''),
+        })
+      }
+      if (list.length < limit) break
+    }
+    const valid = items.filter((x) => x.id && x.activityId)
+    return { ok: true, items: valid, total: total || items.length, skipped: items.length - valid.length }
+  }
+
+  /** 奖励批量审核通过（/rewardRecordAudit/batchAuditByIds，auditStatus=2）；只走窗口 1 页面、不自动重试 */
+  public async batchApproveRewardAudits(input: any) {
+    const ids: string[] = Array.isArray(input?.ids) ? Array.from(new Set(input.ids.map((x: any) => String(x ?? '').trim()))) : []
+    if (ids.length === 0 || ids.length > 200) return { ok: false, message: '审核记录数量不对（1~200 条）' }
+    if (ids.some((id) => !/^\d+$/.test(id))) return { ok: false, message: '审核记录 ID 不对' }
+    try {
+      const resp = await this.requestTab1Json({
+        pathnameAndSearch: '/rewardRecordAudit/batchAuditByIds',
+        method: 'POST',
+        body: { auditStatus: 2, auditRemark: String(input?.remark ?? ''), getMethod: '2', idList: ids },
+        noFallback: true,
+      })
+      const ok = !!resp && (resp.code === 200 || resp.code === 0)
+      const message = String(resp?.msg ?? resp?.message ?? (resp ? `code ${resp.code}` : '后台没有返回'))
+      this.pushLog(ok, `奖励批量审核通过 ${ids.length} 条 ${ok ? '成功' : `失败：${message}`}`)
+      return { ok, message }
+    } catch (err: any) {
+      const message = err?.message || String(err)
+      this.pushLog(false, `奖励批量审核通过 ${ids.length} 条失败：${message}`)
+      return { ok: false, message }
+    }
+  }
+
+  /** 写入召回配送记录（重复的忽略）；字段逐个校验，只接受配送记录这一种数据 */
+  private insertRecallRecords(input: any) {
+    const list: any[] = Array.isArray(input) ? input.slice(0, 5000) : []
+    const records = list
+      .map((r) => ({
+        tag: String(r?.tag ?? '').trim().slice(0, 50),
+        account: String(r?.account ?? '').trim().slice(0, 100),
+        userId: String(r?.userId ?? '').trim().slice(0, 50),
+        amount: Number(r?.amount),
+        ruleId: String(r?.ruleId ?? '').trim().slice(0, 20),
+        activityId: String(r?.activityId ?? '').trim().slice(0, 20),
+        distributeTime: String(r?.distributeTime ?? '').trim().slice(0, 30),
+        distributeTs: Number(r?.distributeTs),
+      }))
+      .filter((r) => r.account && Number.isFinite(r.amount) && r.amount > 0 && Number.isFinite(r.distributeTs) && r.distributeTs > 0)
+    const added = this.db.recallDistributions.insertRecords(records)
+    return { ok: true, received: list.length, valid: records.length, added }
+  }
+
+  /** 本机库里的召回配送记录（id > afterId），补传到远程数据来源库用 */
+  public getLocalRecallRecords(afterId: number) {
+    return { ok: true, ...this.db.recallDistributions.listRecords(Number(afterId) || 0) }
+  }
+
+  /** 召回领取：时间范围内的配送记录对上本机优惠明细 / 充值，看领取和回充情况 */
+  public getRecallClaims(input: any) {
+    const startTs = Number(input?.startTs)
+    const endTs = Number(input?.endTs)
+    if (!Number.isFinite(startTs) || !Number.isFinite(endTs)) return { ok: false, error: '时间范围不对', rows: [], rewardsLatest: '', tags: [] }
+    const tag = input?.tag === null || input?.tag === undefined || String(input.tag).trim() === '' ? null : String(input.tag).trim()
+    return { ok: true, ...this.db.recallDistributions.claims(startTs, endTs, tag), tags: this.db.recallDistributions.tags() }
+  }
+
+  /** 召回赠送配送记录：时间范围内每个账号的配送次数（tag 为 null 不限标识），附带用过的标识 */
+  public getRecallDistributionStats(input: any) {
+    const startTs = Number(input?.startTs)
+    const endTs = Number(input?.endTs)
+    if (!Number.isFinite(startTs) || !Number.isFinite(endTs)) return { ok: false, error: '时间范围不对', stats: [], tags: [] }
+    const tag = input?.tag === null || input?.tag === undefined ? null : String(input.tag).trim()
+    return { ok: true, stats: this.db.recallDistributions.stats(startTs, endTs, tag), tags: this.db.recallDistributions.tags() }
+  }
+
   /** 拉取一天的渠道统计并写入渠道留存 / 转化两张表，返回写入行数 */
   private async syncChannelStatsDay(day: string): Promise<number> {
     const rows: any[] = []
@@ -3251,12 +3420,17 @@ export class Tab5Controller {
           ? this.db.report.getNewUserGiftCohortUsers(startDate)
           : this.db.report.getFourTabLocalSummary(startDate, endDate)
         break
-      case 'recall':
-        // 召回赠送：superDoubleRules = 取超级加倍档次（打开页面时按需同步后台），否则筛会员
-        data = input.filters?.superDoubleRules
-          ? await this.getSuperDoubleRules(!!input.filters?.forceSync)
-          : this.db.recall.getRecallCandidates(input.filters || {})
+      case 'recall': {
+        // 召回赠送：superDoubleRules = 取超级加倍档次（打开页面时按需同步后台）；
+        // recallRecords* / recallClaims = 配送记录（存在这个库，几台电脑共用）；否则筛会员
+        const f = input.filters || {}
+        if (f.superDoubleRules) data = await this.getSuperDoubleRules(!!f.forceSync)
+        else if (f.recallRecordsInsert) data = this.insertRecallRecords(f.recallRecordsInsert)
+        else if (f.recallRecordsStats) data = this.getRecallDistributionStats(f.recallRecordsStats)
+        else if (f.recallClaims) data = this.getRecallClaims(f.recallClaims)
+        else data = this.db.recall.getRecallCandidates(f)
         break
+      }
       case 'sql':
         data = { schema: this.db.sql.getSchemaInfo() }
         break

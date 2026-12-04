@@ -39,6 +39,18 @@ import type {
   Tab5WarehouseState,
 } from './types/browser'
 
+/** 召回赠送配送记录（存在 Tab6 数据来源库） */
+export interface RecallDistributionRecord {
+  tag: string
+  account: string
+  userId: string
+  amount: number
+  ruleId: string
+  activityId: string
+  distributeTime: string
+  distributeTs: number
+}
+
 export interface BrowserAPI {
   getNavState: () => Promise<NavState>
   getSite: () => Promise<{ siteId: Tab1SiteId; profile: Tab1SiteProfile }>
@@ -479,6 +491,33 @@ export interface BrowserAPI {
       validDays: number
       rechargeMethodIds: number[]
     }) => Promise<{ ok: boolean; code?: number | null; message: string }>
+    /** 召回赠送：后台活动配送（一批账号同一金额 + 同一超级加倍档次；本机窗口 1 登录态，不自动重试） */
+    recallDistribute: (input: {
+      activityId: string
+      tag: string
+      users: { account: string; userId: string }[]
+      amount: number
+      playCodeMul: number
+      playCodeLimit: number
+      superDoubleRuleId: string
+      frontRemark: string
+      backendRemark: string
+    }) => Promise<{ ok: boolean; code?: number | null; message: string; distributeTime?: string; distributeTs?: number }>
+    /** 召回领取：先跑一轮本机 Tab5 增量同步 */
+    recallClaimsSync: () => Promise<{ ok: boolean; error?: string }>
+    /** 后台奖励审核：全部待审核记录（本机窗口 1） */
+    rewardAuditList: () => Promise<{
+      ok: boolean
+      error?: string
+      items: { id: string; activityId: string; activityName: string; account: string; amount: number; createTime: string }[]
+      total: number
+      /** 取不到 ID / 活动 ID 的记录数（没返回） */
+      skipped: number
+    }>
+    /** 后台奖励审核：批量审核通过（每次最多 200 条，不自动重试） */
+    rewardAuditApprove: (input: { ids: string[]; remark?: string }) => Promise<{ ok: boolean; message: string }>
+    /** 召回赠送：本机库里的配送记录（id > afterId），连远程时补传到对方库 */
+    recallLocalRecords: (afterId: number) => Promise<{ ok: boolean; maxId: number; records: RecallDistributionRecord[] }>
     /** 本机 Tab3 里报表一人工填写的列（窗口 6 当前站点，按日期），不回写对方电脑 */
     getManualFields: () => Promise<Record<string, { adCost?: number | null; otherTrafficCost?: number | null; withdrawFee?: number | null }>>
     /** 写进本机 Tab3，字段传 null 表示清空 */

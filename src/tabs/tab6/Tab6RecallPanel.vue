@@ -4,6 +4,9 @@ import { formatNumberWithCommas } from '../tab3/utils/formatters'
 import { buildWorksheetXml, triggerMultiSheetXlsxDownload, type ExcelCellItem } from '../tab3/utils/excelExport'
 import { useVirtualRows } from '../../composables/useVirtualRows'
 import Tab6SuperDoubleImport from './Tab6SuperDoubleImport.vue'
+import Tab6RecallDistribute from './Tab6RecallDistribute.vue'
+import { rangeToTs, useRecallDistributeSettings } from './recallDistributeSettings'
+import { fetchRecordStats, flushPendingRecords } from './recallRecords'
 
 /**
  * 召回赠送（超级加倍）：① 按「距今未充值 / 未登录天数、累计充值」筛出首充过的老会员
@@ -298,6 +301,7 @@ async function loadRules(force = false) {
 }
 
 const showImport = ref(false)
+const showDistribute = ref(false)
 const ruleNameList = computed(() => rules.value.map((r) => r.name))
 
 const ruleById = computed(() => new Map(rules.value.map((r) => [String(r.id), r])))
@@ -575,6 +579,45 @@ const computedRows = computed(() => {
   }
   return out
 })
+
+// ===== 配送记录（本机 Tab5）：名单「已送」标记 + 配送弹窗判断送过的 =====
+const distSettings = useRecallDistributeSettings(props.siteId)
+const sentStats = ref(new Map<string, { count: number; lastTime: string; tags: string[] }>())
+const usedTags = ref<string[]>([])
+const statsError = ref('')
+async function loadSentStats() {
+  const s = distSettings.value
+  try {
+    const res = await fetchRecordStats({
+      ...rangeToTs(s),
+      tag: s.onlyThisTag && String(s.tag).trim() ? String(s.tag).trim() : null,
+    })
+    sentStats.value = new Map(res.stats.map((x) => [x.account, x]))
+    usedTags.value = res.tags
+    statsError.value = ''
+  } catch (err: any) {
+    statsError.value = err?.message || String(err)
+  }
+}
+// 先补写之前没写进数据库的配送记录，再读
+void flushPendingRecords(props.siteId).finally(() => loadSentStats())
+const sentHeadTitle = computed(() => {
+  const s = distSettings.value
+  return `${s.rangeStart || '不限'} ~ ${s.rangeEnd || '不限'} 内配送过的次数${s.onlyThisTag && s.tag ? `（只算标识「${s.tag}」）` : '（所有标识）'}，在「立即配送」弹窗里改`
+})
+const sentText = (account: string) => {
+  const x = sentStats.value.get(account)
+  return x ? `${x.count} 次` : ''
+}
+const sentTitle = (account: string) => {
+  const x = sentStats.value.get(account)
+  return x ? `最近 ${x.lastTime}；标识：${x.tags.join('、') || '-'}` : ''
+}
+
+/** 立即配送用：名单每一条的账号、金额、档次 */
+const distributeRows = computed(() =>
+  computedRows.value.map((r) => ({ rowKey: r.rowKey, userId: r.userId, account: r.account, amount: r.bonus, ruleId: r.ruleId }))
+)
 
 /** 名单里的会员人数（去重） */
 const userCount = computed(() => new Set(computedRows.value.map((r) => r.userId)).size)
@@ -879,6 +922,18 @@ function exportExcel() {
       @close="showImport = false"
     />
 
+    <Tab6RecallDistribute
+      v-if="showDistribute"
+      :site-id="siteId"
+      :rows="distributeRows"
+      :rule-name="ruleName"
+      :sent-stats="sentStats"
+      :used-tags="usedTags"
+      :stats-error="statsError"
+      :reload-stats="loadSentStats"
+      @close="showDistribute = false"
+    />
+
     <!-- 档位弹窗 -->
     <div v-if="showTierDialog" class="modal-mask" @click.self="closeTierDialog">
       <div class="modal-panel">
@@ -1003,6 +1058,7 @@ function exportExcel() {
           <button class="btn-mini" :disabled="computedRows.length === 0" @click="copyColumn('userId')">复制会员ID</button>
           <button class="btn-mini" :disabled="computedRows.length === 0" @click="copyColumn('account')">复制账号</button>
           <button class="btn-mini" :disabled="computedRows.length === 0" @click="exportExcel">📥 导出名单</button>
+          <button class="btn-mini btn-primary" :disabled="computedRows.length === 0" @click="showDistribute = true">🚀 立即配送</button>
         </div>
       </div>
       <div ref="listRef" class="table-wrap list-wrap" @scroll="onListScroll">
@@ -1030,19 +1086,20 @@ function exportExcel() {
               <th>档次名称</th>
               <th class="text-right">档次占比</th>
               <th class="text-right">赠送金额</th>
+              <th class="text-right" :title="sentHeadTitle">已送</th>
             </tr>
           </thead>
           <tbody>
             <tr v-if="isLoading">
-              <td colspan="21" class="empty-cell">查询中...</td>
+              <td colspan="22" class="empty-cell">查询中...</td>
             </tr>
             <tr v-else-if="computedRows.length === 0">
-              <td colspan="21" class="empty-cell">
+              <td colspan="22" class="empty-cell">
                 {{ rows.length > 0 ? '没有会员命中赠送档位，请检查方案' : '没有符合条件的会员' }}
               </td>
             </tr>
             <template v-else>
-              <tr v-if="padTop > 0" class="pad-row" :style="{ height: `${padTop}px` }"><td colspan="21"></td></tr>
+              <tr v-if="padTop > 0" class="pad-row" :style="{ height: `${padTop}px` }"><td colspan="22"></td></tr>
               <tr v-for="{ row: r, index: i } in visibleRows" :key="r.rowKey" :style="{ height: `${LIST_ROW_HEIGHT}px` }">
                 <td class="mono">{{ i + 1 }}</td>
                 <td class="mono">{{ r.userId }}</td>
@@ -1074,8 +1131,11 @@ function exportExcel() {
                 <td :title="r.ruleId ? ruleTitleById(r.ruleId) : ''">{{ ruleName(r.ruleId) || (r.ruleMiss ? '（没有档次在占比范围内，留空）' : '-') }}</td>
                 <td class="text-right mono" :title="ratiosText(r.ruleRatios)">{{ ratiosText(r.ruleRatios) || '-' }}</td>
                 <td class="text-right mono font-bold text-emerald">{{ formatNumberWithCommas(r.bonus) }}</td>
+                <td class="text-right" :title="sentTitle(r.account)">
+                  <span v-if="sentText(r.account)" class="sent-badge">✔ {{ sentText(r.account) }}</span>
+                </td>
               </tr>
-              <tr v-if="padBottom > 0" class="pad-row" :style="{ height: `${padBottom}px` }"><td colspan="21"></td></tr>
+              <tr v-if="padBottom > 0" class="pad-row" :style="{ height: `${padBottom}px` }"><td colspan="22"></td></tr>
             </template>
           </tbody>
         </table>
@@ -1329,6 +1389,16 @@ function exportExcel() {
   align-items: center;
   gap: 12px;
   padding: 10px 16px;
+}
+
+.sent-badge {
+  display: inline-block;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: #dcfce7;
+  color: #15803d;
+  font-size: 11.5px;
+  line-height: 18px;
 }
 
 .list-wrap {

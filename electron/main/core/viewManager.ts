@@ -1659,6 +1659,30 @@ export class ViewManager {
       const c = tab6SuperDoubleController()
       return c ? c.pickSuperDoubleImportFile() : { ok: false, error: '本机数据仓库（Tab5）未启用，无法导入' }
     })
+    ipcMain.handle('tab6:reward-audit-list', () => {
+      const c = tab6SuperDoubleController()
+      return c ? c.listPendingRewardAudits() : { ok: false, error: '本机数据仓库（Tab5）未启用', items: [], total: 0, skipped: 0 }
+    })
+    ipcMain.handle('tab6:reward-audit-approve', (_, input: any) => {
+      const c = tab6SuperDoubleController()
+      return c ? c.batchApproveRewardAudits(input || {}) : { ok: false, message: '本机数据仓库（Tab5）未启用' }
+    })
+    // 召回领取用的是本机库：先跑一轮本机 Tab5 增量同步（优惠明细、充值等），完成后再查
+    ipcMain.handle('tab6:recall-claims-sync', async () => {
+      const c = tab6SuperDoubleController()
+      if (!c) return { ok: false, error: '本机数据仓库（Tab5）未启用' }
+      await c.runSyncCycle('manual')
+      return { ok: true }
+    })
+    // 本机库里的召回配送记录：连远程时补传到对方库用
+    ipcMain.handle('tab6:recall-local-records', (_, afterId: number) => {
+      const c = tab6SuperDoubleController()
+      return c ? c.getLocalRecallRecords(afterId) : { ok: false, maxId: 0, records: [] }
+    })
+    ipcMain.handle('tab6:recall-distribute', (_, input: any) => {
+      const c = tab6SuperDoubleController()
+      return c ? c.distributeActivity(input || {}) : { ok: false, message: '本机数据仓库（Tab5）未启用，无法配送' }
+    })
     ipcMain.handle('tab6:super-double-create', (_, input: any) => {
       const c = tab6SuperDoubleController()
       return c ? c.createSuperDoubleRule(input || {}) : { ok: false, message: '本机数据仓库（Tab5）未启用，无法导入' }
