@@ -3258,7 +3258,7 @@ export class Tab5Controller {
     const tag = input?.tag === null || input?.tag === undefined || String(input.tag).trim() === '' ? null : String(input.tag).trim()
     return {
       ok: true,
-      ...this.db.recallDistributions.claims(startTs, endTs, tag),
+      ...this.db.recallDistributions.claims(startTs, endTs, tag, Number(input?.windowDays) || 7),
       tags: this.db.recallDistributions.tags(),
       overview: this.db.recallDistributions.overview(),
     }

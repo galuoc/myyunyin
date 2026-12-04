@@ -1,0 +1,122 @@
+.chart {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+}
+
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  margin-bottom: 4px;
+  font-size: 12px;
+  color: #475569;
+}
+
+.legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+}
+
+.swatch.line {
+  height: 3px;
+  width: 14px;
+  border-radius: 2px;
+}
+
+.plot {
+  position: relative;
+}
+
+svg {
+  display: block;
+  overflow: visible;
+}
+
+.grid line {
+  stroke: #e2e8f0;
+  stroke-width: 1;
+}
+
+.grid line.base {
+  stroke: #94a3b8;
+}
+
+.grid text,
+.xaxis text {
+  fill: #64748b;
+  font-size: 11px;
+}
+
+.val {
+  fill: #334155;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.end-label {
+  fill: #334155;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.dot {
+  stroke: #ffffff;
+  stroke-width: 2;
+}
+
+.crosshair {
+  stroke: #94a3b8;
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+}
+
+.hover-band {
+  fill: #f1f5f9;
+}
+
+.hit {
+  fill: transparent;
+  cursor: default;
+}
+
+.tip {
+  position: absolute;
+  transform: translateX(-50%);
+  min-width: 150px;
+  padding: 8px 10px;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #ffffff;
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.12);
+  font-size: 12px;
+  color: #334155;
+  pointer-events: none;
+  z-index: 5;
+}
+
+.tip-title {
+  margin-bottom: 4px;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.tip-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tip-row b {
+  margin-left: auto;
+  color: #0f172a;
+  font-variant-numeric: tabular-nums;
+}

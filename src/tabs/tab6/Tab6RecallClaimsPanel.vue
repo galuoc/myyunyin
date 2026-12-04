@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { formatNumberWithCommas } from '../tab3/utils/formatters'
 import { buildWorksheetXml, triggerMultiSheetXlsxDownload, type ExcelCellItem } from '../tab3/utils/excelExport'
 import { useVirtualRows } from '../../composables/useVirtualRows'
+import Tab6GiftReport from './Tab6GiftReport.vue'
 import { dateText } from './recallDistributeSettings'
 import {
   RECALL_SOURCE_LABELS,
@@ -53,6 +54,7 @@ const sourceTab = ref<SourceTab>(
   })()
 )
 function setSource(t: SourceTab) {
+  view.value = 'list'
   sourceTab.value = t
   try {
     localStorage.setItem(sourceKey(), t)
@@ -90,6 +92,12 @@ const tags = ref<string[]>([])
 const rewardsLatest = ref('')
 const overview = ref<{ total: number; first: string; last: string } | null>(null)
 const loading = ref(false)
+
+/** list = 领取明细（按来源菜单）；report = 数据报表 */
+const view = ref<'list' | 'report'>('list')
+/** 数据报表：配送前后各看几天的充值 */
+const windowDays = ref(7)
+watch(windowDays, () => query())
 const syncing = ref(false)
 const error = ref('')
 
@@ -101,6 +109,7 @@ async function query() {
       startTs: new Date(`${startDate.value || '1970-01-01'}T00:00:00`).getTime(),
       endTs: new Date(`${endDate.value || '2999-12-31'}T23:59:59.999`).getTime(),
       tag: tag.value.trim() || null,
+      windowDays: windowDays.value,
     })
     rows.value = res.rows
     overview.value = res.overview || null
@@ -249,13 +258,21 @@ function exportExcel() {
 <template>
   <div class="claims-wrap">
     <div class="mode-tabs">
-      <button v-for="t in SOURCE_TABS" :key="t.id" class="mode-tab" :class="{ active: sourceTab === t.id }" @click="setSource(t.id)">
+      <button
+        v-for="t in SOURCE_TABS"
+        :key="t.id"
+        class="mode-tab"
+        :class="{ active: view === 'list' && sourceTab === t.id }"
+        @click="setSource(t.id)"
+      >
         {{ t.label }} <span class="tab-count">{{ formatNumberWithCommas(sourceCounts[t.id]) }}</span>
       </button>
+      <button class="mode-tab" :class="{ active: view === 'report' }" @click="view = 'report'">📊 数据报表</button>
     </div>
     <div class="panel-card">
       <div class="panel-header">
-        <span>📬 赠送领取 · {{ SOURCE_TABS.find((t) => t.id === sourceTab)?.label }}（活动赠送「立即配送」的记录，对上本机优惠明细和充值）</span>
+        <span v-if="view === 'report'">📬 赠送领取 · 📊 数据报表（先选配送日期和标识，报表按这些配送记录算）</span>
+        <span v-else>📬 赠送领取 · {{ SOURCE_TABS.find((t) => t.id === sourceTab)?.label }}（活动赠送「立即配送」的记录，对上本机优惠明细和充值）</span>
         <div class="header-tools">
           <button class="btn-mini" :disabled="loading || syncing" @click="query">{{ loading ? '查询中...' : '🔍 查询' }}</button>
           <button v-if="local" class="btn-mini" :disabled="loading || syncing" title="跑一轮本机 Tab5 增量同步后再查" @click="syncAndQuery">
@@ -264,7 +281,7 @@ function exportExcel() {
           <button v-if="!local && localToUpload > 0" class="btn-mini" :disabled="uploading" @click="uploadLocal">
             {{ uploading ? '补传中...' : `⬆️ 补传本机旧配送记录（${localToUpload}）` }}
           </button>
-          <button class="btn-mini" :disabled="filtered.length === 0" @click="exportExcel">📥 导出</button>
+          <button v-if="view === 'list'" class="btn-mini" :disabled="filtered.length === 0" @click="exportExcel">📥 导出</button>
         </div>
       </div>
       <div class="cond-row">
@@ -277,6 +294,7 @@ function exportExcel() {
         <datalist id="recall-claim-tags">
           <option v-for="t in tags" :key="t" :value="t" />
         </datalist>
+        <template v-if="view === 'list'">
         <span class="tool-label">领取状态</span>
         <select v-model="statusFilter" class="text-input">
           <option value="">全部</option>
@@ -297,6 +315,7 @@ function exportExcel() {
           <option value="no">没充值</option>
         </select>
         <input v-model="keyword" class="text-input" placeholder="搜账号 / 会员ID" />
+        </template>
       </div>
       <div class="cond-row text-xs text-muted">
         {{ local ? '本机' : '对方电脑' }}优惠明细最新到 <b>{{ rewardsLatest || '无数据' }}</b>；在这之后领取的还看不到{{ local ? '，点「同步最新数据」更新' : '，等对方同步' }}。
@@ -306,7 +325,7 @@ function exportExcel() {
         </template>
       </div>
       <div v-if="error" class="cond-row text-red text-xs">⚠️ {{ error }}</div>
-      <div class="summary-row">
+      <div v-if="view === 'list'" class="summary-row">
         <div class="stat"><span>配送</span><b>{{ formatNumberWithCommas(summary.count) }} 条 / {{ formatNumberWithCommas(summary.users) }} 人</b></div>
         <div class="stat"><span>配送金额</span><b>{{ formatNumberWithCommas(summary.amount) }}</b></div>
         <div class="stat"><span>已领取</span><b class="text-emerald">{{ formatNumberWithCommas(summary.claimed) }} 条（{{ pct(summary.claimRate) }}）</b></div>
@@ -317,7 +336,9 @@ function exportExcel() {
       </div>
     </div>
 
-    <div class="panel-card">
+    <Tab6GiftReport v-if="view === 'report'" v-model:window-days="windowDays" :rows="rows" :loading="loading" />
+
+    <div v-show="view === 'list'" class="panel-card">
       <div ref="containerRef" class="table-wrap list-wrap" @scroll="onScroll">
         <table class="data-table list-table">
           <thead>

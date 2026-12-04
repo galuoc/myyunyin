@@ -109,10 +109,16 @@ export interface RecallClaimRow {
   superDoubleAmount: number
   rechargeCount: number
   rechargeAmount: number
+  /** 效果分析（旧版本数据端没有）：配送前 / 后 windowDays 天的充值，配送后第一笔充值用了几小时 */
+  preRechargeCount?: number
+  preRechargeAmount?: number
+  postRechargeCount?: number
+  postRechargeAmount?: number
+  firstRechargeHours?: number | null
 }
 
 /** 召回领取：配送记录对上数据来源库的优惠明细 / 充值 */
-export async function fetchClaims(input: { startTs: number; endTs: number; tag: string | null }) {
+export async function fetchClaims(input: { startTs: number; endTs: number; tag: string | null; windowDays?: number }) {
   const res: any = await window.browserAPI.tab6.queryAnalytics({ menu: 'recall', filters: { recallClaims: input } })
   if (!res?.ok) throw new Error(res?.error || '查询失败')
   if (!res.data || !Array.isArray(res.data.rows)) throw new Error(res.data?.error || '数据来源的程序版本较旧，不支持召回领取，请先更新')

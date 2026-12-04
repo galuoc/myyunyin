@@ -56,6 +56,13 @@ export interface RecallClaimRow {
   /** 配送后（到下一次配送前）的成功充值 */
   rechargeCount: number
   rechargeAmount: number
+  /** 效果分析：配送前 / 后 windowDays 天内的成功充值（不管中间有没有再配送） */
+  preRechargeCount: number
+  preRechargeAmount: number
+  postRechargeCount: number
+  postRechargeAmount: number
+  /** 配送后第一笔成功充值离配送几小时；窗口内没充值 = null */
+  firstRechargeHours: number | null
 }
 
 /** 后台时间是 UTC+7 */
@@ -196,7 +203,8 @@ export class RecallDistributionRepository {
    * - 配送的彩金：同账号、自定义活动 (6-11)、活动 ID 相同（后台没返回活动 ID 的不比）、金额相同、配送后创建的第一条优惠记录
    * - 超级加倍奖励 (6-52)、成功充值：归到这个会员在它之前最近的一次配送
    */
-  public claims(startTs: number, endTs: number, tag: string | null) {
+  public claims(startTs: number, endTs: number, tag: string | null, windowDays = 7) {
+    const windowMs = Math.min(30, Math.max(1, Math.floor(windowDays) || 7)) * 86_400_000
     const params: any[] = [startTs, endTs]
     let tagSql = ''
     if (tag !== null) {
@@ -258,6 +266,11 @@ export class RecallDistributionRepository {
         superDoubleAmount: 0,
         rechargeCount: 0,
         rechargeAmount: 0,
+        preRechargeCount: 0,
+        preRechargeAmount: 0,
+        postRechargeCount: 0,
+        postRechargeAmount: 0,
+        firstRechargeHours: null,
       })
     }
 
@@ -310,10 +323,27 @@ export class RecallDistributionRepository {
          FROM recharges
          WHERE is_success = 1 AND COALESCE(NULLIF(complete_ts, 0), create_ts) >= ?`
       )
-      .all(minTs)
+      .all(minTs - windowMs)
     for (const rc of recharges) {
       const acc = String(rc.user_account)
       if (!accounts.has(acc)) continue
+      const ts = Number(rc.ts)
+      const money = Number(rc.actual_money) || 0
+      // 效果分析：这个会员的每次配送，前后各 windowDays 天
+      for (const d of byAccount.get(acc) || []) {
+        const dts = Number(d.distribute_ts)
+        const row = result.get(Number(d.id))!
+        if (ts >= dts - windowMs && ts < dts) {
+          row.preRechargeCount++
+          row.preRechargeAmount += money
+        } else if (ts >= dts && ts <= dts + windowMs) {
+          row.postRechargeCount++
+          row.postRechargeAmount += money
+          const h = (ts - dts) / 3_600_000
+          if (row.firstRechargeHours === null || h < row.firstRechargeHours) row.firstRechargeHours = Number(h.toFixed(2))
+        }
+      }
+      if (ts < minTs) continue
       const owner = ownerOf(acc, Number(rc.ts) + MATCH_TOLERANCE_MS)
       if (!owner || Number(rc.ts) < Number(owner.distribute_ts)) continue
       const row = result.get(Number(owner.id))!
@@ -325,6 +355,8 @@ export class RecallDistributionRepository {
       const r = result.get(Number(d.id))!
       r.superDoubleAmount = Number(r.superDoubleAmount.toFixed(2))
       r.rechargeAmount = Number(r.rechargeAmount.toFixed(2))
+      r.preRechargeAmount = Number(r.preRechargeAmount.toFixed(2))
+      r.postRechargeAmount = Number(r.postRechargeAmount.toFixed(2))
       return r
     })
     return { rows, rewardsLatest }
