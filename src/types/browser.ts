@@ -777,7 +777,9 @@ export interface Tab5TgChatEntry {
   role: 'user' | 'assistant'
   content: string
   at: number
+  /** 旧记录只有单个 attachment，新记录统一写 attachments */
   attachment?: Tab5TgAttachment
+  attachments?: Tab5TgAttachment[]
   fileOnly?: boolean
   files?: Tab5AiExportFile[]
   steps?: Tab5AiSqlStep[]

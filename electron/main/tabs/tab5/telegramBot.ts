@@ -56,7 +56,9 @@ export interface TgChatEntry {
   role: 'user' | 'assistant'
   content: string
   at: number
+  /** 旧记录只有单个 attachment，新记录统一写 attachments */
   attachment?: TgAttachmentMeta
+  attachments?: TgAttachmentMeta[]
   /** 只是收到文件的记录，不是提问 */
   fileOnly?: boolean
   /** AI 导出并发给用户的文件 */
@@ -97,6 +99,10 @@ const MAX_FILE_BYTES = 20 * 1024 * 1024
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024
 const MAX_TEXT_CHARS = 150_000
+// 一次带给 AI 的文件总大小上限（base64 后约 27MB，留在 AI 接口单次请求上限内）
+const MAX_TOTAL_AI_BYTES = 20 * 1024 * 1024
+// 多图 / 多文件（相册）在 Telegram 里是多条消息，等这么久收齐后再合并处理
+const MEDIA_GROUP_WAIT_MS = 1_500
 const IMAGE_TYPES: Record<string, string> = {
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
@@ -115,7 +121,7 @@ const HELP_TEXT = [
   '/ai 你的问题 —— 改用云端 AI（更强，适合复杂分析），例如：',
   '/ai 分析最近 30 天各渠道首充用户的留存差异',
   '',
-  '📎 发文件（Excel .xlsx、CSV、TXT）后，回复（引用）那条消息再提问，AI 会结合文件分析；',
+  '📎 发文件（Excel .xlsx、CSV、TXT）时直接写上问题，或发完后回复（引用）那条消息再提问，AI 会结合文件分析；一次可发多张图片 / 多个文件；',
   '图片和 PDF 只有云端 AI 能读，请用 /ai 提问。',
   '',
   '首次使用需要管理员授权。',
@@ -197,6 +203,12 @@ function loadAttachmentForAi(meta: TgAttachmentMeta): Tab5AiAttachment {
   throw new Error(`暂不支持 ${ext || '这种'} 文件，支持图片、PDF、Excel(.xlsx)、CSV、TXT、JSON`)
 }
 
+function entryAttachments(e: TgChatEntry): TgAttachmentMeta[] {
+  return e.attachments ?? (e.attachment ? [e.attachment] : [])
+}
+
+type TgIncomingFile = { fileId: string; name: string; mime: string; size: number }
+
 function displayName(u: TgUser): string {
   const name = `${u.firstName} ${u.lastName}`.trim()
   return name || (u.username ? `@${u.username}` : String(u.id))
@@ -213,6 +225,7 @@ export class Tab5TelegramBot {
   private busy = new Set<number>()
   private queue: { userId: number; run: () => Promise<void> }[] = []
   private activeCount = 0
+  private mediaGroups = new Map<string, { msgs: any[]; timer: ReturnType<typeof setTimeout> }>()
   private saveTimer: NodeJS.Timeout | null = null
 
   /** 201 / 106 各一个机器人：Token、授权名单、对话记录、收到的文件都分开存，各自查自己站点的库 */
@@ -481,6 +494,8 @@ export class Tab5TelegramBot {
     this.running = false
     this.pollAbort?.abort()
     this.pollAbort = null
+    for (const g of this.mediaGroups.values()) clearTimeout(g.timer)
+    this.mediaGroups.clear()
     this.statusText = '已停止'
     this.emit()
   }
@@ -544,10 +559,28 @@ export class Tab5TelegramBot {
 
   private async handleUpdate(update: any) {
     const msg = update?.message
+    const groupId = msg?.media_group_id
+    if (!groupId) return this.handleMessages(msg ? [msg] : [])
+    // 相册：每张图 / 每个文件是一条消息，说明只在其中一条上，收齐后一起处理
+    const key = `${msg.chat?.id}:${groupId}`
+    const group = this.mediaGroups.get(key)
+    if (group) clearTimeout(group.timer)
+    const msgs = [...(group?.msgs || []), msg]
+    const timer = setTimeout(() => {
+      this.mediaGroups.delete(key)
+      msgs.sort((a, b) => Number(a.message_id) - Number(b.message_id))
+      void this.handleMessages(msgs).catch((err) => console.error('[Tab5TelegramBot] 处理消息失败:', err))
+    }, MEDIA_GROUP_WAIT_MS)
+    this.mediaGroups.set(key, { msgs, timer })
+  }
+
+  /** msgs 为同一条消息，或同一相册的多条消息 */
+  private async handleMessages(msgs: any[]) {
     // 发文件时文字写在 caption 里
+    const msg = msgs.find((m) => m?.text || m?.caption) || msgs[0]
     const text = String(msg?.text || msg?.caption || '').trim()
-    const incomingFile = this.fileFromMessage(msg)
-    if (!msg?.from || msg.from.is_bot || (!text && !incomingFile)) return
+    const fileMsgs = msgs.filter((m) => this.fileFromMessage(m))
+    if (!msg?.from || msg.from.is_bot || (!text && fileMsgs.length === 0)) return
     const chatId = Number(msg.chat?.id)
     const m = /^\/([a-zA-Z_]+)(?:@\w+)?(?:\s+([\s\S]*))?$/.exec(text)
     const cmd = m ? m[1].toLowerCase() : ''
@@ -563,13 +596,13 @@ export class Tab5TelegramBot {
     const engine: TgEngine | null = cmd === 'ai' ? 'cloud' : !m && text ? 'local' : null
 
     // 只发了文件（说明为空或是其他命令）：授权用户保存到本机，等引用时再用
-    if (incomingFile && !engine) {
+    if (fileMsgs.length > 0 && !engine) {
       if (user?.status !== 'approved') {
         await this.send(chatId, '⛔ 你还没有使用权限，文件没有保存。请先直接发一个问题申请使用。')
         return
       }
       try {
-        await this.saveIncomingFile(user, msg, incomingFile)
+        await this.saveIncomingFiles(user, fileMsgs)
       } catch (err: any) {
         await this.send(chatId, `❌ 文件保存失败：${err?.message || err}`)
       }
@@ -618,27 +651,28 @@ export class Tab5TelegramBot {
 
     // 附件：提问时一起发的文件本身，或提问引用的那条文件消息
     let question = askText
-    let attachment: TgAttachmentMeta | undefined
+    let attachments: TgAttachmentMeta[] = []
     const replied = msg.reply_to_message
     try {
-      if (incomingFile) {
-        attachment = await this.saveIncomingFile(user, msg, incomingFile, false)
+      if (fileMsgs.length > 0) {
+        attachments = await this.saveIncomingFiles(user, fileMsgs, false)
       } else if (replied) {
-        attachment = this.findSavedAttachment(user.id, Number(replied.message_id))
-        const repliedFile = attachment ? null : this.fileFromMessage(replied)
-        if (repliedFile) attachment = await this.saveIncomingFile(user, replied, repliedFile, false)
+        attachments = this.findSavedAttachments(user.id, Number(replied.message_id))
+        if (attachments.length === 0 && this.fileFromMessage(replied)) {
+          attachments = await this.saveIncomingFiles(user, [replied], false)
+        }
       }
     } catch (err: any) {
       await this.send(chatId, `❌ 文件读取失败：${err?.message || err}`)
       return
     }
     // 引用的是普通文字消息（如 AI 之前的回答），把引用内容带上
-    if (!attachment && replied?.text) question = `${askText}\n\n（引用的消息：${String(replied.text).slice(0, 2000)}）`
-    this.enqueue(user, chatId, question, engine, attachment)
+    if (attachments.length === 0 && replied?.text) question = `${askText}\n\n（引用的消息：${String(replied.text).slice(0, 2000)}）`
+    this.enqueue(user, chatId, question, engine, attachments)
   }
 
   /** 从消息里取出图片（取最大尺寸）或文件 */
-  private fileFromMessage(msg: any): { fileId: string; name: string; mime: string; size: number } | null {
+  private fileFromMessage(msg: any): TgIncomingFile | null {
     if (Array.isArray(msg?.photo) && msg.photo.length > 0) {
       const p = msg.photo.reduce((a: any, b: any) => (Number(b.file_size || 0) >= Number(a.file_size || 0) ? b : a))
       return { fileId: String(p.file_id), name: `photo_${msg.message_id}.jpg`, mime: 'image/jpeg', size: Number(p.file_size || 0) }
@@ -659,22 +693,56 @@ export class Tab5TelegramBot {
     return path.join(app.getPath('userData'), this.dataName('tab5-telegram-files'))
   }
 
-  private findSavedAttachment(userId: number, messageId: number): TgAttachmentMeta | undefined {
+  /** 引用的消息对应的文件；引用相册里任一张或机器人的「已保存」回复，都取回整组文件 */
+  private findSavedAttachments(userId: number, messageId: number): TgAttachmentMeta[] {
     const list = this.chats[String(userId)] || []
     for (let i = list.length - 1; i >= 0; i--) {
-      const a = list[i].attachment
-      if (a && (a.messageId === messageId || a.botMessageId === messageId) && fs.existsSync(a.path)) return a
+      const group = entryAttachments(list[i])
+      if (group.some((a) => a.messageId === messageId || a.botMessageId === messageId)) {
+        return group.filter((a) => fs.existsSync(a.path))
+      }
     }
-    return undefined
+    return []
   }
 
-  /** 下载文件保存到本机并记一条「收到文件」；notify 为 true 时回复用户如何引用 */
-  private async saveIncomingFile(
-    user: TgUser,
-    msg: any,
-    file: { fileId: string; name: string; mime: string; size: number },
-    notify = true
-  ): Promise<TgAttachmentMeta> {
+  /** 下载一组消息里的文件并记一条「收到文件」；notify 为 true 时回复用户如何引用 */
+  private async saveIncomingFiles(user: TgUser, msgs: any[], notify = true): Promise<TgAttachmentMeta[]> {
+    const metas: TgAttachmentMeta[] = []
+    for (const m of msgs) {
+      const file = this.fileFromMessage(m)
+      if (file) metas.push(await this.downloadFile(user, m, file))
+    }
+    if (metas.length === 0) return metas
+    if (notify) {
+      const first = msgs[0]
+      const names = metas.map((a) => `${a.name}（${formatSize(a.size)}）`).join('\n')
+      try {
+        const sent = await this.api<{ message_id: number }>('sendMessage', {
+          chat_id: Number(first.chat?.id),
+          reply_to_message_id: Number(first.message_id),
+          text:
+            metas.length === 1
+              ? `📎 已保存：${names}\n要让 AI 结合这个文件分析，请回复（引用）这条消息并发送你的问题（图片 / PDF 请用 /ai 问题）。`
+              : `📎 已保存 ${metas.length} 个文件：\n${names}\n要让 AI 结合这些文件分析，请回复（引用）这条消息并发送你的问题（图片 / PDF 请用 /ai 问题）。`,
+        })
+        for (const a of metas) a.botMessageId = Number(sent?.message_id)
+      } catch {
+        // 回复失败不影响文件已保存
+      }
+    }
+    this.appendEntry(user.id, {
+      role: 'user',
+      content: `[文件] ${metas.map((a) => a.name).join('、')}`,
+      at: Date.now(),
+      attachments: metas,
+      fileOnly: true,
+    })
+    this.emit()
+    return metas
+  }
+
+  /** 下载文件保存到本机 */
+  private async downloadFile(user: TgUser, msg: any, file: TgIncomingFile): Promise<TgAttachmentMeta> {
     if (file.size > MAX_FILE_BYTES) throw new Error('文件超过 20MB，机器人无法下载')
     const info = await this.api<{ file_path: string; file_size?: number }>('getFile', { file_id: file.fileId })
     const resp = await fetch(`${API_BASE}/file/bot${this.getToken()}/${info.file_path}`, {
@@ -690,28 +758,13 @@ export class Tab5TelegramBot {
     const filePath = path.join(dir, `${stamp}_${safeName}`)
     fs.writeFileSync(filePath, buf)
 
-    const meta: TgAttachmentMeta = {
+    return {
       name: file.name,
       path: filePath,
       mime: file.mime,
       size: buf.length,
       messageId: Number(msg.message_id),
     }
-    if (notify) {
-      try {
-        const sent = await this.api<{ message_id: number }>('sendMessage', {
-          chat_id: Number(msg.chat?.id),
-          reply_to_message_id: Number(msg.message_id),
-          text: `📎 已保存：${file.name}（${formatSize(buf.length)}）\n要让 AI 结合这个文件分析，请回复（引用）这条消息并发送你的问题（图片 / PDF 请用 /ai 问题）。`,
-        })
-        meta.botMessageId = Number(sent?.message_id)
-      } catch {
-        // 回复失败不影响文件已保存
-      }
-    }
-    this.appendEntry(user.id, { role: 'user', content: `[文件] ${file.name}`, at: Date.now(), attachment: meta, fileOnly: true })
-    this.emit()
-    return meta
   }
 
   private requestAccess(from: any) {
@@ -736,8 +789,8 @@ export class Tab5TelegramBot {
     }
   }
 
-  private enqueue(user: TgUser, chatId: number, question: string, engine: TgEngine, attachment?: TgAttachmentMeta) {
-    const run = () => this.answer(user, chatId, question, engine, attachment)
+  private enqueue(user: TgUser, chatId: number, question: string, engine: TgEngine, attachments: TgAttachmentMeta[]) {
+    const run = () => this.answer(user, chatId, question, engine, attachments)
     if (this.activeCount < MAX_CONCURRENT) {
       void this.runTask(user.id, run)
       return
@@ -762,7 +815,7 @@ export class Tab5TelegramBot {
     }
   }
 
-  private async answer(user: TgUser, chatId: number, question: string, engine: TgEngine, attachment?: TgAttachmentMeta) {
+  private async answer(user: TgUser, chatId: number, question: string, engine: TgEngine, attachments: TgAttachmentMeta[]) {
     // 排队期间可能被收回权限
     if (this.getUsers().find((u) => u.id === user.id)?.status !== 'approved') return
     const ctx = this.getContext()
@@ -779,12 +832,16 @@ export class Tab5TelegramBot {
       return
     }
 
-    let aiAttachment: Tab5AiAttachment | undefined
-    if (attachment) {
+    const aiAttachments: Tab5AiAttachment[] = []
+    if (attachments.reduce((sum, a) => sum + a.size, 0) > MAX_TOTAL_AI_BYTES) {
+      await this.send(chatId, '❌ 这次的文件总大小超过 20MB，AI 无法一次读取，请减少文件数量或压缩后重新发送')
+      return
+    }
+    for (const a of attachments) {
       try {
-        aiAttachment = loadAttachmentForAi(attachment)
+        aiAttachments.push(loadAttachmentForAi(a))
       } catch (err: any) {
-        await this.send(chatId, `❌ ${err?.message || err}`)
+        await this.send(chatId, `❌ ${attachments.length > 1 ? `${a.name}：` : ''}${err?.message || err}`)
         return
       }
     }
@@ -793,11 +850,19 @@ export class Tab5TelegramBot {
     const history = (this.chats[String(user.id)] || [])
       .filter((e) => !e.error && e.content && !e.fileOnly)
       .slice(-CONTEXT_ENTRIES)
-      .map((e) => ({
-        role: e.role,
-        content: e.attachment ? `${e.content}\n（当时附带了文件：${e.attachment.name}）` : e.content,
-      }))
-    this.appendEntry(user.id, { role: 'user', content: question, at: Date.now(), attachment })
+      .map((e) => {
+        const files = entryAttachments(e)
+        return {
+          role: e.role,
+          content: files.length ? `${e.content}\n（当时附带了文件：${files.map((a) => a.name).join('、')}）` : e.content,
+        }
+      })
+    this.appendEntry(user.id, {
+      role: 'user',
+      content: question,
+      at: Date.now(),
+      attachments: attachments.length ? attachments : undefined,
+    })
     this.emit()
 
     const sendTyping = () => void this.api('sendChatAction', { chat_id: chatId, action: 'typing' }).catch(() => {})
@@ -806,7 +871,7 @@ export class Tab5TelegramBot {
     try {
       const res = await this.analyst.chat(
         {
-          messages: [...history, { role: 'user', content: question, attachments: aiAttachment ? [aiAttachment] : undefined }],
+          messages: [...history, { role: 'user', content: question, attachments: aiAttachments.length ? aiAttachments : undefined }],
           startDate: utc7DateOffset(-(DEFAULT_RANGE_DAYS - 1)),
           endDate: utc7DateOffset(0),
           channel: 'telegram',

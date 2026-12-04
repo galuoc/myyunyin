@@ -1,6 +1,13 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import type { Tab5AiExportFile, Tab5TgAttachment, Tab5TgBotState, Tab5TgUser, Tab5TgUserStatus } from '../../../types/browser'
+import type {
+  Tab5AiExportFile,
+  Tab5TgAttachment,
+  Tab5TgBotState,
+  Tab5TgChatEntry,
+  Tab5TgUser,
+  Tab5TgUserStatus,
+} from '../../../types/browser'
 import { renderSimpleMarkdown } from '../utils/simpleMarkdown'
 import { formatCost } from '../utils/aiModels'
 
@@ -105,6 +112,10 @@ async function removeUser(u: Tab5TgUser) {
 async function clearChat(u: Tab5TgUser) {
   if (!confirm(`清空 ${displayName(u)} 的对话记录？AI 也会忘掉之前的上下文。`)) return
   applyState(await window.browserAPI.tab5.tgClearChat(u.id))
+}
+
+function entryAttachments(e: Tab5TgChatEntry): Tab5TgAttachment[] {
+  return e.attachments ?? (e.attachment ? [e.attachment] : [])
 }
 
 function showFile(a: Tab5TgAttachment) {
@@ -301,16 +312,18 @@ onUnmounted(() => offState?.())
           <div ref="chatBox" class="chat-box">
             <div v-if="selectedChat.length === 0" class="chat-empty">还没有对话</div>
             <div v-for="(e, idx) in selectedChat" :key="idx" class="msg" :class="e.role">
-              <div v-if="e.role === 'user' && e.fileOnly && e.attachment" class="bubble file-bubble">
-                <div>📎 收到文件：<b>{{ e.attachment.name }}</b>（{{ formatSize(e.attachment.size) }}）</div>
-                <button class="link-btn" @click="showFile(e.attachment)">在文件夹中显示</button>
+              <div v-if="e.role === 'user' && e.fileOnly && entryAttachments(e).length" class="bubble file-bubble">
+                <div v-for="(a, ai) in entryAttachments(e)" :key="ai">
+                  📎 收到文件：<b>{{ a.name }}</b>（{{ formatSize(a.size) }}）
+                  <button class="link-btn" @click="showFile(a)">在文件夹中显示</button>
+                </div>
                 <div class="msg-time">{{ formatTime(e.at) }}</div>
               </div>
               <div v-else-if="e.role === 'user'" class="bubble user-bubble">
                 {{ e.content }}
-                <div v-if="e.attachment" class="attach-line">
-                  📎 附带文件：{{ e.attachment.name }}
-                  <button class="link-btn light" @click="showFile(e.attachment)">打开所在文件夹</button>
+                <div v-for="(a, ai) in entryAttachments(e)" :key="ai" class="attach-line">
+                  📎 附带文件：{{ a.name }}
+                  <button class="link-btn light" @click="showFile(a)">打开所在文件夹</button>
                 </div>
                 <div class="msg-time">{{ formatTime(e.at) }}</div>
               </div>
