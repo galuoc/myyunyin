@@ -305,6 +305,8 @@ const byTag = computed(() => groupTable((r) => r.tag || '（无标识）'))
 .header-tools {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 8px;
 }
 
@@ -312,9 +314,13 @@ const byTag = computed(() => groupTable((r) => r.tag || '（无标识）'))
   font-weight: 600;
   color: #475569;
   font-size: 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .text-input {
+  width: auto;
+  flex-shrink: 0;
   padding: 4px 8px;
   border: 1px solid #cbd5e1;
   border-radius: 6px;
