@@ -27,10 +27,19 @@ export function pendingRecordCount(siteId: string): number {
   return readPending(siteId).length
 }
 
+/**
+ * 每次请求最多写这么多条：共享服务一次请求最多收 256KB，超了会直接断开连接（ECONNRESET），
+ * 一条记录约 200 字节，300 条约 60KB，留足余量
+ */
+const INSERT_CHUNK = 300
+
 async function insertRemote(records: RecallDistributionRecord[]): Promise<void> {
-  const res: any = await window.browserAPI.tab6.queryAnalytics({ menu: 'recall', filters: { recallRecordsInsert: records } })
-  if (!res?.ok || !res.data?.ok) {
-    throw new Error(res?.error || (res?.data ? '写入失败' : '数据来源的程序版本较旧，不支持配送记录，请先更新'))
+  for (let i = 0; i < records.length; i += INSERT_CHUNK) {
+    const chunk = records.slice(i, i + INSERT_CHUNK)
+    const res: any = await window.browserAPI.tab6.queryAnalytics({ menu: 'recall', filters: { recallRecordsInsert: chunk } })
+    if (!res?.ok || !res.data?.ok) {
+      throw new Error(res?.error || (res?.data ? '写入失败' : '数据来源的程序版本较旧，不支持配送记录，请先更新'))
+    }
   }
 }
 
@@ -63,9 +72,7 @@ export async function localRecordsToUpload(siteId: string) {
 /** 把本机库的旧配送记录补传到数据来源库（分批，重复的忽略） */
 export async function uploadLocalRecords(siteId: string): Promise<{ uploaded: number }> {
   const { maxId, records } = await localRecordsToUpload(siteId)
-  for (let i = 0; i < records.length; i += 2000) {
-    await insertRemote(records.slice(i, i + 2000))
-  }
+  await insertRemote(records)
   try {
     localStorage.setItem(uploadedKey(siteId), String(maxId))
   } catch {}
