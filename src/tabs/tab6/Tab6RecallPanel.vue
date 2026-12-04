@@ -39,7 +39,7 @@ interface RecallRow {
   /** 最后充值那天 + 前一天的平均每笔充值（本地没有充值记录时是首充金额） */
   recentAvgRecharge: number
   recentRechargeCount: number
-  /** 最近一段时间有成功充值的日期（UTC+7，逗号分隔）；旧版本没有 */
+  /** 最近一段时间每天的成功充值（UTC+7，日期:金额，逗号分隔；更旧的版本只有日期）；旧版本没有 */
   rechargeDates?: string
 }
 
@@ -86,6 +86,8 @@ interface DayRule {
   daysMax: string
   amountMin: string
   amountMax: string
+  /** 按充值日期菜单的充值日期行：送这几天充值总额的百分之几（代替赠送金额范围） */
+  rechargePct: string
 }
 interface SuperDoubleRule {
   id: number
@@ -136,7 +138,7 @@ const emptyTier = (): Tier => ({
   min: '', max: '', amountMin: '', amountMax: '', percent: '', cap: '', floor: '', randMin: '', randMax: '',
   ratioMin: '', ratioMax: '', timesMin: '', timesMax: '', dayRules: [], seed: newSeed(),
 })
-const emptyDayRule = (): DayRule => ({ kind: 'days', dateStart: '', dateEnd: '', daysMin: '', daysMax: '', amountMin: '', amountMax: '' })
+const emptyDayRule = (): DayRule => ({ kind: 'days', dateStart: '', dateEnd: '', daysMin: '', daysMax: '', amountMin: '', amountMax: '', rechargePct: '' })
 const defaultPlan = (): Plan => ({
   inactiveType: 'recharge',
   dayMode: 'hours',
@@ -326,6 +328,14 @@ async function query() {
     ) {
       error.value = '查数据的程序还是旧版本，没有会员的充值日期，按「充值日期」细分的行都不会命中。本机请完全退出程序再打开；连远程的请对方更新程序并重启'
     }
+    // 旧版本充值日期不带金额：按充值总额百分比算出来都是 0
+    else if (
+      !recallMode &&
+      !res.data.rechargeDateAmounts &&
+      p.tiers.some((t) => t.dayRules.some((d) => d.kind === 'date' && toNum(d.rechargePct) !== null))
+    ) {
+      error.value = '查数据的程序还是旧版本，没有每天的充值金额，按充值总额百分比算出来都是 0。本机请完全退出程序再打开；连远程的请对方更新程序并重启'
+    }
     // 旧版本不认识「按日历算」，天数还是满 24 小时算的
     else if (p.dayMode === 'calendar' && res.data.dayMode !== 'calendar') {
       error.value = '查数据的程序还是旧版本，不支持「按日历算」天数，现在显示的还是满 24 小时算的。本机请完全退出程序再打开；连远程的请对方更新程序并重启'
@@ -504,11 +514,34 @@ function amountRange(minS: string, maxS: string): [number, number] | null {
 /** 会员在 start~end（含首尾，空 = 不限）有没有成功充值 */
 function rechargedBetween(r: RecallRow, start: string, end: string): boolean {
   if (!r.rechargeDates) return false
-  return r.rechargeDates.split(',').some((d) => (!start || d >= start) && (!end || d <= end))
+  return r.rechargeDates.split(',').some((x) => {
+    const d = x.slice(0, 10)
+    return (!start || d >= start) && (!end || d <= end)
+  })
+}
+/** 会员在 start~end（含首尾）的成功充值总额；更旧的版本没有金额返回 0 */
+function rechargeSumBetween(r: RecallRow, start: string, end: string): number {
+  if (!r.rechargeDates) return 0
+  let sum = 0
+  for (const x of r.rechargeDates.split(',')) {
+    const d = x.slice(0, 10)
+    if ((!start || d >= start) && (!end || d <= end)) sum += Number(x.slice(11)) || 0
+  }
+  return sum
 }
 function dayRuleHit(r: RecallRow, d: DayRule, days: number | null): boolean {
   if (d.kind === 'date') return (!!d.dateStart || !!d.dateEnd) && rechargedBetween(r, d.dateStart, d.dateEnd)
   return days !== null && inDayRange(days, d.daysMin, d.daysMax)
+}
+/** 按充值日期菜单的充值日期行：赠送金额 = 这几天充值总额 × 百分比，不按金额范围 */
+const usesRechargePct = (d: DayRule) => mode.value === 'recharge' && d.kind === 'date'
+/** 细分行的赠送金额：充值日期行按充值总额百分比算成固定金额，其他按金额范围；没填 = null */
+function dayRuleAmount(r: RecallRow, d: DayRule): [number, number] | null {
+  if (!usesRechargePct(d)) return amountRange(d.amountMin, d.amountMax)
+  const pct = toNum(d.rechargePct)
+  if (pct === null) return null
+  const v = (rechargeSumBetween(r, d.dateStart, d.dateEnd) * Math.max(0, pct)) / 100
+  return [v, v]
 }
 
 function resolveTier(r: RecallRow): Resolved | null {
@@ -518,9 +551,9 @@ function resolveTier(r: RecallRow): Resolved | null {
     const v = basisValue(r, t.basis)
     if (Number.isNaN(v) || !inRange(v, t.min, t.max)) continue
     if (t.dayRules.length > 0) {
-      const j = t.dayRules.findIndex((d) => dayRuleHit(r, d, days) && amountRange(d.amountMin, d.amountMax) !== null)
+      const j = t.dayRules.findIndex((d) => dayRuleHit(r, d, days) && dayRuleAmount(r, d) !== null)
       if (j < 0) continue
-      return { tierIdx: i, dayIdx: j, amount: amountRange(t.dayRules[j].amountMin, t.dayRules[j].amountMax) }
+      return { tierIdx: i, dayIdx: j, amount: dayRuleAmount(r, t.dayRules[j]) }
     }
     const amount = amountRange(t.amountMin, t.amountMax)
     if (amount !== null || toNum(t.percent) !== null || toNum(t.floor) !== null) {
@@ -774,13 +807,17 @@ function closeTierDialog() {
 function saveTier() {
   const t: Tier = JSON.parse(JSON.stringify(draft.value))
   t.dayRules = t.dayRules.filter((d) =>
-    d.kind === 'date' ? d.dateStart || d.dateEnd || d.amountMin || d.amountMax : d.daysMin || d.daysMax || d.amountMin || d.amountMax
+    d.kind === 'date'
+      ? d.dateStart || d.dateEnd || d.amountMin || d.amountMax || d.rechargePct
+      : d.daysMin || d.daysMax || d.amountMin || d.amountMax
   )
   // 保存后这一档的会员赠送次数重新抽
   t.seed = newSeed()
   if (editingIdx.value !== null && editingIdx.value >= 0) plan.value.tiers.splice(editingIdx.value, 1, t)
   else plan.value.tiers.push(t)
   closeTierDialog()
+  // 按充值日期菜单的会员全靠档位筛：保存后重新拉一次最新充值，名单马上按新档位出来
+  if (mode.value === 'recharge') void query()
 }
 function removeTier(i: number) {
   plan.value.tiers.splice(i, 1)
@@ -806,6 +843,8 @@ const amountRangeText = (min: string, max: string) => {
   if (!r) return '-'
   return r[0] === r[1] ? formatNumberWithCommas(r[0]) : `${formatNumberWithCommas(r[0])} ~ ${formatNumberWithCommas(r[1])}`
 }
+const dayRuleAmountText = (d: DayRule) =>
+  usesRechargePct(d) ? (toNum(d.rechargePct) !== null ? `充值总额 × ${toNum(d.rechargePct)}%` : '-') : amountRangeText(d.amountMin, d.amountMax)
 const ratioRangeText = (t: Tier) => {
   const a = toNum(t.ratioMin)
   const b = toNum(t.ratioMax)
@@ -1027,7 +1066,7 @@ function exportExcel() {
                 <template v-if="t.dayRules.length > 0">
                   <div v-for="(d, j) in t.dayRules" :key="j" class="day-line">
                     <span class="mono day-range">{{ dayRuleText(d) }}</span>
-                    <b class="mono">→ {{ amountRangeText(d.amountMin, d.amountMax) }}</b>
+                    <b class="mono">→ {{ dayRuleAmountText(d) }}</b>
                   </div>
                 </template>
                 <div v-else class="day-line">
@@ -1129,14 +1168,14 @@ function exportExcel() {
             <div class="form-section-title">
               细分条件
               <span class="text-muted text-xs">
-                （每行选按{{ daysLabel }}或按充值日期。天数：下限 ≤ 天数 ≤ 上限，两头都算，如 1~1 = 正好 1 天；充值日期：这几天（含首尾，UTC+7）有成功充值就算，如 12-01~12-02 充过的都送，只看最近 120 天。从上往下命中第一行，没命中任何一行的会员这一档不送）
+                （每行选按{{ daysLabel }}或按充值日期。天数：下限 ≤ 天数 ≤ 上限，两头都算，如 1~1 = 正好 1 天；充值日期：这几天（含首尾，UTC+7）有成功充值就算，如 12-01~12-02 充过的都送，只看最近 120 天<template v-if="mode === 'recharge'">；充值日期行送这几天充值总额的百分比，如填 1 = 送 1%，再按取整单位往下取整</template>。从上往下命中第一行，没命中任何一行的会员这一档不送）
               </span>
             </div>
             <table class="data-table day-table">
               <thead>
                 <tr>
                   <th>条件</th>
-                  <th>赠送金额范围</th>
+                  <th>{{ mode === 'recharge' ? '赠送金额（充值日期行按充值总额 %）' : '赠送金额范围' }}</th>
                   <th></th>
                 </tr>
               </thead>
@@ -1159,7 +1198,12 @@ function exportExcel() {
                       <span class="cond-unit">天</span>
                     </template>
                   </td>
-                  <td class="times-cell">
+                  <td v-if="usesRechargePct(d)" class="times-cell">
+                    <span class="cond-unit">这几天充值总额 ×</span>
+                    <input v-model="d.rechargePct" class="num-input short" placeholder="如 1" />
+                    <span class="cond-unit">%</span>
+                  </td>
+                  <td v-else class="times-cell">
                     <input v-model="d.amountMin" class="num-input wide" placeholder="最少" />
                     <span class="cond-sep">~</span>
                     <input v-model="d.amountMax" class="num-input wide" placeholder="最多" />

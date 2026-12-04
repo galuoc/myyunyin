@@ -6,7 +6,7 @@ import type { DatabaseSync } from 'node:sqlite'
  * - 最后登录时间：users.last_active_ts（后台「最后登录时间」）
  * - 天数两种算法：hours = 满 24 小时算一天；calendar = 按日历（UTC+7 自然日）差几天，昨天充的今天就是 1 天
  * - 区间充值：填了 rechargeStartDate / rechargeEndDate 就只要这几天（UTC+7 充值日期，含首尾）有成功充值的会员，并给出区间内充值笔数和金额
- * - 充值日期：每个会员最近 RECHARGE_DATES_DAYS 天里有成功充值的日期（UTC+7，去重），给档位「按充值日期细分」用
+ * - 充值日期：每个会员最近 RECHARGE_DATES_DAYS 天里每天的成功充值金额（UTC+7，日期:金额），给档位「按充值日期细分」用
  * - 近两天平均充值：最后一次充值那天和前一天（UTC+7 自然日）的成功充值，平均每笔金额；本地没有记录的用首充金额
  * - 赠送金额方案在前端按档位计算，这里只负责筛人和给出指标
  */
@@ -96,11 +96,12 @@ export class RecallAnalytics {
     const sql = `
       WITH rr AS (${rangeCte}),
       rd AS (
-        SELECT user_id, GROUP_CONCAT(d) AS dates
+        SELECT user_id, GROUP_CONCAT(d || ':' || amt) AS dates
         FROM (
-          SELECT DISTINCT user_id, event_date AS d
+          SELECT user_id, event_date AS d, ROUND(SUM(actual_money), 2) AS amt
           FROM recharges
           WHERE is_success = 1 AND event_date >= ?
+          GROUP BY user_id, event_date
           ORDER BY user_id, d
         )
         GROUP BY user_id
@@ -193,7 +194,7 @@ export class RecallAnalytics {
         /** 区间（rechargeStartDate ~ rechargeEndDate）内的成功充值；没填区间时为 0 */
         rangeRechargeCount: Number(r.range_cnt ?? 0),
         rangeRechargeAmount: Number(Number(r.range_amt ?? 0).toFixed(2)),
-        /** 最近 RECHARGE_DATES_DAYS 天有成功充值的日期，逗号分隔、从早到晚 */
+        /** 最近 RECHARGE_DATES_DAYS 天每天的成功充值：日期:金额，逗号分隔、从早到晚 */
         rechargeDates: String(r.recharge_dates ?? ''),
       }
     })
@@ -205,6 +206,8 @@ export class RecallAnalytics {
       dayMode: filters.dayMode === 'calendar' ? 'calendar' : 'hours',
       rechargeRange: useRange,
       rechargeDatesFrom: datesFrom,
+      /** rechargeDates 带每天金额（日期:金额） */
+      rechargeDateAmounts: true,
     }
   }
 }
