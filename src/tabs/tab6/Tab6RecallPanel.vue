@@ -86,11 +86,15 @@ interface SuperDoubleRule {
   doubleModeName: string
   tiers: { rechargeAmount: number; bonusMultiple: number; auditMultiple: number }[]
 }
+type DayMode = 'hours' | 'calendar'
+
 interface Plan {
   /** 按未充值还是未登录天数筛（二选一） */
   inactiveType: InactiveType
   minDays: string
   maxDays: string
+  /** 天数算法：hours 满 24 小时算一天；calendar 按日历日（昨天充的今天算 1 天） */
+  dayMode: DayMode
   minTotalRecharge: string
   /** 只处理这段时间注册 / 首充的会员（空 = 不限） */
   dateType: DateType
@@ -124,6 +128,7 @@ const emptyTier = (): Tier => ({
 const emptyDayRule = (): DayRule => ({ daysMin: '', daysMax: '', amountMin: '', amountMax: '' })
 const defaultPlan = (): Plan => ({
   inactiveType: 'recharge',
+  dayMode: 'hours',
   minDays: '7',
   maxDays: '',
   minTotalRecharge: '',
@@ -226,6 +231,7 @@ function conditionText(): string {
   const parts = [
     dateText,
     range(p.inactiveType === 'login' ? '未登录' : '未充值', p.minDays, p.maxDays),
+    p.dayMode === 'calendar' ? '天数按日历' : '',
     toNum(p.minTotalRecharge) !== null ? `累计充值 ≥${formatNumberWithCommas(toNum(p.minTotalRecharge)!)}` : '',
   ].filter(Boolean)
   return parts.length ? parts.join('，') : '全部首充会员'
@@ -243,6 +249,7 @@ async function query() {
         maxNoRechargeDays: p.inactiveType === 'recharge' ? toNum(p.maxDays) : null,
         minNoLoginDays: p.inactiveType === 'login' ? toNum(p.minDays) : null,
         maxNoLoginDays: p.inactiveType === 'login' ? toNum(p.maxDays) : null,
+        dayMode: p.dayMode,
         minTotalRecharge: toNum(p.minTotalRecharge),
         dateType: p.dateType,
         startDate: p.startDate || null,
@@ -263,6 +270,10 @@ async function query() {
     // 查数据的那台电脑（本机主进程或远程对方）还是旧版本：没有近两天平均充值
     if (res.data.rows.length > 0 && res.data.rows[0].recentAvgRecharge === undefined) {
       error.value = '查数据的程序还是旧版本，没有「近两天平均充值」，按它分档的档位都不会命中。本机请完全退出程序再打开；连远程的请对方更新程序并重启'
+    }
+    // 旧版本不认识「按日历算」，天数还是满 24 小时算的
+    else if (p.dayMode === 'calendar' && res.data.dayMode !== 'calendar') {
+      error.value = '查数据的程序还是旧版本，不支持「按日历算」天数，现在显示的还是满 24 小时算的。本机请完全退出程序再打开；连远程的请对方更新程序并重启'
     }
     truncated.value = !!res.data.truncated
     queriedText.value = conditionText()
@@ -384,6 +395,12 @@ const inRange = (v: number, min: string, max: string) => {
   const b = toNum(max)
   return (a === null || v >= a) && (b === null || v < b)
 }
+/** 天数是整数，两端都包含：1~1 = 正好 1 天，1~3 = 1、2、3 天 */
+const inDayRange = (v: number, min: string, max: string) => {
+  const a = toNum(min)
+  const b = toNum(max)
+  return (a === null || v >= a) && (b === null || v <= b)
+}
 
 /** 会员的天数（跟着筛选选的未充值 / 未登录走） */
 function userDays(r: RecallRow): number | null {
@@ -422,7 +439,7 @@ function resolveTier(r: RecallRow): Resolved | null {
     if (t.dayRules.length > 0) {
       if (days === null) continue
       const j = t.dayRules.findIndex(
-        (d) => inRange(days, d.daysMin, d.daysMax) && amountRange(d.amountMin, d.amountMax) !== null
+        (d) => inDayRange(days, d.daysMin, d.daysMax) && amountRange(d.amountMin, d.amountMax) !== null
       )
       if (j < 0) continue
       return { tierIdx: i, dayIdx: j, amount: amountRange(t.dayRules[j].amountMin, t.dayRules[j].amountMax) }
@@ -811,6 +828,15 @@ function exportExcel() {
           <span class="cond-sep">~</span>
           <input v-model="plan.maxDays" class="num-input" placeholder="不限" @keydown.enter="query" />
           <span class="cond-unit">天</span>
+          <select
+            v-model="plan.dayMode"
+            class="select-input"
+            title="满24小时：最后时间到现在每满 24 小时算 1 天；按日历：按日期相差几天（UTC+7），昨天的今天就算 1 天"
+            @change="query"
+          >
+            <option value="hours">满24小时算1天</option>
+            <option value="calendar">按日历算</option>
+          </select>
         </div>
         <label class="cond">
           <span class="cond-label">累计充值 ≥</span>
@@ -900,7 +926,7 @@ function exportExcel() {
       <div class="tier-actions">
         <button class="btn-mini" @click="openTierDialog()">＋ 加档位</button>
         <span class="text-muted text-xs">
-          从上往下命中第一个满足的档位（下限 ≤ 值 &lt; 上限，空 = 不限）；档位里按{{ daysLabel }}细分，如 1~3 天、3~5 天各送什么。
+          从上往下命中第一个满足的档位（下限 ≤ 值 &lt; 上限，空 = 不限）；档位里按{{ daysLabel }}细分，如 1~1 天、2~3 天、4~7 天各送什么（天数两头都算）。
           赠送次数 1~2 = 每个会员随机送 1 或 2 次，名单出现对应条数，点「重新随机」重抽；盈余率 = 充提差 ÷ 累计充值。方案自动保存在这台电脑。
         </span>
       </div>
@@ -958,7 +984,7 @@ function exportExcel() {
           <div class="form-section">
             <div class="form-section-title">
               按{{ daysLabel }}细分
-              <span class="text-muted text-xs">（下限 ≤ 天数 &lt; 上限；没命中任何一行的会员这一档不送）</span>
+              <span class="text-muted text-xs">（下限 ≤ 天数 ≤ 上限，两头都算，如 1~1 = 正好 1 天；从上往下命中第一行，没命中任何一行的会员这一档不送）</span>
             </div>
             <table class="data-table day-table">
               <thead>

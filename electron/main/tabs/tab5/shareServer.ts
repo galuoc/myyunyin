@@ -10,7 +10,7 @@ import { app } from 'electron'
 import { readConfig, writeConfig } from '../../core/configStore'
 import { decryptKey, encryptKey } from './aiAnalyst'
 import type { Tab5Controller } from './controller'
-import type { Tab1SiteId } from '../tab1/config'
+import { ALLOWED_SITE_IDS, isSiteAllowed, type Tab1SiteId } from '../tab1/config'
 
 /**
  * Tab5「数据共享服务」：在本机开一个只读 HTTP 接口，让别的电脑上的 Tab6（远程数据查看）连进来查本机的 SQLite。
@@ -325,12 +325,16 @@ export class Tab5ShareServer {
 
       const body = await this.readBody(req)
       const siteId: Tab1SiteId = body?.siteId === '106' ? '106' : '201'
+      // 这个包不能看的站点也不对外提供
+      if (req.url !== '/api/info' && !isSiteAllowed(siteId)) {
+        return this.send(res, 403, { ok: false, error: `对方电脑的程序不提供 ${siteId} 站点的数据` })
+      }
       this.lastAccessText = `${nowText()} · ${req.socket.remoteAddress || ''}`
       this.emit()
 
       switch (req.url) {
         case '/api/info': {
-          const sites = (['201', '106'] as Tab1SiteId[]).map((id) => ({
+          const sites = ALLOWED_SITE_IDS.map((id) => ({
             ...controllers[id].getPayload(),
             // 本机路径、同步日志、待办任务不对外
             dbPath: '',

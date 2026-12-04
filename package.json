@@ -1,6 +1,6 @@
 {
   "name": "electron-vue-vite",
-  "version": "28.2.27",
+  "version": "28.2.32",
   "main": "dist-electron/main/index.js",
   "description": "Really simple Electron + Vue + Vite boilerplate.",
   "author": "草鞋没号 <308487730@qq.com>",
@@ -17,9 +17,12 @@
   "scripts": {
     "dev": "vite",
     "build": "vue-tsc --noEmit && vite build && npm version patch --no-git-tag-version && electron-builder",
-    "build:win": "vue-tsc --noEmit && vite build && npm version patch --no-git-tag-version && electron-builder --win --x64 && node scripts/upload-release.mjs",
+    "build:win": "node scripts/build-release.mjs --platform win --variants all --upload",
+    "build:win:201": "node scripts/build-release.mjs --platform win --variants 201 --upload",
+    "build:win:106": "node scripts/build-release.mjs --platform win --variants 106 --upload",
+    "build:win:3": "node scripts/build-release.mjs --platform win --variants all,201,106 --upload",
     "upload:win": "node scripts/upload-release.mjs",
-    "build:mac": "vue-tsc --noEmit && vite build && npm version patch --no-git-tag-version && electron-builder --mac",
+    "build:mac": "node scripts/build-release.mjs --platform mac --variants all",
     "preview": "vite preview"
   },
   "devDependencies": {

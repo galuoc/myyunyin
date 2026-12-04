@@ -535,6 +535,12 @@ export interface BrowserAPI {
 
 declare global {
   const __HIDDEN_TABS__: string[]
+  /** 打包类型（build-variants.json）：all / 201 / 106 */
+  const __BUILD_VARIANT__: string
+  /** 这个包能看的站点 */
+  const __ALLOWED_SITES__: string[]
+  /** 这个包的更新地址 */
+  const __UPDATE_FEED_URL__: string
   interface Window {
     browserAPI: BrowserAPI
   }

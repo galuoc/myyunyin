@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import type { AppUpdateState, NavState, TabId } from '../types/browser'
+import { MULTI_SITE } from '../allowedSites'
 
 const props = defineProps<{
   navState: NavState
@@ -231,7 +232,10 @@ onUnmounted(() => offUpdateState?.())
 
       <!-- 标签栏右侧常驻快捷控制：站点切换、缩放控制、页内搜索、静音与脚本栏 -->
       <div class="tab-strip-actions">
-        <button class="strip-action-btn site-toggle-btn" :class="activeSiteId === '106' ? 'site-106' : 'site-201'"
+        <span v-if="!MULTI_SITE" class="strip-action-btn site-toggle-btn" :class="activeSiteId === '106' ? 'site-106' : 'site-201'">
+          🌐 {{ activeSiteId === '106' ? '106 (106124)' : '201 (106001)' }}
+        </span>
+        <button v-else class="strip-action-btn site-toggle-btn" :class="activeSiteId === '106' ? 'site-106' : 'site-201'"
           :title="activeSiteId === '106'
               ? '当前：106 站点 (agentId: 106124) — 点击或按 Shift+Cmd/Ctrl+S 切换至 201 站点'
               : '当前：201 站点 (agentId: 106001) — 点击或按 Shift+Cmd/Ctrl+S 切换至 106 站点'

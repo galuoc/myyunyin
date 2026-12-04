@@ -16,6 +16,7 @@ import {
   TAB1_SITE_PROFILES,
   getTab1SiteProfile,
   normalizeTab1SiteId,
+  ALLOWED_SITE_IDS,
   type Tab1SiteId,
 } from '../tabs/tab1/config'
 import { TAB2_CONFIG } from '../tabs/tab2/config'
@@ -1645,7 +1646,7 @@ export class ViewManager {
       if (!this.tab6Controller.getConfig().useLocal) return this.tab6Controller.getInfo()
       const controllers = tab6LocalControllers()
       if (!controllers) return TAB6_LOCAL_DISABLED
-      return { ok: true, sites: (['201', '106'] as Tab1SiteId[]).map((id) => controllers[id].getPayload()) }
+      return { ok: true, sites: ALLOWED_SITE_IDS.map((id) => controllers[id].getPayload()) }
     })
     ipcMain.handle('tab6:query-analytics', (_, input: any) => {
       if (!this.tab6Controller.getConfig().useLocal) return this.tab6Controller.queryAnalytics(input || {})
@@ -1731,6 +1732,8 @@ export class ViewManager {
     const now = Date.now()
     if (now - this.lastSiteSwitchTime < 250) return
     this.lastSiteSwitchTime = now
+    // 只能看一个站点的包：不切换
+    if (ALLOWED_SITE_IDS.length < 2) return this.switchSite(this.activeSiteId)
     const nextSite: Tab1SiteId = this.activeSiteId === '201' ? '106' : '201'
     return this.switchSite(nextSite)
   }

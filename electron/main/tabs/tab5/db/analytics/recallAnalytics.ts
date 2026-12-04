@@ -4,6 +4,7 @@ import type { DatabaseSync } from 'node:sqlite'
  * 召回赠送（超级加倍活动）：筛出首充过、但已经一段时间没充值 / 没登录的会员
  * - 最后充值时间：本地成功充值记录里最晚的一笔；本地没有记录（首充早于同步起点）就用首充时间，表格里标「早于本地记录」
  * - 最后登录时间：users.last_active_ts（后台「最后登录时间」）
+ * - 天数两种算法：hours = 满 24 小时算一天；calendar = 按日历（UTC+7 自然日）差几天，昨天充的今天就是 1 天
  * - 近两天平均充值：最后一次充值那天和前一天（UTC+7 自然日）的成功充值，平均每笔金额；本地没有记录的用首充金额
  * - 赠送金额方案在前端按档位计算，这里只负责筛人和给出指标
  */
@@ -17,6 +18,8 @@ export interface RecallFilters {
   minNoLoginDays?: number | null
   /** 距今未登录天数 ≤ */
   maxNoLoginDays?: number | null
+  /** 天数算法：hours 满 24 小时算一天（默认）；calendar 按 UTC+7 日历日相差几天 */
+  dayMode?: 'hours' | 'calendar'
   /** 累计充值 ≥ */
   minTotalRecharge?: number | null
   /** 只处理这段时间首充 / 注册的会员（YYYY-MM-DD，含首尾） */
@@ -44,9 +47,13 @@ export class RecallAnalytics {
   public getRecallCandidates(filters: RecallFilters = {}, nowMs = Date.now()) {
     const where: string[] = []
     const params: any[] = []
-    // 天数 = (现在 - 时间戳) / 一天，向下取整
-    const noRechargeDays = `CAST((? - last_recharge_ts) / ${DAY_MS} AS INTEGER)`
-    const noLoginDays = `CAST((? - last_login_ts) / ${DAY_MS} AS INTEGER)`
+    // hours：天数 = (现在 - 时间戳) / 一天，向下取整；calendar：今天的日期 - 那天的日期（UTC+7）
+    const daysExpr = (col: string) =>
+      filters.dayMode === 'calendar'
+        ? `(CAST((? + ${TZ_MS}) / ${DAY_MS} AS INTEGER) - CAST((${col} + ${TZ_MS}) / ${DAY_MS} AS INTEGER))`
+        : `CAST((? - ${col}) / ${DAY_MS} AS INTEGER)`
+    const noRechargeDays = daysExpr('last_recharge_ts')
+    const noLoginDays = daysExpr('last_login_ts')
 
     const minNR = num(filters.minNoRechargeDays)
     const maxNR = num(filters.maxNoRechargeDays)
@@ -147,6 +154,6 @@ export class RecallAnalytics {
         recentRechargeCount: recentCnt > 0 ? recentCnt : 1,
       }
     })
-    return { rows, truncated, maxRows: MAX_ROWS, nowMs }
+    return { rows, truncated, maxRows: MAX_ROWS, nowMs, dayMode: filters.dayMode === 'calendar' ? 'calendar' : 'hours' }
   }
 }

@@ -6,6 +6,7 @@ import type {
   Tab1PushTargetType,
 } from '../../types/browser'
 import RichTextContentEditor from './RichTextContentEditor.vue'
+import { isSiteAllowed, MULTI_SITE } from '../../allowedSites'
 
 const state = ref<Tab1ScriptState>({
   activeSiteId: '201',
@@ -572,8 +573,9 @@ onUnmounted(() => {
           {{ activeSiteId === '106' ? '当前: 106 (106124)' : '当前: 201 (106001)' }}
         </span>
       </div>
-      <div class="site-switch-btns">
+      <div v-if="MULTI_SITE" class="site-switch-btns">
         <button
+          v-if="isSiteAllowed('201')"
           class="site-btn"
           :class="{ active: activeSiteId === '201' }"
           :disabled="isSwitchingSite"
@@ -583,6 +585,7 @@ onUnmounted(() => {
           <span class="site-btn-sub">agentId: 106001 · 主库</span>
         </button>
         <button
+          v-if="isSiteAllowed('106')"
           class="site-btn"
           :class="{ active: activeSiteId === '106' }"
           :disabled="isSwitchingSite"

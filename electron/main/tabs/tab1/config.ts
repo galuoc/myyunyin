@@ -34,10 +34,27 @@ export const TAB1_SITE_PROFILES: Record<Tab1SiteId, Tab1SiteProfile> = {
   },
 }
 
-export const TAB1_ALL_ALLOWED_ORIGINS = Object.values(TAB1_SITE_PROFILES).map((p) => p.allowedOrigin)
+declare const __ALLOWED_SITES__: string[] | undefined
+declare const __BUILD_VARIANT__: string | undefined
 
+/** 打包类型（build-variants.json）：all / 201 / 106 */
+export const BUILD_VARIANT: string = typeof __BUILD_VARIANT__ === 'string' ? __BUILD_VARIANT__ : 'all'
+
+/** 这个包能看的站点（打包时写死，至少一个） */
+export const ALLOWED_SITE_IDS: Tab1SiteId[] = (() => {
+  const raw = typeof __ALLOWED_SITES__ !== 'undefined' && Array.isArray(__ALLOWED_SITES__) ? __ALLOWED_SITES__ : []
+  const list = (['201', '106'] as Tab1SiteId[]).filter((id) => raw.includes(id))
+  return list.length > 0 ? list : ['201', '106']
+})()
+
+export const isSiteAllowed = (id: any): id is Tab1SiteId => ALLOWED_SITE_IDS.includes(id)
+
+/** 窗口 1 只允许打开这个包能看的站点后台 */
+export const TAB1_ALL_ALLOWED_ORIGINS = ALLOWED_SITE_IDS.map((id) => TAB1_SITE_PROFILES[id].allowedOrigin)
+
+/** 不认识或这个包不能看的站点，一律落到第一个能看的站点 */
 export function normalizeTab1SiteId(raw: any): Tab1SiteId {
-  return raw === '106' ? '106' : '201'
+  return isSiteAllowed(raw) ? raw : ALLOWED_SITE_IDS[0]
 }
 
 export function getTab1SiteProfile(siteId?: Tab1SiteId | string): Tab1SiteProfile {
@@ -47,8 +64,8 @@ export function getTab1SiteProfile(siteId?: Tab1SiteId | string): Tab1SiteProfil
 export const TAB1_CONFIG = {
   id: 'tab1' as const,
   defaultTitle: '后台管理',
-  url: TAB1_SITE_PROFILES['201'].url,
-  allowedOrigin: TAB1_SITE_PROFILES['201'].allowedOrigin,
+  url: TAB1_SITE_PROFILES[ALLOWED_SITE_IDS[0]].url,
+  allowedOrigin: TAB1_SITE_PROFILES[ALLOWED_SITE_IDS[0]].allowedOrigin,
 }
 
 

@@ -7,6 +7,7 @@ import type {
 } from '../../types/browser'
 import { formatNumberWithCommas, getUtc7DateByOffset } from '../tab3/utils/formatters'
 import Tab5OverviewPanel from './components/Tab5OverviewPanel.vue'
+import { MULTI_SITE } from '../../allowedSites'
 import Tab5DailyTrendPanel from './components/Tab5DailyTrendPanel.vue'
 import Tab5ChannelsPanel from './components/Tab5ChannelsPanel.vue'
 import Tab5RewardsPanel from './components/Tab5RewardsPanel.vue'
@@ -358,7 +359,7 @@ onUnmounted(() => {
     <aside class="tab5-sidebar">
       <div class="sidebar-brand">
         <div class="brand-title">🗄️ 数据仓库 & 分析</div>
-        <div class="site-switcher-row">
+        <div v-if="MULTI_SITE" class="site-switcher-row">
           <button
             class="site-pill"
             :class="{ active: activeSiteId === '201' }"
@@ -376,7 +377,7 @@ onUnmounted(() => {
             106 (106124)
           </button>
         </div>
-        <div v-if="warehouseState.otherSiteSummary" class="other-site-status">
+        <div v-if="MULTI_SITE && warehouseState.otherSiteSummary" class="other-site-status">
           <span
             class="other-dot"
             :class="

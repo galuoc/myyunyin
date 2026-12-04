@@ -182,7 +182,7 @@ export class RecallDistributionRepository {
 
   /**
    * 配送后的领取情况：时间范围内的配送记录（tag 为 null 不限标识），逐条对上本机同步的优惠明细和充值
-   * - 配送的彩金：同账号、活动领取 (6-0)、金额相同、配送后创建的第一条优惠记录
+   * - 配送的彩金：同账号、自定义活动 (6-11)、活动 ID 相同（后台没返回活动 ID 的不比）、金额相同、配送后创建的第一条优惠记录
    * - 超级加倍奖励 (6-52)、成功充值：归到这个会员在它之前最近的一次配送
    */
   public claims(startTs: number, endTs: number, tag: string | null) {
@@ -249,13 +249,13 @@ export class RecallDistributionRepository {
       })
     }
 
-    // 优惠明细：活动领取 6-0（配送的彩金）和超级加倍 6-52
+    // 优惠明细：自定义活动 6-11（配送的彩金）和超级加倍 6-52
     const minTime = new Date(minTs + 7 * 3_600_000).toISOString().slice(0, 19).replace('T', ' ')
     const rewards: any[] = this.db
       .prepare(
-        `SELECT user_account, task_son_type, prize_amount, is_claimed, get_time, create_time, event_ts
+        `SELECT user_account, task_son_type, prize_amount, is_claimed, get_time, create_time, event_ts, activity_id
          FROM rewards
-         WHERE task_type = 6 AND task_son_type IN (0, 52) AND create_time >= ?
+         WHERE task_type = 6 AND task_son_type IN (11, 52) AND create_time >= ?
          ORDER BY create_time ASC`
       )
       .all(minTime)
@@ -272,10 +272,15 @@ export class RecallDistributionRepository {
         row.superDoubleAmount += Number(rw.prize_amount) || 0
         continue
       }
-      // 配送的彩金：金额相同、还没对上的最早一次配送
+      // 配送的彩金：同一个活动、金额相同、还没对上的最早一次配送
       const amount = Number(rw.prize_amount) || 0
+      const rwActivity = String(rw.activity_id || '')
       const cand = (byAccount.get(acc) || []).find(
-        (d) => !usedDist.has(Number(d.id)) && Math.abs(Number(d.amount) - amount) < 0.01 && Number(d.distribute_ts) - MATCH_TOLERANCE_MS <= ts
+        (d) =>
+          !usedDist.has(Number(d.id)) &&
+          (!rwActivity || rwActivity === String(d.activity_id)) &&
+          Math.abs(Number(d.amount) - amount) < 0.01 &&
+          Number(d.distribute_ts) - MATCH_TOLERANCE_MS <= ts
       )
       if (!cand) continue
       usedDist.add(Number(cand.id))

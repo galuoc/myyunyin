@@ -14,6 +14,7 @@ import Tab5RawOrdersPanel, { type Tab5RawFilterState } from '../tab5/components/
 import Tab5FourTabComparePanel from '../tab5/components/Tab5FourTabComparePanel.vue'
 import Tab5ChannelsPanel from '../tab5/components/Tab5ChannelsPanel.vue'
 import Tab6RecallPanel from './Tab6RecallPanel.vue'
+import { isSiteAllowed } from '../../allowedSites'
 import Tab6RecallClaimsPanel from './Tab6RecallClaimsPanel.vue'
 
 /**
@@ -40,6 +41,8 @@ const hasSavedPassword = ref(false)
 const isConnecting = ref(false)
 const connectError = ref('')
 const remoteSites = ref<Tab5WarehouseState[]>([])
+/** 对方电脑可能两个站点都有，这个包只显示能看的站点 */
+const allowedRemoteSites = computed(() => remoteSites.value.filter((s) => isSiteAllowed(s.siteId)))
 const activeSiteId = ref<Tab1SiteId>('201')
 const showConnectForm = ref(true)
 /** 已断开远程，改看本机 Tab5 的数据 */
@@ -337,7 +340,7 @@ onMounted(async () => {
         <div class="brand-sub mono">{{ useLocal ? '本机 Tab5 数据仓库' : isConnected ? serverUrlInput : '未连接' }}</div>
         <div v-if="isConnected" class="site-switcher-row">
           <button
-            v-for="s in remoteSites"
+            v-for="s in allowedRemoteSites"
             :key="s.siteId"
             class="site-pill"
             :class="{ active: activeSiteId === s.siteId }"

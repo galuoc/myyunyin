@@ -1,0 +1,24 @@
+{
+  "$comment": "打包类型：sites = 这个包能看的站点；appId / productName 不同的包可以装在同一台电脑，数据目录也分开；channel = 更新服务器上的更新通道（/update/<channel>/）。all 保持原来的 appId 和 win 通道，已装的程序照常更新",
+  "updateServerBase": "http://192.168.18.69:11190/update",
+  "variants": {
+    "all": {
+      "sites": ["201", "106"],
+      "productName": "后台管理",
+      "appId": "com.galuoz.4vbrowser",
+      "channel": "win"
+    },
+    "201": {
+      "sites": ["201"],
+      "productName": "后台管理-201",
+      "appId": "com.galuoz.4vbrowser.s201",
+      "channel": "win-201"
+    },
+    "106": {
+      "sites": ["106"],
+      "productName": "后台管理-106",
+      "appId": "com.galuoz.4vbrowser.s106",
+      "channel": "win-106"
+    }
+  }
+}

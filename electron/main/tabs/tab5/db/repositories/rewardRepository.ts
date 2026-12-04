@@ -29,8 +29,8 @@ export class RewardRepository {
     const stmt = this.db.prepare(`
       INSERT INTO rewards (
         record_key, user_id, user_account, task_type, task_son_type, task_name,
-        prize_amount, is_claimed, get_time, create_time, event_ts, event_date, currency, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        prize_amount, is_claimed, get_time, create_time, event_ts, event_date, currency, activity_id, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(record_key) DO UPDATE SET
         user_id = excluded.user_id,
         user_account = excluded.user_account,
@@ -44,6 +44,7 @@ export class RewardRepository {
         event_ts = excluded.event_ts,
         event_date = excluded.event_date,
         currency = excluded.currency,
+        activity_id = CASE WHEN excluded.activity_id <> '' THEN excluded.activity_id ELSE rewards.activity_id END,
         updated_at = excluded.updated_at
     `)
     withTransaction(this.db, () => {
@@ -74,6 +75,7 @@ export class RewardRepository {
           r.eventTs,
           r.eventDate,
           r.currency,
+          r.activityId || '',
           now
         )
       }

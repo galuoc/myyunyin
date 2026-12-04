@@ -3,7 +3,7 @@ import path from 'node:path'
 import { app, dialog, session, type WebContentsView } from 'electron'
 import { readConfig, writeConfig, type Tab5SitePersistedConfig } from '../../core/configStore'
 import { PARTITION_NAME } from '../../core/cookieStore'
-import { getTab1SiteProfile, type Tab1SiteId, type Tab1SiteProfile } from '../tab1/config'
+import { getTab1SiteProfile, isSiteAllowed, type Tab1SiteId, type Tab1SiteProfile } from '../tab1/config'
 import { executeTab2EncryptedRequest } from '../tab2/transportCrypto'
 import {
   TAB5_BACKFILL_PAGES_PER_TICK,
@@ -367,6 +367,8 @@ export class Tab5Controller {
     ) {
       this.retentionDays = Math.floor(siteCfg.retentionDays)
     }
+    // 这个包不能看的站点：不跑定时任务、不同步
+    if (!isSiteAllowed(this.siteProfile.id)) return
     this.startDailyOpScheduler()
     if (siteCfg.autoSyncEnabled === true) {
       const startupDelayMs = this.siteProfile.id === '201' ? 5000 : 8000
@@ -1583,7 +1585,7 @@ export class Tab5Controller {
       )}&timeType=${rewardTimeType}&testTierFilter=2${
         // 默认按记录 id 倒序；按领取时间倒序时新领取的记录（无论哪天创建）总在最前面，用于每分钟增量
         sortByGetTimeDesc ? '&sortField=getTime&sortDirection=desc' : ''
-      }&_=${Date.now()}`
+        }&_=${Date.now()}`
       const resp = await this.requestTab1Json({
         pathnameAndSearch: qs,
         method: 'GET',
@@ -1907,7 +1909,9 @@ export class Tab5Controller {
             ? 53
             : rawSonStr.includes('超级加倍')
               ? 52
-              : 0
+              : rawSonStr.includes('自定义活动')
+                ? 11
+                : 0
       const createRaw = rw?.createTime ?? rw?.createTimeFormatter ?? rw?.rewardTime ?? ''
       const createTs = parseTimestampMs(createRaw)
       const getRaw = rw?.getTime ?? rw?.getTimeFormatter ?? ''
@@ -1937,6 +1941,7 @@ export class Tab5Controller {
         eventTs,
         eventDate: formatDateFromTsOrText(eventTs, createRaw || getRaw),
         currency: pickStr(rw?.userCurrencyDesc, rw?.currency, rw?.currencyDesc),
+        activityId: pickStr(rw?.activityId, rw?.activity_id),
       })
     }
     return records
@@ -2147,7 +2152,7 @@ export class Tab5Controller {
     this.pushLog(
       true,
       `[${label}] ${day} 对账${reachedEnd ? '整天拉完' : '提前结束'}：请求 ${requests} 页 · 远端 ${remoteTotal} · 本地 ${localBefore}→${localAfter}` +
-        ` · 其中测试层级 ${testTierSeen} · 本地没有的 ${missingRows.length}`
+      ` · 其中测试层级 ${testTierSeen} · 本地没有的 ${missingRows.length}`
     )
     // 整天拉过一遍，或本地已追平远端（缺的已经入库）：
     // 远端、本地条数都不变时再拉也拿不到新东西，记下来以后跳过
@@ -2792,7 +2797,7 @@ export class Tab5Controller {
   }
 
   public async runSyncCycle(trigger: 'auto_start' | 'timer' | 'manual'): Promise<void> {
-    if (this.isSyncing) return
+    if (this.isSyncing || !isSiteAllowed(this.siteProfile.id)) return
     this.isSyncing = true
     this.shouldStopCurrentCycle = false
 
@@ -3158,7 +3163,7 @@ export class Tab5Controller {
       const resp = await this.requestTab1Json({
         pathnameAndSearch: '/rewardRecordAudit/batchAuditByIds',
         method: 'POST',
-        body: { auditStatus: 2, auditRemark: String(input?.remark ?? ''), getMethod: '2', idList: ids },
+        body: { auditStatus: 2, auditRemark: String(input?.remark ?? ''), getMethod: '1', idList: ids },
         noFallback: true,
       })
       const ok = !!resp && (resp.code === 200 || resp.code === 0)
@@ -3358,6 +3363,9 @@ export class Tab5Controller {
     pageSize?: number
     filters?: Record<string, any>
   }) {
+    if (!isSiteAllowed(this.siteProfile.id)) {
+      return { ok: false as const, error: `这个程序不能查看 ${this.siteProfile.id} 站点的数据` }
+    }
     const endDate =
       input.endDate && /^\d{4}-\d{2}-\d{2}$/.test(input.endDate)
         ? input.endDate
@@ -3539,7 +3547,9 @@ export class Tab5Controller {
                 ? 53
                 : rawSon.includes('超级加倍')
                   ? 52
-                  : 0
+                  : rawSon.includes('自定义活动')
+                    ? 11
+                    : 0
           const prize = parseMoney(rw?.prizeNum ?? rw?.prizeAmount ?? rw?.rewardMoney, 4)
           const isClaimed =
             Boolean(rw?.getTime) || rw?.isGet === '已领取' || Number(rw?.isGet) === 1 ? 1 : 0

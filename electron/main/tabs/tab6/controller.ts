@@ -8,6 +8,7 @@ import { app } from 'electron'
 import { readConfig, writeConfig } from '../../core/configStore'
 import { decryptKey, encryptKey } from '../tab5/aiAnalyst'
 import type { Tab5Controller } from '../tab5/controller'
+import { normalizeTab1SiteId } from '../tab1/config'
 import { TAB5_SHARE_DEFAULT_PORT } from '../tab5/shareServer'
 import { TAB6_REQUEST_TIMEOUT_MS } from './config'
 
@@ -66,7 +67,8 @@ export class Tab6Controller {
     return {
       serverUrl: s.serverUrl || '',
       hasPassword: !!this.getPassword(),
-      siteId: s.siteId === '106' ? '106' : '201',
+      // 只能看这个包允许的站点
+      siteId: normalizeTab1SiteId(s.siteId),
       useLocal: !!s.useLocal,
     }
   }
@@ -85,7 +87,7 @@ export class Tab6Controller {
       s.passwordEnc = k.enc
       s.passwordPlain = k.plain
     }
-    if (patch.siteId !== undefined) s.siteId = patch.siteId === '106' ? '106' : '201'
+    if (patch.siteId !== undefined) s.siteId = normalizeTab1SiteId(patch.siteId)
     if (patch.useLocal !== undefined) s.useLocal = !!patch.useLocal
     writeConfig({ tab6RemoteConfig: s })
     return this.getConfig()

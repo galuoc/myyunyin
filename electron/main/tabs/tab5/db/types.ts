@@ -98,6 +98,8 @@ export interface Tab5RewardRecord {
   eventTs: number
   eventDate: string
   currency: string
+  /** 后台返回了活动 ID 才有（自定义活动配送用来对上是哪个活动） */
+  activityId: string
   isTest?: number
 }
 
@@ -183,6 +185,7 @@ const REWARD_TYPE_LABELS: Record<number, string> = {
 export function getRewardTypeLabel(taskType: number, taskSonType: number): string {
   if (taskType === 6 && taskSonType === 53) return '天降宝箱 (6-53)'
   if (taskType === 6 && taskSonType === 52) return '超级加倍 (6-52)'
+  if (taskType === 6 && taskSonType === 11) return '自定义活动 (6-11)'
   const base = REWARD_TYPE_LABELS[taskType] || `类型 ${taskType}`
   return taskSonType > 0 ? `${base} (${taskType}-${taskSonType})` : `${base} (${taskType})`
 }

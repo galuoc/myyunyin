@@ -18,14 +18,31 @@ function parseHiddenTabs(raw?: string): string[] {
   )
 }
 
+/**
+ * 打包类型（build-variants.json）：VITE_BUILD_VARIANT = all / 201 / 106，默认 all
+ * 决定程序能看哪些站点、更新走哪个通道；scripts/build-release.mjs 打包时按类型设置
+ */
+function loadBuildVariant(name?: string) {
+  const cfg = JSON.parse(fs.readFileSync('build-variants.json', 'utf8'))
+  const key = String(name || 'all').trim() || 'all'
+  const v = cfg.variants?.[key]
+  if (!v) throw new Error(`build-variants.json 里没有打包类型「${key}」`)
+  const base = String(cfg.updateServerBase || '').replace(/\/+$/, '')
+  return { key, sites: v.sites as string[], feedUrl: `${base}/${v.channel}/` }
+}
+
 // https://vitejs.dev/config/
 export default defineConfig(({ command, mode }) => {
   fs.rmSync('dist-electron', { recursive: true, force: true })
 
   const env = loadEnv(mode, process.cwd(), '')
   const hiddenTabs = parseHiddenTabs(env.VITE_HIDDEN_TABS)
+  const variant = loadBuildVariant(env.VITE_BUILD_VARIANT)
   const sharedDefine = {
     __HIDDEN_TABS__: JSON.stringify(hiddenTabs),
+    __BUILD_VARIANT__: JSON.stringify(variant.key),
+    __ALLOWED_SITES__: JSON.stringify(variant.sites),
+    __UPDATE_FEED_URL__: JSON.stringify(variant.feedUrl),
   }
 
   const isServe = command === 'serve'
