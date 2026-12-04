@@ -28,6 +28,7 @@ import {
   type Tab5WithdrawRecord,
 } from './database'
 import { streamParseUserReportExcel } from './userExcelImporter'
+import { parseXlsxBufferToRows } from '../tab4/controller'
 import type { Tab5AiContext } from './aiAnalyst'
 
 export interface Tab5SyncLogItem {
@@ -2942,6 +2943,106 @@ export class Tab5Controller {
     }
     this.db.superDoubleRules.replaceAll(rows)
     this.pushLog(true, `已同步超级加倍档次 ${rows.length} 条`)
+  }
+
+  /**
+   * 召回赠送「导入超级加倍档次」：选表格并读出每行的档次名称和 4 阶充值金额 / 倍数（只读文件，不请求后台）
+   * 表头按本程序生成的方案表：档次名称（建议）、第N阶 充值金额、第N阶 倍数
+   */
+  public async pickSuperDoubleImportFile() {
+    const picked = await dialog.showOpenDialog({
+      title: '选择超级加倍档次表格',
+      filters: [{ name: 'Excel', extensions: ['xlsx'] }],
+      properties: ['openFile'],
+    })
+    if (picked.canceled || !picked.filePaths[0]) return { ok: true, canceled: true, fileName: '', items: [], errors: [] }
+    const file = picked.filePaths[0]
+    const rows = parseXlsxBufferToRows(fs.readFileSync(file))
+    const header = (rows[0] || []).map((h) => String(h || '').trim())
+    const cName = header.findIndex((h) => h.startsWith('档次名称'))
+    const tierCols: { recharge: number; mult: number }[] = []
+    for (let k = 1; k <= 10; k++) {
+      const recharge = header.indexOf(`第${k}阶 充值金额`)
+      const mult = header.indexOf(`第${k}阶 倍数`)
+      if (recharge < 0 || mult < 0) break
+      tierCols.push({ recharge, mult })
+    }
+    if (cName < 0 || tierCols.length === 0) {
+      return { ok: false, error: '表头不对：需要「档次名称」「第1阶 充值金额」「第1阶 倍数」…… 列（第一个工作表）' }
+    }
+    const items: { line: number; name: string; tiers: { rechargeAmount: number; bonusMultiple: number }[] }[] = []
+    const errors: string[] = []
+    for (let r = 1; r < rows.length; r++) {
+      const name = String(rows[r][cName] || '').trim()
+      if (!name) continue
+      const tiers = tierCols.map((c) => ({
+        rechargeAmount: Number(String(rows[r][c.recharge] || '').replace(/,/g, '')),
+        bonusMultiple: Number(String(rows[r][c.mult] || '').replace(/,/g, '')),
+      }))
+      if (tiers.some((t) => !(t.rechargeAmount > 0) || !(t.bonusMultiple > 0))) {
+        errors.push(`第 ${r + 1} 行「${name}」充值金额 / 倍数不是正数，已跳过`)
+        continue
+      }
+      items.push({ line: r + 1, name, tiers })
+    }
+    return { ok: true, canceled: false, fileName: path.basename(file), items, errors }
+  }
+
+  /**
+   * 在后台新增一个超级加倍档次（/superDoubleReward/saveOrUpdate，id = null），用窗口 1 的登录态；
+   * 固定字段照后台「按充值金额阶梯加倍、赠送金额的倍数、玩家自领」的现有档次
+   */
+  public async createSuperDoubleRule(input: any) {
+    const name = String(input?.name ?? '').trim()
+    if (!name || name.length > 100) return { ok: false, message: '档次名称为空或太长' }
+    const audit = Number(input?.auditMultiple)
+    const validDays = Number(input?.validDays)
+    const methodIds: number[] = Array.isArray(input?.rechargeMethodIds) ? input.rechargeMethodIds.map(Number) : []
+    const tiers: any[] = Array.isArray(input?.tiers) ? input.tiers : []
+    if (!(audit > 0)) return { ok: false, message: '稽核倍数要大于 0' }
+    if (!Number.isInteger(validDays) || validDays < 1 || validDays > 365) return { ok: false, message: '有效天数要是 1~365 的整数' }
+    if (methodIds.length === 0 || methodIds.some((n) => !Number.isInteger(n) || n <= 0)) return { ok: false, message: '充值方式 ID 不对' }
+    if (tiers.length === 0 || tiers.length > 10) return { ok: false, message: '阶梯数量不对' }
+    const tierBody = tiers.map((t) => ({
+      rechargeAmount: String(Number(t?.rechargeAmount)),
+      bonusMultiple: String(Number(t?.bonusMultiple)),
+      auditMultiple: String(audit),
+    }))
+    if (tierBody.some((t) => !(Number(t.rechargeAmount) > 0) || !(Number(t.bonusMultiple) > 0))) {
+      return { ok: false, message: '阶梯的充值金额 / 倍数要大于 0' }
+    }
+    const body = {
+      id: null,
+      name,
+      rewardRuleType: 1,
+      rechargeMethodIds: methodIds,
+      doubleMode: 3,
+      minRechargeAmount: null,
+      fixedMultiple: null,
+      randomMinMultiple: null,
+      randomMaxMultiple: null,
+      fixedAuditMultiple: null,
+      randomAuditMultiple: null,
+      tiers: tierBody,
+      maxBonusAmount: null,
+      auditPlatformType: 1,
+      auditPlatforms: null,
+      sendWay: 2,
+      validDays: String(validDays),
+      remark: '',
+      status: 1,
+    }
+    try {
+      const resp = await this.requestTab1Json({ pathnameAndSearch: '/superDoubleReward/saveOrUpdate', method: 'POST', body })
+      const ok = !!resp && (resp.code === 200 || resp.code === 0)
+      const message = String(resp?.msg ?? resp?.message ?? (resp ? `code ${resp.code}` : '后台没有返回'))
+      this.pushLog(ok, `新增超级加倍档次「${name}」${ok ? '成功' : `失败：${message}`}`)
+      return { ok, code: resp?.code ?? null, message }
+    } catch (err: any) {
+      const message = err?.message || String(err)
+      this.pushLog(false, `新增超级加倍档次「${name}」失败：${message}`)
+      return { ok: false, message }
+    }
   }
 
   /** 拉取一天的渠道统计并写入渠道留存 / 转化两张表，返回写入行数 */

@@ -460,6 +460,25 @@ export interface BrowserAPI {
       filters?: Record<string, any>
     }) => Promise<{ ok: true; menu: string; startDate: string; endDate: string; queryMs: number; data: any } | Tab6Error>
     getTab3Reports: () => Promise<({ ok: true } & Tab6ReportHistories) | Tab6Error>
+    /** 召回赠送：选超级加倍档次表格并读出来（本机） */
+    pickSuperDoubleImport: () => Promise<
+      | {
+          ok: true
+          canceled: boolean
+          fileName: string
+          items: { line: number; name: string; tiers: { rechargeAmount: number; bonusMultiple: number }[] }[]
+          errors: string[]
+        }
+      | { ok: false; error: string }
+    >
+    /** 召回赠送：在后台新增一个超级加倍档次（本机窗口 1 登录态） */
+    createSuperDoubleRule: (input: {
+      name: string
+      tiers: { rechargeAmount: number; bonusMultiple: number }[]
+      auditMultiple: number
+      validDays: number
+      rechargeMethodIds: number[]
+    }) => Promise<{ ok: boolean; code?: number | null; message: string }>
     /** 本机 Tab3 里报表一人工填写的列（窗口 6 当前站点，按日期），不回写对方电脑 */
     getManualFields: () => Promise<Record<string, { adCost?: number | null; otherTrafficCost?: number | null; withdrawFee?: number | null }>>
     /** 写进本机 Tab3，字段传 null 表示清空 */

@@ -289,6 +289,8 @@ contextBridge.exposeInMainWorld('browserAPI', {
     getInfo: () => ipcRenderer.invoke('tab6:get-info'),
     queryAnalytics: (input: any) => ipcRenderer.invoke('tab6:query-analytics', input),
     getTab3Reports: () => ipcRenderer.invoke('tab6:get-tab3-reports'),
+    pickSuperDoubleImport: () => ipcRenderer.invoke('tab6:super-double-pick-import'),
+    createSuperDoubleRule: (input: any) => ipcRenderer.invoke('tab6:super-double-create', input),
     getManualFields: () => ipcRenderer.invoke('tab6:get-manual-fields'),
     updateManualFields: (input: any) => ipcRenderer.invoke('tab6:update-manual-fields', input),
     syncDbToLocal: () => ipcRenderer.invoke('tab6:sync-db-to-local'),

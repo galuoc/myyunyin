@@ -11,6 +11,8 @@ const rows = computed<any[]>(() => (Array.isArray(props.data) ? props.data : pro
 const totalRecharge = computed<number | null>(() =>
   Array.isArray(props.data) || props.data?.totalRecharge === undefined ? null : Number(props.data.totalRecharge)
 )
+/** 数据来源的程序还是旧版本：返回的行里没有 isPatron 字段，也就没有养客 */
+const missingPatron = computed(() => rows.value.length > 0 && rows.value.every((r) => r.isPatron === undefined))
 const totalBonus = computed(() => Number(rows.value.reduce((s, r) => s + Number(r.totalAmount ?? 0), 0).toFixed(2)))
 const bonusRatio = computed(() =>
   totalRecharge.value && totalRecharge.value > 0 ? totalBonus.value / totalRecharge.value : null
@@ -20,12 +22,15 @@ const bonusRatio = computed(() =>
 <template>
   <div class="panel-card">
     <div class="panel-header">
-      <span>🎁 优惠彩金类型拆解（含天降宝箱 6-53 / 超级加倍 6-52）</span>
+      <span>🎁 优惠彩金类型拆解（含天降宝箱 6-53 / 超级加倍 6-52、养客）</span>
       <div class="bonus-summary">
         <span>总彩金 <b class="mono highlight-purple">{{ formatNumberWithCommas(totalBonus) }}</b></span>
         <span>总充值 <b class="mono">{{ totalRecharge === null ? '-' : formatNumberWithCommas(totalRecharge) }}</b></span>
         <span>彩金占总充值 <b class="mono text-emerald">{{ bonusRatio === null ? '-' : formatRatioValue(bonusRatio) }}</b></span>
       </div>
+    </div>
+    <div v-if="missingPatron" class="patron-warn">
+      ⚠️ 查数据的程序还是旧版本，没有养客数据：本机请完全退出程序再打开；连远程的请对方更新程序并重启
     </div>
     <div class="table-wrap">
       <table class="data-table">
@@ -48,8 +53,8 @@ const bonusRatio = computed(() =>
           <tr v-for="rw in rows || []" :key="`${rw.taskType}-${rw.taskSonType}`">
             <td class="font-bold">{{ rw.label }}</td>
             <td class="text-right mono">{{ formatNumberWithCommas(rw.totalCount) }}</td>
-            <td class="text-right mono">{{ formatNumberWithCommas(rw.claimedCount) }}</td>
-            <td class="text-right mono text-emerald">{{ formatRatioValue(rw.claimRate) }}</td>
+            <td class="text-right mono">{{ rw.isPatron ? '-' : formatNumberWithCommas(rw.claimedCount) }}</td>
+            <td class="text-right mono text-emerald">{{ rw.isPatron ? '-' : formatRatioValue(rw.claimRate) }}</td>
             <td class="text-right mono">{{ formatNumberWithCommas(rw.uniqueUsers) }}</td>
             <td class="text-right mono highlight-purple font-bold">
               {{ formatNumberWithCommas(rw.totalAmount) }}
@@ -72,6 +77,14 @@ const bonusRatio = computed(() =>
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px;
+}
+
+.patron-warn {
+  padding: 8px 16px;
+  font-size: 12px;
+  color: #b45309;
+  background: #fffbeb;
+  border-bottom: 1px solid #fde68a;
 }
 
 .bonus-summary {

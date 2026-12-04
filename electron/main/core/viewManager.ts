@@ -1653,6 +1653,16 @@ export class ViewManager {
       if (!controllers) return TAB6_LOCAL_DISABLED
       return controllers[this.tab6Controller.getConfig().siteId].queryAnalytics(input || {})
     })
+    // 导入超级加倍档次：不管窗口 6 连没连远程，都用本机窗口 1 的后台登录态写入（不经过共享服务）
+    const tab6SuperDoubleController = () => this.tab5Controllers?.[this.tab6Controller.getConfig().siteId] ?? null
+    ipcMain.handle('tab6:super-double-pick-import', () => {
+      const c = tab6SuperDoubleController()
+      return c ? c.pickSuperDoubleImportFile() : { ok: false, error: '本机数据仓库（Tab5）未启用，无法导入' }
+    })
+    ipcMain.handle('tab6:super-double-create', (_, input: any) => {
+      const c = tab6SuperDoubleController()
+      return c ? c.createSuperDoubleRule(input || {}) : { ok: false, message: '本机数据仓库（Tab5）未启用，无法导入' }
+    })
     ipcMain.handle('tab6:get-tab3-reports', () => {
       const cfg = this.tab6Controller.getConfig()
       if (!cfg.useLocal) return this.tab6Controller.getTab3Reports()

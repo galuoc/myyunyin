@@ -35,9 +35,21 @@ export class RankingAnalytics {
       )
       .all(startDate, endDate)
 
-    const grandTotal = rows.reduce((s, r) => s + Number(r.totalAmount ?? 0), 0)
+    // 养客：patrons 表当日「手动开启 (op_type=1)」的预设养客金额，和运营报表的「养客」列同口径（人数按会员去重）
+    const patron: any = this.db
+      .prepare(
+        `SELECT COUNT(*) AS totalCount,
+                COUNT(DISTINCT NULLIF(COALESCE(NULLIF(account3d_id, ''), NULLIF(user_id, ''), user_account), '')) AS uniqueUsers,
+                COALESCE(SUM(preset_amount), 0) AS totalAmount
+         FROM patrons
+         WHERE op_type = 1 AND event_date >= ? AND event_date <= ?`
+      )
+      .get(startDate, endDate)
+    const patronTotal = Number(Number(patron?.totalAmount ?? 0).toFixed(2))
 
-    return rows.map((r) => {
+    const grandTotal = rows.reduce((s, r) => s + Number(r.totalAmount ?? 0), 0) + patronTotal
+
+    const result = rows.map((r) => {
       const taskType = Number(r.taskType ?? 0)
       const taskSonType = Number(r.taskSonType ?? 0)
       const totalCount = Number(r.totalCount ?? 0)
@@ -55,8 +67,30 @@ export class RankingAnalytics {
         totalAmount,
         avgPerUser: uniqueUsers > 0 ? Number((totalAmount / uniqueUsers).toFixed(2)) : 0,
         share: grandTotal > 0 ? totalAmount / grandTotal : 0,
+        isPatron: false,
       }
     })
+    const patronCount = Number(patron?.totalCount ?? 0)
+    // 没有养客记录也列出来（金额 0），方便确认这一类有没有算进去
+    {
+      const uniqueUsers = Number(patron?.uniqueUsers ?? 0)
+      result.push({
+        taskType: 15,
+        taskSonType: 0,
+        label: '养客（手动开启预设金额）',
+        totalCount: patronCount,
+        // 养客没有领取的概念，已领取 / 领取率前端显示 -
+        claimedCount: patronCount,
+        claimRate: 1,
+        uniqueUsers,
+        totalAmount: patronTotal,
+        avgPerUser: uniqueUsers > 0 ? Number((patronTotal / uniqueUsers).toFixed(2)) : 0,
+        share: grandTotal > 0 ? patronTotal / grandTotal : 0,
+        isPatron: true,
+      })
+      result.sort((a, b) => b.totalAmount - a.totalAmount)
+    }
+    return result
   }
 
   public getTopUsers(input: {

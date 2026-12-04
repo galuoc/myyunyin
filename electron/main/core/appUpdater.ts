@@ -10,7 +10,7 @@ import { readConfig } from './configStore'
  * - 开发模式（npm run dev）不支持
  */
 
-export const APP_UPDATE_DEFAULT_URL = 'http://192.168.18.47:8190/update/win/'
+export const APP_UPDATE_DEFAULT_URL = 'http://192.168.18.69:11190/update/win/'
 
 export interface AppUpdateState {
   status: 'idle' | 'checking' | 'downloading' | 'downloaded' | 'error'
@@ -101,7 +101,7 @@ export function setupAppUpdater(getWindow: () => BrowserWindow | null): void {
     if (state.status === 'checking' || state.status === 'downloading') return { ...state }
     setState({ status: 'checking', error: '' })
     // 失败由 'error' 事件统一处理
-    autoUpdater.checkForUpdates().catch(() => {})
+    autoUpdater.checkForUpdates().catch(() => { })
     return { ...state }
   })
 }

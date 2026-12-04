@@ -1,6 +1,9 @@
 import { ipcMain, type WebContentsView } from 'electron'
 import { formatNowTimeText, readConfig, writeConfig } from '../../core/configStore'
 import { scheduleCookieSnapshot } from '../../core/cookieStore'
+
+/** 周四任务：apply 全部修改；restore 全部恢复（手动）；restoreOrder 周四 23:59 恢复活动 / 轮播图；restoreRate 周五 00:00 恢复通道赠送比例 */
+export type Tab1ThursdayMode = 'apply' | 'restore' | 'restoreOrder' | 'restoreRate'
 import { TAB1_ALL_ALLOWED_ORIGINS, type Tab1SiteId } from './config'
 import { TAB1_INJECTED_SCRIPT } from './injectedScript'
 
@@ -405,7 +408,7 @@ export class Tab1Controller {
     }
   }
 
-  public async executeThursdayTask(mode: 'apply' | 'restore', source = '定时任务') {
+  public async executeThursdayTask(mode: Tab1ThursdayMode, source = '定时任务') {
     if (this.isTaskExecuting) return this.getPayload()
     this.isTaskExecuting = true
 
@@ -426,7 +429,7 @@ export class Tab1Controller {
         return this.getPayload()
       }
 
-      const safeMode = mode === 'restore' ? 'restore' : 'apply'
+      const safeMode: Tab1ThursdayMode = (['apply', 'restore', 'restoreOrder', 'restoreRate'] as const).includes(mode) ? mode : 'apply'
       const safeSource = JSON.stringify(source)
       const result = await wc.executeJavaScript(
         `window.__AUTO_SCRIPT__ && window.__AUTO_SCRIPT__.executeTask('${safeMode}', ${safeSource})`,
@@ -607,12 +610,14 @@ export class Tab1Controller {
           this.state.logs = this.state.logs.slice(0, 30)
         } else if (Array.isArray(res.pushedRecords) && res.pushedRecords.length > 0) {
           const steps = res.pushedRecords.map((r: any) => ({
-            name: `#${r.orderId} ${r.userAccount} (${r.orderStatusFormatter})`,
+            name: `${r.orderStatusFormatter} ${(r.userAccounts || []).length}人：${(r.userAccounts || []).join(',')}`,
             ok: Boolean(r.ok),
             message: r.ok
               ? `已推送并审核(${(r.approvedMsgIds || []).join(',') || '通过'})`
               : r.error || '失败',
           }))
+          // 删除已过期消息的结果也记进同一条日志
+          if (Array.isArray(res.cleanupSteps)) steps.push(...res.cleanupSteps)
           this.state.logs.unshift({
             ok: res.pushedRecords.every((r: any) => r.ok),
             mode: 'recharge_push',
@@ -1087,6 +1092,17 @@ export class Tab1Controller {
     }
 
     if (!this.state.enabled || this.isTaskExecuting) return
+
+    // 周五 00:00：充值通道赠送比例改回 0.02
+    if (now.getDay() === 5 && hour === 0 && minute === 0) {
+      const slotKey = `${dateKey}_restoreRate`
+      if (this.state.lastTriggeredSlot !== slotKey) {
+        this.state.lastTriggeredSlot = slotKey
+        this.saveState()
+        this.executeThursdayTask('restoreRate', '周五 00:00 自动定时')
+      }
+    }
+
     if (now.getDay() !== 4) return
 
     if (hour === 0 && minute === 0) {
@@ -1103,7 +1119,7 @@ export class Tab1Controller {
       if (this.state.lastTriggeredSlot !== slotKey) {
         this.state.lastTriggeredSlot = slotKey
         this.saveState()
-        this.executeThursdayTask('restore', '周四 23:59 自动定时')
+        this.executeThursdayTask('restoreOrder', '周四 23:59 自动定时')
       }
     }
   }

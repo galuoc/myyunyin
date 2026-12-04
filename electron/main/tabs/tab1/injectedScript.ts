@@ -31,8 +31,12 @@ export const TAB1_INJECTED_SCRIPT = `
       targetId: '50',
       restoreAfterId: '49',
     },
-    recharge: {
-      id: 20,
+    // 充值通道展示规则：周四 00:00 改 0.04，周五 00:00 改回 0.02
+    payChannelRates: {
+      targets: [
+        { ruleId: 3, accountCode: 'QRIS' },
+        { ruleId: 1, accountCode: '203001' },
+      ],
       applyRate: '0.04',
       restoreRate: '0.02',
     },
@@ -236,68 +240,98 @@ export const TAB1_INJECTED_SCRIPT = `
   }
 
   // ==========================================
-  // 5. 业务模块三：三方充值费率维护 (RechargeTripartite: id=20)
+  // 5. 业务模块三：充值通道展示规则赠送比例 (payChannelDisplayRule)
+  //    周四 00:00 改成 applyRate，周五 00:00 改回 restoreRate；只改目标通道的 giveRate，其他通道原样提交
   // ==========================================
-  async function fetchRechargeTripartiteDetail(id = CONFIG.recharge.id) {
+  async function fetchPayChannelRule(ruleId) {
     const response = await fetch(
-      getApiBase() + 'rechargeTripartite/getById?id=' + id,
+      getApiBase() + 'payChannelDisplayRule/detail?id=' + ruleId + '&_=' + Date.now(),
       {
         method: 'GET',
         headers: getStandardHeaders(false),
         credentials: 'include',
       }
     );
-
     if (!response.ok) {
-      throw new Error('获取充值配置详情失败 (HTTP ' + response.status + ')');
+      throw new Error('获取充值通道规则 id=' + ruleId + ' 失败 (HTTP ' + response.status + ')');
     }
     const res = await response.json();
-    if (!res || !res.data) {
-      throw new Error('未获取到 id=' + id + ' 的三方充值详情数据');
+    const data = res && res.data;
+    if (!data) {
+      throw new Error('未获取到充值通道规则 id=' + ruleId + ' 的详情 (请确认已登录后台)');
     }
-    return res.data;
+    return data;
   }
 
-  function buildRechargeTripartitePayload(detail, targetRate) {
-    return {
-      id: String(detail.id),
-      currency: (detail.currencyIdList || []).map(String),
-      clientType: (detail.clientTypeIdList || []).map(String),
-      icon: detail.icon || '',
-      requireUsername: String(detail.requireUsername ?? '0'),
-      comment: detail.comment || '',
-      rechargeEnableStatus: String(detail.rechargeEnableStatus ?? '1'),
-      rechargeFeeRate: String(detail.rechargeFeeRate ?? '0'),
-      rechargeMinMoney: String(detail.rechargeMinMoney ?? '10000'),
-      rechargeMaxMoney: String(detail.rechargeMaxMoney ?? '10000000'),
-      rechargeGiveRate: String(targetRate),
-      rechargeRecommendAmounts: detail.rechargeRecommendAmounts || '',
-      rechargeFriendlyReminder: detail.rechargeFriendlyReminder || '',
-      withdrawEnableStatus: String(detail.withdrawEnableStatus ?? '1'),
-      withdrawFeeRate: String(detail.withdrawFeeRate ?? '0'),
-      withdrawMinMoney: String(detail.withdrawMinMoney ?? '50000'),
-      withdrawMaxMoney: String(detail.withdrawMaxMoney ?? '50000000'),
-      withdrawRecommendAmounts: detail.withdrawRecommendAmounts || '',
-      withdrawFriendlyReminder: detail.withdrawFriendlyReminder || '',
+  // 详情里的通道列表：优先常见字段名，否则找第一个元素带 accountCode 的数组
+  function findPayChannelItems(data) {
+    const isItems = (v) => Array.isArray(v) && v.length > 0 && v[0] && v[0].accountCode !== undefined;
+    if (isItems(data)) return data;
+    for (const key of ['items', 'itemList', 'details', 'channels', 'list']) {
+      if (isItems(data[key])) return data[key];
+    }
+    for (const v of Object.values(data)) {
+      if (isItems(v)) return v;
+    }
+    return null;
+  }
+
+  async function updatePayChannelGiveRate(ruleId, accountCode, targetRate) {
+    const detail = await fetchPayChannelRule(ruleId);
+    const items = findPayChannelItems(detail);
+    if (!items) {
+      throw new Error('充值通道规则 id=' + ruleId + ' 的详情里没有通道列表');
+    }
+    const target = items.find((it) => String(it.accountCode) === String(accountCode));
+    if (!target) {
+      throw new Error('充值通道规则 id=' + ruleId + ' 里没有通道 ' + accountCode);
+    }
+    const before = target.giveRate;
+    const payload = {
+      id: ruleId,
+      items: items.map((it) => ({
+        accountCode: it.accountCode,
+        enableStatus: it.enableStatus,
+        minMoney: it.minMoney ?? null,
+        maxMoney: it.maxMoney ?? null,
+        giveRate: String(it.accountCode) === String(accountCode) ? Number(targetRate) : (it.giveRate ?? null),
+      })),
     };
-  }
 
-  async function updateRechargeGiveRate(targetRate) {
-    const detail = await fetchRechargeTripartiteDetail(CONFIG.recharge.id);
-    const payload = buildRechargeTripartitePayload(detail, targetRate);
-
-    const response = await fetch(getApiBase() + 'rechargeTripartite/update', {
+    const response = await fetch(getApiBase() + 'payChannelDisplayRule/updateItems', {
       method: 'POST',
       headers: getStandardHeaders(true),
       credentials: 'include',
       body: JSON.stringify(payload),
     });
-
     if (!response.ok) {
       const errText = await response.text();
-      throw new Error('更新充值赠送比例失败 (HTTP ' + response.status + '): ' + errText);
+      throw new Error('更新通道赠送比例失败 (HTTP ' + response.status + '): ' + errText);
     }
-    return await response.json();
+    const res = await response.json();
+    if (res && res.code !== undefined && res.code !== 200 && res.code !== 0) {
+      throw new Error(res.msg || res.message || ('code ' + res.code));
+    }
+
+    // 回读确认
+    const after = findPayChannelItems(await fetchPayChannelRule(ruleId)) || [];
+    const now = after.find((it) => String(it.accountCode) === String(accountCode));
+    if (!now || Number(now.giveRate) !== Number(targetRate)) {
+      throw new Error('提交后回读 giveRate=' + (now ? now.giveRate : '无') + '，未变成 ' + targetRate);
+    }
+    return { msg: (before ?? '空') + ' → ' + now.giveRate };
+  }
+
+  async function runPayChannelRates(steps, targetRate) {
+    for (const t of CONFIG.payChannelRates.targets) {
+      const name = '通道 ' + t.accountCode + '(规则' + t.ruleId + ') → ' + targetRate;
+      try {
+        const res = await updatePayChannelGiveRate(t.ruleId, t.accountCode, targetRate);
+        steps.push({ name, ok: true, message: res.msg || '成功' });
+      } catch (err) {
+        steps.push({ name, ok: false, message: err.message || '执行失败' });
+      }
+    }
   }
 
   // ==========================================
@@ -349,15 +383,24 @@ export const TAB1_INJECTED_SCRIPT = `
   // ==========================================
   // 7. 周四批量执行入口
   // ==========================================
+  // mode：apply = 周四 00:00 全部修改；restore = 全部恢复（手动）；
+  //       restoreOrder = 周四 23:59 只恢复活动 / 轮播图；restoreRate = 周五 00:00 只恢复通道赠送比例
   async function executeTask(mode = 'apply', source = '定时任务') {
     const isApply = mode === 'apply';
-    const title = isApply
-      ? '【周四 00:00 修改】(' + source + ')'
-      : '【周四 23:59 恢复】(' + source + ')';
+    const doOrder = mode !== 'restoreRate';
+    const doRate = mode !== 'restoreOrder';
+    const title =
+      mode === 'apply'
+        ? '【周四 00:00 修改】(' + source + ')'
+        : mode === 'restoreOrder'
+          ? '【周四 23:59 恢复活动/轮播图】(' + source + ')'
+          : mode === 'restoreRate'
+            ? '【周五 00:00 恢复通道赠送比例】(' + source + ')'
+            : '【恢复】(' + source + ')';
 
     const steps = [];
 
-    try {
+    if (doOrder) try {
       const res = isApply ? await applyActivityTop() : await restoreActivityOrder();
       steps.push({
         name: isApply ? '活动(227置顶)' : '活动(227恢复至215后)',
@@ -372,7 +415,7 @@ export const TAB1_INJECTED_SCRIPT = `
       });
     }
 
-    try {
+    if (doOrder) try {
       const res = isApply ? await applyPromotionTop() : await restorePromotionOrder();
       steps.push({
         name: isApply ? '轮播图(50置顶)' : '轮播图(50恢复至49后)',
@@ -387,22 +430,11 @@ export const TAB1_INJECTED_SCRIPT = `
       });
     }
 
-    const targetRate = isApply
-      ? CONFIG.recharge.applyRate
-      : CONFIG.recharge.restoreRate;
-    try {
-      const res = await updateRechargeGiveRate(targetRate);
-      steps.push({
-        name: '充值比例(' + targetRate + ')',
-        ok: true,
-        message: res?.msg || '成功',
-      });
-    } catch (err) {
-      steps.push({
-        name: '充值比例(' + targetRate + ')',
-        ok: false,
-        message: err.message || '执行失败',
-      });
+    if (doRate) {
+      await runPayChannelRates(
+        steps,
+        isApply ? CONFIG.payChannelRates.applyRate : CONFIG.payChannelRates.restoreRate
+      );
     }
 
     const allOk = steps.every((s) => s.ok);
@@ -437,7 +469,7 @@ export const TAB1_INJECTED_SCRIPT = `
   }
 
   async function keepAlivePing() {
-    const url = getBaseUrl() + '/rechargeTripartite/getById?id=' + CONFIG.recharge.id + '&_=' + Date.now();
+    const url = getBaseUrl() + '/payChannelDisplayRule/detail?id=' + CONFIG.payChannelRates.targets[0].ruleId + '&_=' + Date.now();
     const res = await fetch(url, {
       method: 'GET',
       headers: {
@@ -575,7 +607,7 @@ export const TAB1_INJECTED_SCRIPT = `
   }
 
   async function fetchAnnouncementList() {
-    const url = getBaseUrl() + '/message/announcement/list?title=&status=&language=&currency=&announcementType=&_=' + Date.now();
+    const url = getBaseUrl() + '/message/announcement/list?offset=0&limit=100&title=&status=&language=&currency=&announcementType=&_=' + Date.now();
     const res = await fetchWithTimeout(url, {
       method: 'GET',
       headers: {
@@ -620,6 +652,55 @@ export const TAB1_INJECTED_SCRIPT = `
       throw new Error(json?.msg || ('审核消息(ID=' + id + ')返回失败'));
     }
     return json;
+  }
+
+  async function deleteAnnouncementById(id) {
+    const res = await fetchWithTimeout(getBaseUrl() + '/message/announcement/del', {
+      method: 'POST',
+      headers: {
+        Accept: '*/*',
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+        lang: 'zh-CN',
+      },
+      credentials: 'include',
+      body: JSON.stringify({ id: String(id) }),
+    }, 15000);
+    if (!res.ok) {
+      throw new Error('删除消息(ID=' + id + ')失败: HTTP ' + res.status);
+    }
+    const json = await res.json();
+    if (!json || json.code !== 200) {
+      throw new Error(json?.msg || ('删除消息(ID=' + id + ')返回失败'));
+    }
+    return json;
+  }
+
+  // 拉到的消息列表里状态是「已过期」的逐条删除；删除失败不影响推送结果
+  async function deleteExpiredAnnouncements(msgList) {
+    const deletedIds = [];
+    const errors = [];
+    for (const m of msgList) {
+      if (String(m?.status || '').trim() !== '已过期' || !m?.id) continue;
+      try {
+        await deleteAnnouncementById(m.id);
+        deletedIds.push(m.id);
+      } catch (err) {
+        errors.push(err.message || ('删除 ' + m.id + ' 失败'));
+      }
+    }
+    return { deletedIds, errors };
+  }
+
+  function expiredCleanupStep(cleanup) {
+    if (!cleanup || (cleanup.deletedIds.length === 0 && cleanup.errors.length === 0)) return null;
+    return {
+      name: '删除已过期消息',
+      ok: cleanup.errors.length === 0,
+      message:
+        (cleanup.deletedIds.length ? '已删 ' + cleanup.deletedIds.length + ' 条 (ID: ' + cleanup.deletedIds.join(', ') + ')' : '') +
+        (cleanup.errors.length ? ' 失败: ' + cleanup.errors.join('; ') : ''),
+    };
   }
 
   async function pollRechargeAndPush(options = {}) {
@@ -693,31 +774,41 @@ export const TAB1_INJECTED_SCRIPT = `
     const pushedRecords = [];
     const todayStr = getTodayDateString();
 
+    // 本次拉到、状态已是支付成功 / 支付失败的订单：按状态分两组，每组一条消息推给这组全部用户
+    const groups = { success: [], fail: [] };
+    const cleanupSteps = [];
     for (const order of pendingOrdersInList) {
-      const orderId = Number(order.id);
       const statusText = order?.orderStatusFormatter;
-
       if (!TARGET_WITHDRAW_STATUSES.includes(statusText)) {
         continue;
       }
-
-      const userAccount = String(order.userAccount || '').trim();
-      if (!userAccount) {
-        pendingSet.delete(orderId);
+      if (!String(order.userAccount || '').trim()) {
+        pendingSet.delete(Number(order.id));
         continue;
       }
+      groups[statusText === '支付成功' ? 'success' : 'fail'].push(order);
+    }
 
-      const isSuccess = statusText === '支付成功';
-      const activeTitleTpl = isSuccess ? successTitleTemplate : failTitleTemplate;
-      const activeContentTpl = isSuccess ? successContentTemplate : failContentTemplate;
-      const renderedTitle = renderTemplateText(activeTitleTpl, order).trim();
-      const renderedContent = renderTemplateText(activeContentTpl, order).trim();
+    for (const key of ['success', 'fail']) {
+      const orders = groups[key];
+      if (orders.length === 0) continue;
+      const isSuccess = key === 'success';
+      const users = Array.from(new Set(orders.map((o) => String(o.userAccount).trim())));
+      const statusText = isSuccess ? '支付成功' : '支付失败';
+      // 一条消息发多人：模板里的 {字段} 只有这组订单都一样时才替换成值，否则留空（如 {userAccount}）
+      const common = {};
+      for (const k of Object.keys(orders[0] || {})) {
+        const v = orders[0][k];
+        common[k] = orders.every((o) => o[k] === v) ? v : '';
+      }
+      const renderedTitle = renderTemplateText(isSuccess ? successTitleTemplate : failTitleTemplate, common).trim();
+      const renderedContent = renderTemplateText(isSuccess ? successContentTemplate : failContentTemplate, common).trim();
 
       try {
         await createAnnouncementPush({
           title: renderedTitle,
           content: renderedContent,
-          userAccount,
+          userAccount: users.join(','),
           dateStr: todayStr,
         });
 
@@ -733,22 +824,24 @@ export const TAB1_INJECTED_SCRIPT = `
           await approveAnnouncementById(msgItem.id);
           approvedMsgIds.push(msgItem.id);
         }
+        const cleanupStep = expiredCleanupStep(await deleteExpiredAnnouncements(msgList));
+        if (cleanupStep) cleanupSteps.push(cleanupStep);
 
-        pendingSet.delete(orderId);
-
+        for (const o of orders) pendingSet.delete(Number(o.id));
         pushedRecords.push({
           ok: true,
-          orderId,
-          userAccount,
+          orderIds: orders.map((o) => Number(o.id)),
+          userAccounts: users,
           orderStatusFormatter: statusText,
           title: renderedTitle,
           approvedMsgIds,
         });
       } catch (err) {
+        // 失败的订单留在待推缓存，下一轮再一起推
         pushedRecords.push({
           ok: false,
-          orderId,
-          userAccount,
+          orderIds: orders.map((o) => Number(o.id)),
+          userAccounts: users,
           orderStatusFormatter: statusText,
           title: renderedTitle,
           error: err.message || '推送或审核异常',
@@ -758,12 +851,12 @@ export const TAB1_INJECTED_SCRIPT = `
 
     if (pushedRecords.length > 0) {
       const toastSteps = pushedRecords.map((r) => ({
-        name: '#' + r.orderId + ' ' + r.userAccount + ' (' + r.orderStatusFormatter + ')',
+        name: r.orderStatusFormatter + ' ' + r.userAccounts.length + '人 (' + r.orderIds.length + '单)',
         ok: r.ok,
         message: r.ok
           ? '已推送并审核(' + (r.approvedMsgIds.join(',') || '完成') + ')'
           : r.error || '失败',
-      }));
+      })).concat(cleanupSteps);
       showPageToast(
         '提现状态消息推送',
         toastSteps,
@@ -780,9 +873,10 @@ export const TAB1_INJECTED_SCRIPT = `
       latestListId: maxIdInList,
       pendingOrderIds: remainingPendingIds,
       pushedRecords,
+      cleanupSteps,
       message:
         pushedRecords.length > 0
-          ? '已推 ' + pushedRecords.length + ' 条 | 待推缓存: ' + remainingPendingIds.length + ' 条'
+          ? '已推 ' + pushedRecords.reduce((n, r) => n + (r.ok ? r.userAccounts.length : 0), 0) + ' 人 | 待推缓存: ' + remainingPendingIds.length + ' 条'
           : '最新ID: ' + nextBaselineId + ' | 待推缓存: ' + remainingPendingIds.length + ' 条',
     };
   }
@@ -879,6 +973,8 @@ export const TAB1_INJECTED_SCRIPT = `
         ok: true,
         message: approvedMsgIds.length > 0 ? ('ID: ' + approvedMsgIds.join(', ')) : '已完成',
       });
+      const cleanupStep = expiredCleanupStep(await deleteExpiredAnnouncements(msgList));
+      if (cleanupStep) steps.push(cleanupStep);
     } catch (err) {
       steps.push({
         name: '新用户消息推送',
@@ -887,7 +983,8 @@ export const TAB1_INJECTED_SCRIPT = `
       });
     }
 
-    const allOk = steps.every((s) => s.ok);
+    // 删除已过期消息失败不算推送失败
+    const allOk = steps.every((s) => s.ok || s.name === '删除已过期消息');
     showPageToast('新用户消息推送 (层级13)', steps, allOk);
 
     return {
@@ -1007,6 +1104,8 @@ export const TAB1_INJECTED_SCRIPT = `
         ok: true,
         message: approvedMsgIds.length > 0 ? ('ID: ' + approvedMsgIds.join(', ')) : '已完成',
       });
+      const cleanupStep = expiredCleanupStep(await deleteExpiredAnnouncements(msgList));
+      if (cleanupStep) steps.push(cleanupStep);
     } catch (err) {
       steps.push({
         name: '自定义多用户推送',
@@ -1015,7 +1114,8 @@ export const TAB1_INJECTED_SCRIPT = `
       });
     }
 
-    const allOk = steps.every((s) => s.ok);
+    // 删除已过期消息失败不算推送失败
+    const allOk = steps.every((s) => s.ok || s.name === '删除已过期消息');
     showPageToast('自定义多用户消息推送', steps, allOk);
 
     return {

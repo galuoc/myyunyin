@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { formatNumberWithCommas } from '../tab3/utils/formatters'
 import { buildWorksheetXml, triggerMultiSheetXlsxDownload, type ExcelCellItem } from '../tab3/utils/excelExport'
 import { useVirtualRows } from '../../composables/useVirtualRows'
+import Tab6SuperDoubleImport from './Tab6SuperDoubleImport.vue'
 
 /**
  * 召回赠送（超级加倍）：① 按「距今未充值 / 未登录天数、累计充值」筛出首充过的老会员
@@ -295,6 +296,9 @@ async function loadRules(force = false) {
     rulesLoading.value = false
   }
 }
+
+const showImport = ref(false)
+const ruleNameList = computed(() => rules.value.map((r) => r.name))
 
 const ruleById = computed(() => new Map(rules.value.map((r) => [String(r.id), r])))
 const ruleName = (id: string) => (id ? ruleById.value.get(String(id))?.name || `#${id}（后台已没有）` : '')
@@ -862,9 +866,18 @@ function exportExcel() {
           超级加倍档次 {{ rules.length }} 个（启用且有阶梯、参与自动匹配的 {{ candidateRules.length }} 个），{{ rulesLoading ? '正在从后台同步...' : `上次同步 ${rulesSyncedText}` }}
         </span>
         <button class="btn-mini" :disabled="rulesLoading" @click="loadRules(true)">🔄 刷新档次</button>
+        <button class="btn-mini" @click="showImport = true">📤 导入档次到后台</button>
         <span v-if="rulesError" class="text-red text-xs">⚠️ {{ rulesError }}</span>
       </div>
     </div>
+
+    <Tab6SuperDoubleImport
+      v-if="showImport"
+      :site-id="siteId"
+      :existing-names="ruleNameList"
+      :refresh-rules="() => loadRules(true)"
+      @close="showImport = false"
+    />
 
     <!-- 档位弹窗 -->
     <div v-if="showTierDialog" class="modal-mask" @click.self="closeTierDialog">

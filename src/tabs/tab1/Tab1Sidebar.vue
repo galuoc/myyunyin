@@ -536,6 +536,8 @@ function getLogModeLabel(mode: string): string {
   if (mode === 'batch_user_push') return '👥 多用户推送'
   if (mode === 'recharge_push') return '📨 提现推送'
   if (mode === 'apply') return '🔧 周四修改'
+  if (mode === 'restoreOrder') return '♻️ 周四恢复排序'
+  if (mode === 'restoreRate') return '♻️ 周五恢复比例'
   return '♻️ 周四恢复'
 }
 
@@ -1149,34 +1151,34 @@ onUnmounted(() => {
         <div class="form-group" style="border-color: rgba(16, 185, 129, 0.35)">
           <div class="form-label">
             <span style="color: #34d399; font-weight: 600">模版一：【支付成功】推送模版</span>
-            <span class="form-hint">支持 {userAccount}、加粗与换行</span>
+            <span class="form-hint">每次拉到的同状态用户合并成一条消息推送；{字段} 只有这批订单都相同时才替换，{userAccount} 等每人不同的会留空</span>
           </div>
           <input
             v-model="successTitleInput"
             class="text-input"
             type="text"
-            placeholder="成功标题，如：提现成功通知 - {userAccount}"
+            placeholder="成功标题，如：提现成功通知"
           />
           <RichTextContentEditor
             v-model="successContentInput"
-            placeholder="成功内容（支持粘贴加粗与换行），如：尊敬的 {userAccount}，您的提现已到账！"
+            placeholder="成功内容（支持粘贴加粗与换行），如：尊敬的会员，您的提现已到账！"
           />
         </div>
 
         <div class="form-group" style="border-color: rgba(245, 158, 11, 0.35)">
           <div class="form-label">
             <span style="color: #fbbf24; font-weight: 600">模版二：【支付失败】推送模版</span>
-            <span class="form-hint">支持 {userAccount}、加粗与换行</span>
+            <span class="form-hint">每次拉到的同状态用户合并成一条消息推送；{字段} 只有这批订单都相同时才替换，{userAccount} 等每人不同的会留空</span>
           </div>
           <input
             v-model="failTitleInput"
             class="text-input"
             type="text"
-            placeholder="失败标题，如：提现失败提醒 - {userAccount}"
+            placeholder="失败标题，如：提现失败提醒"
           />
           <RichTextContentEditor
             v-model="failContentInput"
-            placeholder="失败内容（支持粘贴加粗与换行），如：尊敬的 {userAccount}，您的提现订单未完成（{orderStatusFormatter}），请重新发起。"
+            placeholder="失败内容（支持粘贴加粗与换行），如：尊敬的会员，您的提现订单未完成（{orderStatusFormatter}），请重新发起。"
           />
         </div>
 
@@ -1328,7 +1330,7 @@ onUnmounted(() => {
             <ul class="rule-desc">
               <li>活动管理：将 ID <b>227</b> 置顶</li>
               <li>轮播图管理：将 ID <b>50</b> 置顶</li>
-              <li>三方充值 (id=20)：赠送比例改为 <b>0.04</b></li>
+              <li>充值通道规则 3 的 <b>QRIS</b>、规则 1 的 <b>203001</b>：赠送比例 giveRate 改为 <b>0.04</b></li>
             </ul>
           </div>
 
@@ -1340,7 +1342,17 @@ onUnmounted(() => {
             <ul class="rule-desc">
               <li>活动管理：将 ID <b>227</b> 恢复至 <b>215</b> 之后</li>
               <li>轮播图管理：将 ID <b>50</b> 恢复至 <b>49</b> 之后</li>
-              <li>三方充值 (id=20)：赠送比例恢复 <b>0.02</b></li>
+            </ul>
+          </div>
+
+          <div class="rule-item">
+            <div class="rule-title restore">
+              <span>③ 周五 00:00 自动恢复赠送比例</span>
+              <span>每周五 00:00</span>
+            </div>
+            <ul class="rule-desc">
+              <li>充值通道规则 3 的 <b>QRIS</b>、规则 1 的 <b>203001</b>：赠送比例 giveRate 改回 <b>0.02</b></li>
+              <li>「立即执行恢复」会同时恢复活动、轮播图和赠送比例</li>
             </ul>
           </div>
         </div>
