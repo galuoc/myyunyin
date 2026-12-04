@@ -206,6 +206,9 @@ const summary = computed(() => {
     notFound: list.filter((r) => r.claimStatus === 'notFound').length,
     superDoubleUsers: new Set(list.filter((r) => r.superDoubleCount > 0).map((r) => r.account)).size,
     superDoubleAmount: sum((r) => r.superDoubleAmount),
+    superDoubleCount: sum((r) => r.superDoubleCount),
+    unclaimed: list.filter((r) => r.claimStatus === 'unclaimed').length,
+    rechargeCount: sum((r) => r.rechargeCount),
     rechargeUsers: new Set(list.filter((r) => r.rechargeCount > 0).map((r) => r.account)).size,
     rechargeAmount: sum((r) => r.rechargeAmount),
   }
@@ -382,6 +385,22 @@ function exportExcel() {
             </tr>
             <tr v-if="padBottom > 0" class="pad-row" :style="{ height: `${padBottom}px` }"><td colspan="12"></td></tr>
           </tbody>
+          <!-- 汇总：跟着当前筛选，固定在表格底部 -->
+          <tfoot v-if="filtered.length > 0">
+            <tr>
+              <td colspan="3" class="font-bold">汇总（{{ formatNumberWithCommas(summary.count) }} 条）</td>
+              <td colspan="2" class="mono">{{ formatNumberWithCommas(summary.users) }} 人</td>
+              <td class="text-right mono font-bold">{{ formatNumberWithCommas(summary.amount) }}</td>
+              <td></td>
+              <td class="mono" :title="`已领取 ${summary.claimed} / 未领取 ${summary.unclaimed} / 未找到 ${summary.notFound}`">
+                <span class="text-emerald">已领 {{ summary.claimed }}</span> · 未领 {{ summary.unclaimed }} · 未找到 {{ summary.notFound }}
+              </td>
+              <td class="mono">领取率 {{ pct(summary.claimRate) }}</td>
+              <td class="text-right mono font-bold text-emerald">{{ formatNumberWithCommas(summary.claimedAmount) }}</td>
+              <td class="text-right mono">{{ summary.superDoubleCount }} 次 / {{ formatNumberWithCommas(summary.superDoubleAmount) }}</td>
+              <td class="text-right mono">{{ summary.rechargeCount }} 笔 / {{ formatNumberWithCommas(summary.rechargeAmount) }}</td>
+            </tr>
+          </tfoot>
         </table>
       </div>
       <div class="panel-note">
@@ -518,6 +537,16 @@ function exportExcel() {
   background: #f1f5f9;
   /* border-collapse 下边框不跟着 sticky 走，用阴影画底线 */
   box-shadow: inset 0 -1px 0 #cbd5e1;
+}
+
+.list-wrap .data-table tfoot td {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  background: #f1f5f9;
+  font-weight: 600;
+  white-space: nowrap;
+  box-shadow: inset 0 1px 0 #cbd5e1;
 }
 
 .sort-th {

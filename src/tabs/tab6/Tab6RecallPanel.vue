@@ -331,7 +331,9 @@ async function query() {
     // 旧版本充值日期不带金额：按充值总额百分比算出来都是 0
     else if (
       !recallMode &&
-      !res.data.rechargeDateAmounts &&
+      // 看数据本身：有充值日期的会员里没有一条带金额（日期:金额）才算旧版本
+      !res.data.rows.some((r: RecallRow) => (r.rechargeDates ?? '').includes(':')) &&
+      res.data.rows.some((r: RecallRow) => !!r.rechargeDates) &&
       p.tiers.some((t) => t.dayRules.some((d) => d.kind === 'date' && toNum(d.rechargePct) !== null))
     ) {
       error.value = '查数据的程序还是旧版本，没有每天的充值金额，按充值总额百分比算出来都是 0。本机请完全退出程序再打开；连远程的请对方更新程序并重启'
@@ -608,13 +610,26 @@ function randKey(seed: number, userId: string): number {
   return h >>> 0
 }
 
-type MatchedRow = RecallRow & { tierIdx: number; dayIdx: number; amount: [number, number] | null }
+type MatchedRow = RecallRow & {
+  tierIdx: number
+  dayIdx: number
+  amount: [number, number] | null
+  /** 命中的是充值日期行（按充值总额 %）时：那几天的充值总额，其他 = null */
+  rangeSum: number | null
+}
 
 /** 命中档位后的全部会员（抽次数、抽金额前） */
 const matchedRows = computed<MatchedRow[]>(() =>
   rows.value.map((r) => {
     const res = resolveTier(r)
-    return { ...r, tierIdx: res?.tierIdx ?? -1, dayIdx: res?.dayIdx ?? -1, amount: res?.amount ?? null }
+    const d = res && res.dayIdx >= 0 ? plan.value.tiers[res.tierIdx].dayRules[res.dayIdx] : null
+    return {
+      ...r,
+      tierIdx: res?.tierIdx ?? -1,
+      dayIdx: res?.dayIdx ?? -1,
+      amount: res?.amount ?? null,
+      rangeSum: d && usesRechargePct(d) ? Number(rechargeSumBetween(r, d.dateStart, d.dateEnd).toFixed(2)) : null,
+    }
   })
 )
 
@@ -886,9 +901,10 @@ function copyColumn(key: 'userId' | 'account') {
 function exportExcel() {
   const list = computedRows.value
   if (list.length === 0) return
+  const withRange = mode.value === 'recharge'
   const headers = [
     '会员ID', '账号', '注册渠道', 'VIP', '注册时间', '首充时间', '首充金额', '累计充值', '累计提现', '充提差', '盈余率',
-    '余额', '充值笔数', '近两天平均充值', '最后充值时间', '未充值天数', '最后登录时间', '未登录天数', '命中档位', '档次ID', '档次名称', '档次占比', '第几次', '赠送金额',
+    '余额', '充值笔数', '近两天平均充值', '最后充值时间', '未充值天数', '最后登录时间', '未登录天数', '命中档位', '档次ID', '档次名称', '档次占比', '第几次', ...(withRange ? ['区间充值'] : []), '赠送金额',
   ]
   const title: ExcelCellItem[] = [
     {
@@ -921,9 +937,10 @@ function exportExcel() {
     ruleName(r.ruleId),
     ratiosText(r.ruleRatios),
     `${r.seq}/${r.times}`,
+    ...(withRange ? [r.rangeSum ?? '-'] : []),
     { value: r.bonus, customStyleIdx: 22 } as ExcelCellItem,
   ])
-  const widths = [12, 16, 16, 6, 20, 20, 12, 14, 14, 14, 10, 12, 9, 14, 30, 10, 20, 10, 22, 8, 36, 10, 8, 12]
+  const widths = [12, 16, 16, 6, 20, 20, 12, 14, 14, 14, 10, 12, 9, 14, 30, 10, 20, 10, 22, 8, 36, 10, 8, ...(withRange ? [14] : []), 12]
   const last = String.fromCharCode(64 + headers.length)
   const xml = buildWorksheetXml([title, head, ...dataRows], widths, 1, [`A1:${last}1`], 22, 2)
   const d = new Date()
@@ -1312,21 +1329,22 @@ function exportExcel() {
               <th>档次ID</th>
               <th>档次名称</th>
               <th class="text-right">档次占比</th>
+              <th v-if="mode === 'recharge'" class="text-right" title="命中的充值日期行那几天的成功充值总额，赠送金额按它的百分比算">区间充值</th>
               <th class="text-right">赠送金额</th>
               <th class="text-right" :title="sentHeadTitle">已送</th>
             </tr>
           </thead>
           <tbody>
             <tr v-if="isLoading">
-              <td colspan="22" class="empty-cell">查询中...</td>
+              <td colspan="23" class="empty-cell">查询中...</td>
             </tr>
             <tr v-else-if="computedRows.length === 0">
-              <td colspan="22" class="empty-cell">
+              <td colspan="23" class="empty-cell">
                 {{ rows.length > 0 ? '没有会员命中赠送档位，请检查方案' : '没有符合条件的会员' }}
               </td>
             </tr>
             <template v-else>
-              <tr v-if="padTop > 0" class="pad-row" :style="{ height: `${padTop}px` }"><td colspan="22"></td></tr>
+              <tr v-if="padTop > 0" class="pad-row" :style="{ height: `${padTop}px` }"><td colspan="23"></td></tr>
               <tr v-for="{ row: r, index: i } in visibleRows" :key="r.rowKey" :style="{ height: `${LIST_ROW_HEIGHT}px` }">
                 <td class="mono">{{ i + 1 }}</td>
                 <td class="mono">{{ r.userId }}</td>
@@ -1357,12 +1375,13 @@ function exportExcel() {
                 <td class="mono">{{ r.ruleId || '-' }}</td>
                 <td :title="r.ruleId ? ruleTitleById(r.ruleId) : ''">{{ ruleName(r.ruleId) || (r.ruleMiss ? '（没有档次在占比范围内，留空）' : '-') }}</td>
                 <td class="text-right mono" :title="ratiosText(r.ruleRatios)">{{ ratiosText(r.ruleRatios) || '-' }}</td>
+                <td v-if="mode === 'recharge'" class="text-right mono">{{ r.rangeSum === null ? '-' : formatNumberWithCommas(r.rangeSum) }}</td>
                 <td class="text-right mono font-bold text-emerald">{{ formatNumberWithCommas(r.bonus) }}</td>
                 <td class="text-right" :title="sentTitle(r.account)">
                   <span v-if="sentText(r.account)" class="sent-badge">✔ {{ sentText(r.account) }}</span>
                 </td>
               </tr>
-              <tr v-if="padBottom > 0" class="pad-row" :style="{ height: `${padBottom}px` }"><td colspan="22"></td></tr>
+              <tr v-if="padBottom > 0" class="pad-row" :style="{ height: `${padBottom}px` }"><td colspan="23"></td></tr>
             </template>
           </tbody>
         </table>

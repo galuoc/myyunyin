@@ -53,6 +53,13 @@ const lastRun = ref<{ time: string; activityId: string; tag: string; okBatches: 
   })()
 )
 
+/** 按充值日期菜单手动填了活动 ID：用它配送，并且不开超级加倍 */
+const customActivity = computed(() => props.source === 'recharge' && !!String(settings.value.rechargeActivityId ?? '').trim())
+/** 这次配送用的活动 ID */
+const activityId = computed(() =>
+  customActivity.value ? String(settings.value.rechargeActivityId).trim() : String(settings.value.activityId).trim()
+)
+
 const sentCount = (account: string) => props.sentStats.get(account)?.count ?? 0
 
 /** 按「送过的怎么处理」筛出这次要送的名单行，并统计跳过原因 */
@@ -64,12 +71,14 @@ const plan = computed(() => {
   let noRule = 0
   let zero = 0
   let sent = 0
-  for (const r of props.rows) {
+  for (const row of props.rows) {
+    // 手动活动 ID 不开超级加倍：档次清空，也不因为没档次跳过
+    const r = customActivity.value ? { ...row, ruleId: '' } : row
     if (!(r.amount > 0) || !r.account) {
       zero++
       continue
     }
-    if (!r.ruleId && !s.includeNoRule) {
+    if (!r.ruleId && !s.includeNoRule && !customActivity.value) {
       noRule++
       continue
     }
@@ -144,7 +153,7 @@ const error = ref('')
 function checkSettings(): boolean {
   error.value = ''
   const s = settings.value
-  if (!/^\d+$/.test(String(s.activityId).trim())) error.value = '活动 ID 要是数字'
+  if (!/^\d+$/.test(activityId.value)) error.value = '活动 ID 要是数字'
   else if (!(Number(s.playCodeMul) >= 0) || String(s.playCodeMul).trim() === '') error.value = '打码倍数要填数字'
   else if (!(Number(s.playCodeLimit) >= 0) || String(s.playCodeLimit).trim() === '') error.value = '打码限制要填数字'
   else if (!String(s.tag).trim()) error.value = '请填配送标识（用来记录和判断是否送过）'
@@ -159,7 +168,7 @@ async function sendBatch(b: Batch): Promise<void> {
   try {
     const s = settings.value
     const res = await window.browserAPI.tab6.recallDistribute({
-      activityId: String(s.activityId).trim(),
+      activityId: activityId.value,
       tag: String(s.tag).trim(),
       users: b.users.map((u) => ({ account: u.account, userId: u.userId })),
       amount: b.amount,
@@ -182,7 +191,7 @@ async function sendBatch(b: Batch): Promise<void> {
           userId: u.userId,
           amount: b.amount,
           ruleId: b.ruleId,
-          activityId: String(s.activityId).trim(),
+          activityId: activityId.value,
           distributeTime: res.distributeTime || '',
           distributeTs: res.distributeTs || Date.now(),
         }))
@@ -204,7 +213,7 @@ async function run(list: Batch[]) {
   const people = list.reduce((s, b) => s + b.users.length, 0)
   const amount = list.reduce((s, b) => s + b.amount * b.users.length, 0)
   const ok = window.confirm(
-    `将在 ${props.siteId} 后台活动 ${settings.value.activityId} 配送 ${list.length} 批、${people} 人次，合计 ${formatNumberWithCommas(amount)}，标识「${settings.value.tag}」，确定？`
+    `将在 ${props.siteId} 后台活动 ${activityId.value}${customActivity.value ? '（不开超级加倍）' : ''} 配送 ${list.length} 批、${people} 人次，合计 ${formatNumberWithCommas(amount)}，标识「${settings.value.tag}」，确定？`
   )
   if (!ok) return
   busy.value = true
@@ -236,7 +245,7 @@ async function run(list: Batch[]) {
     const pad = (n: number) => String(n).padStart(2, '0')
     lastRun.value = {
       time: `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`,
-      activityId: String(settings.value.activityId),
+      activityId: activityId.value,
       tag: String(settings.value.tag),
       okBatches,
       failBatches,
@@ -297,8 +306,7 @@ async function loadAudits() {
   try {
     const res = await window.browserAPI.tab6.rewardAuditList()
     if (!res.ok) throw new Error(res.error || '获取审核列表失败')
-    const activityId = String(settings.value.activityId).trim()
-    const mine = res.items.filter((x) => x.activityId === activityId)
+    const mine = res.items.filter((x) => x.activityId === activityId.value)
     auditOtherCount.value = res.items.length - mine.length
     auditItems.value = mine.map((x) => ({ ...x, status: 'pending', message: '' }))
     auditLoaded.value = true
@@ -313,7 +321,7 @@ async function loadAudits() {
 async function approveAll() {
   const list = auditPending.value.slice()
   if (list.length === 0) return
-  if (!window.confirm(`审核通过活动 ${settings.value.activityId} 的 ${list.length} 条待审核记录，合计 ${formatNumberWithCommas(auditAmount.value)}，确定？`)) return
+  if (!window.confirm(`审核通过活动 ${activityId.value} 的 ${list.length} 条待审核记录，合计 ${formatNumberWithCommas(auditAmount.value)}，确定？`)) return
   auditBusy.value = true
   stopping.value = false
   try {
@@ -372,6 +380,13 @@ const statusText = (b: Batch) =>
           <input v-model="settings.playCodeMul" class="num-input short" />
           <span class="form-label">打码限制</span>
           <input v-model="settings.playCodeLimit" class="num-input short" />
+        </div>
+        <div v-if="source === 'recharge'" class="form-row">
+          <span class="form-label">手动活动 ID</span>
+          <input v-model="settings.rechargeActivityId" class="num-input short" placeholder="不填" />
+          <span class="text-muted text-xs">
+            {{ customActivity ? `用活动 ${activityId} 配送，不开超级加倍（名单里的档次不用）` : '不填 = 用上面的活动 ID，按名单档次开超级加倍' }}
+          </span>
         </div>
         <div class="form-row">
           <span class="form-label">前台备注</span>
@@ -468,7 +483,7 @@ const statusText = (b: Batch) =>
           <label class="check"><input v-model="auditOnlyList" type="checkbox" :disabled="auditBusy" /> 只审核名单里的账号</label>
           <template v-if="auditLoaded">
             <span class="text-xs">
-              活动 {{ settings.activityId }} 待审核 <b>{{ auditItems.length }}</b> 条，这次要审核 <b>{{ auditPending.length }}</b> 条（合计
+              活动 {{ activityId }} 待审核 <b>{{ auditItems.length }}</b> 条，这次要审核 <b>{{ auditPending.length }}</b> 条（合计
               <b class="text-emerald">{{ formatNumberWithCommas(auditAmount) }}</b>），已通过 {{ auditOk }}，失败 {{ auditFail }}
               <span class="text-muted">（其他活动的待审核 {{ auditOtherCount }} 条不动）</span>
             </span>

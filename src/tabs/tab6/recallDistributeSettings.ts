@@ -20,6 +20,8 @@ export interface RecallDistributeSettings {
   /** 送过的怎么处理：照送 / 送过就不送 / 送满 N 次不再送 */
   repeatMode: 'send' | 'skipSent' | 'maxTimes'
   maxTimes: string
+  /** 按充值日期菜单手动填的活动 ID：填了就用它配送，并且不开超级加倍（空 = 用上面的活动 ID） */
+  rechargeActivityId: string
 }
 
 const pad = (n: number) => String(n).padStart(2, '0')
@@ -40,6 +42,7 @@ function defaults(): RecallDistributeSettings {
     onlyThisTag: true,
     repeatMode: 'skipSent',
     maxTimes: '1',
+    rechargeActivityId: '',
   }
 }
 
