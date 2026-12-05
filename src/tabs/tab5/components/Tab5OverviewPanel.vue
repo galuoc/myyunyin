@@ -146,6 +146,19 @@ function confirmAndClearChannelStats() {
 
 const rebateRows = computed<any[]>(() => props.analyticsData?.dailyRebateStats || [])
 
+/** 平均用户充值：区间成功充值金额 ÷ 充值人数；人均笔数、每笔金额 */
+const avgRecharge = computed(() => {
+  const d = props.analyticsData || {}
+  const users = Number(d.rechargeUsers ?? 0)
+  const orders = Number(d.rechargeSuccessOrders ?? 0)
+  const amount = Number(d.rechargeAmount ?? 0)
+  return {
+    amount: users > 0 ? Number((amount / users).toFixed(2)) : 0,
+    orders: users > 0 ? Number((orders / users).toFixed(2)) : 0,
+    perOrder: orders > 0 ? Number((amount / orders).toFixed(2)) : 0,
+  }
+})
+
 const rebateSummary = computed(() => {
   let dep = 0
   let reb = 0
@@ -253,10 +266,24 @@ const rebateSummary = computed(() => {
       <div class="kpi-label">优惠彩金总额</div>
       <div class="kpi-val mono">{{ formatNumberWithCommas(analyticsData.rewardAmount) }}</div>
       <div class="kpi-sub">
+        <template v-if="analyticsData.patronAmount !== undefined">
+          优惠 {{ formatNumberWithCommas(analyticsData.rewardOnlyAmount) }} + 养客
+          {{ formatNumberWithCommas(analyticsData.patronAmount) }} ·
+        </template>
+        <span v-else class="text-red" title="查数据的程序是旧版本，优惠彩金总额没有算养客；更新并重启后会含养客">未含养客（数据端旧版本）·</span>
         占充值 {{ formatRatioValue(analyticsData.rewardToDepositRatio) }} · 已领
         {{ formatNumberWithCommas(analyticsData.rewardClaimedRecords) }}/{{
           formatNumberWithCommas(analyticsData.rewardRecords)
         }}
+      </div>
+    </div>
+    <div class="kpi-card accent-amber">
+      <div class="kpi-label">平均用户充值金额</div>
+      <div class="kpi-val mono">{{ formatNumberWithCommas(avgRecharge.amount) }}</div>
+      <div class="kpi-sub">
+        充值 {{ formatNumberWithCommas(analyticsData.rechargeAmount) }} ÷
+        {{ formatNumberWithCommas(analyticsData.rechargeUsers) }} 人 · 人均
+        {{ avgRecharge.orders }} 笔 · 每笔 {{ formatNumberWithCommas(avgRecharge.perOrder) }}
       </div>
     </div>
   </div>

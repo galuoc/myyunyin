@@ -474,6 +474,10 @@ export interface BrowserAPI {
       filters?: Record<string, any>
     }) => Promise<{ ok: true; menu: string; startDate: string; endDate: string; queryMs: number; data: any } | Tab6Error>
     getTab3Reports: () => Promise<({ ok: true } & Tab6ReportHistories) | Tab6Error>
+    /** 1 USD = 多少印尼盾 / 越南盾（ExchangeRate-API，主进程缓存 1 小时） */
+    getUsdRates: (
+      force?: boolean
+    ) => Promise<{ ok: true; rates: { IDR: number; VND: number }; updatedAt: number; stale?: boolean } | { ok: false; error: string }>
     /** 召回赠送：选超级加倍档次表格并读出来（本机） */
     /** 导入配送：选 .xlsx，解析所有工作表的会员账号 / 彩金 / 会员ID */
     pickGiftImport: () => Promise<

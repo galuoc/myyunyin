@@ -6,6 +6,7 @@ import {
   buildWorksheetXml,
   triggerMultiSheetXlsxDownload,
 } from '../../tab3/utils/excelExport'
+import { buildUsdNoteSheet } from '../../tab3/utils/fourTabComputations'
 import Tab5GiftCohortUsersDialog from './Tab5GiftCohortUsersDialog.vue'
 
 const props = defineProps<{
@@ -15,6 +16,8 @@ const props = defineProps<{
   endDate: string
   /** Tab6 远程查看：会员明细经共享服务查对方电脑 */
   remote?: boolean
+  /** 金额已换算成 USD 时的汇率说明：导出时表名、文件名标 USD，并多一张说明表 */
+  usdNote?: string
 }>()
 
 const selectedDate = ref('')
@@ -314,9 +317,20 @@ function downloadCombinedExcel() {
     })
   }
 
+  if (props.usdNote) {
+    // 统计表已换算 USD；会员明细是另外查的，仍是本币
+    for (const sh of sheets) {
+      const isDetail = sh.name.includes('会员_')
+      sh.name = (isDetail ? `${sh.name}(本币)` : `${sh.name}(USD)`).slice(0, 31)
+    }
+    sheets.push({
+      name: '币种说明',
+      xml: buildUsdNoteSheet(props.usdNote, ['会员明细表（表名带「本币」的）没有换算，仍是印尼盾 / 越南盾']),
+    })
+  }
   triggerMultiSheetXlsxDownload(
     sheets,
-    `首存养客综合分析报表_${props.startDate}_${props.endDate}.xlsx`
+    `首存养客综合分析报表${props.usdNote ? '_USD' : ''}_${props.startDate}_${props.endDate}.xlsx`
   )
 }
 </script>

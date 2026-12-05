@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import type {
   Tab1SiteId,
   Tab5SyncSource,
@@ -52,6 +52,89 @@ const useLocal = ref(false)
 const isConnected = computed(() => remoteSites.value.length > 0)
 const dataSideLabel = computed(() => (useLocal.value ? '本机' : '对方'))
 const siteState = computed(() => remoteSites.value.find((s) => s.siteId === activeSiteId.value) || null)
+
+// ===== 运营报表换算 USD：汇率从 ExchangeRate-API 取（勾选状态存在本机） =====
+const USD_CURRENCY: Record<Tab1SiteId, { name: string; code: 'IDR' | 'VND' }> = {
+  '201': { name: '印尼盾', code: 'IDR' },
+  '106': { name: '越南盾', code: 'VND' },
+}
+const USD_KEY = 'tab6CompareUsd'
+const usdEnabled = ref(
+  (() => {
+    try {
+      return !!JSON.parse(localStorage.getItem(USD_KEY) || 'null')?.enabled
+    } catch {
+      return false
+    }
+  })()
+)
+const usdRates = ref<{ IDR: number; VND: number } | null>(null)
+const usdUpdatedAt = ref(0)
+const usdStale = ref(false)
+const usdLoading = ref(false)
+const usdError = ref('')
+async function loadUsdRates(force = false) {
+  usdLoading.value = true
+  usdError.value = ''
+  try {
+    const res = await window.browserAPI.tab6.getUsdRates(force)
+    if (!res.ok) throw new Error(res.error)
+    usdRates.value = res.rates
+    usdUpdatedAt.value = res.updatedAt
+    usdStale.value = !!res.stale
+  } catch (err: any) {
+    usdError.value = err?.message || String(err)
+  } finally {
+    usdLoading.value = false
+  }
+}
+watch(
+  usdEnabled,
+  (on) => {
+    try {
+      localStorage.setItem(USD_KEY, JSON.stringify({ enabled: on }))
+    } catch {}
+    if (on && !usdRates.value) void loadUsdRates()
+  },
+  { immediate: true }
+)
+/** 当前站点 1 USD = 多少本币 */
+const siteUsdRate = computed(() => {
+  const n = usdRates.value?.[USD_CURRENCY[activeSiteId.value].code] ?? 0
+  return n > 0 ? n : null
+})
+/** 传给报表的汇率：没勾选或还没拿到汇率 = null（按本币） */
+const compareUsdRate = computed(() => (usdEnabled.value ? siteUsdRate.value : null))
+/** 原始数据纵览：金额字段（xxxAmount、充提差、手续费）按汇率换算，人数 / 笔数 / 比例不动 */
+const OVERVIEW_MONEY_KEYS = new Set(['netDiff', 'withdrawFee'])
+function overviewToUsd(v: any, rate: number, key = ''): any {
+  if (Array.isArray(v)) return v.map((x) => overviewToUsd(x, rate))
+  if (v && typeof v === 'object') {
+    const out: any = {}
+    for (const [k, x] of Object.entries(v)) out[k] = overviewToUsd(x, rate, k)
+    return out
+  }
+  if (typeof v === 'number' && (/Amount$/.test(key) || OVERVIEW_MONEY_KEYS.has(key))) return Number((v / rate).toFixed(2))
+  return v
+}
+const overviewData = computed(() =>
+  activeMenu.value === 'overview' && compareUsdRate.value && analyticsData.value
+    ? overviewToUsd(analyticsData.value, compareUsdRate.value)
+    : analyticsData.value
+)
+
+/** 导出 Excel 用的汇率说明 */
+const usdNoteText = computed(() =>
+  siteUsdRate.value
+    ? `1 USD = ${formatNumberWithCommas(Number(siteUsdRate.value.toFixed(2)))} ${USD_CURRENCY[activeSiteId.value].name}（ExchangeRate-API${usdUpdatedText.value ? `，汇率更新于 ${usdUpdatedText.value}` : ''}）`
+    : ''
+)
+const usdUpdatedText = computed(() => {
+  if (!usdUpdatedAt.value) return ''
+  const d = new Date(usdUpdatedAt.value)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getMonth() + 1}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+})
 
 // ===== 查询 =====
 const activeMenu = ref<Tab6Menu>('overview')
@@ -521,6 +604,20 @@ onMounted(async () => {
           <button class="btn-refresh" :disabled="isQuerying || !isConnected" @click="loadAnalytics">
             {{ isQuerying ? '查询中...' : '刷新分析' }}
           </button>
+          <template v-if="activeMenu === 'compare' || activeMenu === 'overview'">
+            <label class="usd-toggle" title="金额按 ExchangeRate-API 的汇率换算成美元展示，人数 / 笔数 / 比例不变">
+              <input v-model="usdEnabled" type="checkbox" /> 换算为USD
+            </label>
+            <span v-if="usdEnabled" class="usd-rate" :title="usdUpdatedText ? `汇率更新时间 ${usdUpdatedText}（ExchangeRate-API，每天更新）` : ''">
+              <template v-if="usdLoading && !siteUsdRate">获取汇率中...</template>
+              <span v-else-if="usdError && !siteUsdRate" class="usd-error">⚠️ {{ usdError }}（按本币显示）</span>
+              <template v-else-if="siteUsdRate">
+                1 USD = <b class="mono">{{ formatNumberWithCommas(Number(siteUsdRate.toFixed(2))) }}</b> {{ USD_CURRENCY[activeSiteId].name }}
+                <span v-if="usdStale" class="usd-error">（获取最新汇率失败，用的上次的）</span>
+              </template>
+              <button class="usd-refresh" :disabled="usdLoading" title="重新获取汇率" @click="loadUsdRates(true)">🔄</button>
+            </span>
+          </template>
         </div>
       </header>
 
@@ -548,7 +645,7 @@ onMounted(async () => {
         <template v-else>
           <Tab5OverviewPanel
             v-if="activeMenu === 'overview' && siteState"
-            :analytics-data="analyticsData"
+            :analytics-data="overviewData"
             :warehouse-state="siteState"
             checking-source=""
             :missing-check-result="null"
@@ -561,6 +658,8 @@ onMounted(async () => {
             :start-date="startDate"
             :end-date="endDate"
             :remote-tab3="remoteTab3"
+            :usd-rate="compareUsdRate"
+            :usd-note="usdNoteText"
           />
 
           <Tab5ChannelsPanel v-else-if="activeMenu === 'channels'" :data="analyticsData" />
@@ -738,5 +837,43 @@ onMounted(async () => {
   margin: 12px 0 0;
   color: #64748b;
   font-size: 12px;
+}
+
+.usd-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #334155;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.usd-rate {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: #475569;
+  white-space: nowrap;
+}
+
+.usd-error {
+  color: #dc2626;
+}
+
+.usd-refresh {
+  padding: 1px 6px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  background: #ffffff;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.usd-refresh:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 </style>

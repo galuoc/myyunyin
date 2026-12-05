@@ -289,6 +289,7 @@ contextBridge.exposeInMainWorld('browserAPI', {
     getInfo: () => ipcRenderer.invoke('tab6:get-info'),
     queryAnalytics: (input: any) => ipcRenderer.invoke('tab6:query-analytics', input),
     getTab3Reports: () => ipcRenderer.invoke('tab6:get-tab3-reports'),
+    getUsdRates: (force?: boolean) => ipcRenderer.invoke('tab6:usd-rates', force),
     pickSuperDoubleImport: () => ipcRenderer.invoke('tab6:super-double-pick-import'),
     pickGiftImport: () => ipcRenderer.invoke('tab6:gift-import-pick'),
     createSuperDoubleRule: (input: any) => ipcRenderer.invoke('tab6:super-double-create', input),

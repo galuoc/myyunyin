@@ -400,6 +400,18 @@ export function collectRechargeChannels(rows: Tab3RechargeChannelDayRow[]): Rech
     .map(({ tripartiteId, channelName }) => ({ tripartiteId, channelName }))
 }
 
+/** 换算 USD 导出时附带的「币种说明」表 */
+export function buildUsdNoteSheet(usdNote: string, extraLines: string[] = []): string {
+  const rows: (string | ExcelCellItem)[][] = [
+    [{ value: '币种说明', isHeader: true }],
+    ['本文件金额单位：USD（美元）'],
+    [`汇率：${usdNote}`],
+    ['换算方式：本币金额 ÷ 汇率，保留两位小数；人数、笔数、比例不换算'],
+    ...extraLines.map((l) => [l]),
+  ]
+  return buildWorksheetXml(rows, [90], 1)
+}
+
 export function exportFourTabExcel(params: {
   dailyOpRows: DailyOpComputedRow[]
   dailyOpSummary: DailyOpSummaryRow | null
@@ -409,6 +421,8 @@ export function exportFourTabExcel(params: {
   rechargeChannelHistory: Tab3RechargeChannelDayRow[]
   startDate: string
   endDate: string
+  /** 金额已换算成 USD 时的说明（如「1 USD = 18,416.95 印尼盾」）：表名、文件名加 USD，并多一张说明表 */
+  usdNote?: string
 }) {
   const {
     dailyOpRows,
@@ -421,6 +435,13 @@ export function exportFourTabExcel(params: {
     endDate,
   } = params
   if (!dailyOpRows || dailyOpRows.length === 0) return
+
+  // 表名：换算 USD 时加「(USD)」；奖金表的公式按表名引用另外两张表，名字带括号要加单引号
+  const usd = params.usdNote ? '(USD)' : ''
+  const SHEET_DAILY = `后台日运营报表${usd}`
+  const SHEET_CATEGORY = `数据分类${usd}`
+  const refDaily = usd ? `'${SHEET_DAILY}'` : SHEET_DAILY
+  const refCategory = usd ? `'${SHEET_CATEGORY}'` : SHEET_CATEGORY
 
   const rowsAsc = [...dailyOpRows].sort((a, b) => a.reportDate.localeCompare(b.reportDate))
   const lastOpRowNum = Math.max(3, rowsAsc.length + 2)
@@ -742,8 +763,8 @@ export function exportFourTabExcel(params: {
     const rowCells: (string | number | null | ExcelCellItem)[] = [
       r.reportDate,
       { value: r.rtp, formula: `IFERROR(D${excelRowNum}/C${excelRowNum},0)`, isPercent: true },
-      { value: r.gameBet, formula: `后台日运营报表!I${excelRowNum}` },
-      { value: r.gameProfitLoss, formula: `后台日运营报表!S${excelRowNum}`, signed: true },
+      { value: r.gameBet, formula: `${refDaily}!I${excelRowNum}` },
+      { value: r.gameProfitLoss, formula: `${refDaily}!S${excelRowNum}`, signed: true },
       {
         value: r.bonusCompRate,
         formula: `IFERROR(${totalBonusColName}${excelRowNum}/D${excelRowNum},0)`,
@@ -755,8 +776,8 @@ export function exportFourTabExcel(params: {
         isPercent: true,
         signed: true,
       },
-      { value: r.depositAmount, formula: `后台日运营报表!N${excelRowNum}` },
-      { value: r.withdrawAmount, formula: `后台日运营报表!O${excelRowNum}` },
+      { value: r.depositAmount, formula: `${refDaily}!N${excelRowNum}` },
+      { value: r.withdrawAmount, formula: `${refDaily}!O${excelRowNum}` },
       { value: r.depositWithdrawDiff, formula: `G${excelRowNum}-H${excelRowNum}`, signed: true },
       {
         value: r.actualSurplusRate,
@@ -770,7 +791,7 @@ export function exportFourTabExcel(params: {
       const dataCatColName = getExcelColName(2 + catIdx)
       const amtColName = categoryAmtColNames[catIdx]
       const catMetric = r.categories[catIdx]
-      const indexExpr = `INDEX(数据分类!$${dataCatColName}:$${dataCatColName},MATCH($A${excelRowNum},数据分类!$A:$A,0))`
+      const indexExpr = `INDEX(${refCategory}!$${dataCatColName}:$${dataCatColName},MATCH($A${excelRowNum},${refCategory}!$A:$A,0))`
       const extractFormula = `IFERROR(VALUE(SUBSTITUTE(MID(${indexExpr},FIND("赠送金额：",${indexExpr})+5,FIND(CHAR(10),${indexExpr})-FIND("赠送金额：",${indexExpr})-5),",","")),0)`
 
       rowCells.push(
@@ -1037,13 +1058,12 @@ export function exportFourTabExcel(params: {
   ]
   const sheet4Xml = buildWorksheetXml(sheet4Rows, sheet4ColWidths, 1, sheet4MergeRanges)
 
-  triggerMultiSheetXlsxDownload(
-    [
-      { name: '后台日运营报表', xml: sheet1Xml },
-      { name: '数据分类', xml: sheet2Xml },
-      { name: '奖金表', xml: sheet3Xml },
-      { name: '充值渠道数据', xml: sheet4Xml },
-    ],
-    `后台日运营综合报表_${startDate}_${endDate}.xlsx`
-  )
+  const sheets = [
+    { name: SHEET_DAILY, xml: sheet1Xml },
+    { name: SHEET_CATEGORY, xml: sheet2Xml },
+    { name: `奖金表${usd}`, xml: sheet3Xml },
+    { name: `充值渠道数据${usd}`, xml: sheet4Xml },
+  ]
+  if (params.usdNote) sheets.push({ name: '币种说明', xml: buildUsdNoteSheet(params.usdNote) })
+  triggerMultiSheetXlsxDownload(sheets, `后台日运营综合报表${params.usdNote ? '_USD' : ''}_${startDate}_${endDate}.xlsx`)
 }

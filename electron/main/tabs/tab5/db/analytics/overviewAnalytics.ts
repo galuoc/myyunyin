@@ -66,10 +66,24 @@ export class OverviewAnalytics {
       )
       .get(startDate, endDate)
 
+    // 养客：和运营报表「数据分类」的养客一致，取 patrons 里手动开启（op_type=1）的预设养客金额
+    const patronRow: any = this.db
+      .prepare(
+        `SELECT
+           COUNT(DISTINCT NULLIF(COALESCE(NULLIF(account3d_id, ''), NULLIF(user_id, ''), user_account), '')) AS patronUsers,
+           COALESCE(SUM(preset_amount), 0) AS patronAmount
+         FROM patrons
+         WHERE op_type = 1 AND event_date >= ? AND event_date <= ?`
+      )
+      .get(startDate, endDate)
+
     const rechargeAmount = Number(rechargeRow?.successAmount ?? 0)
     const withdrawAmount = Number(withdrawRow?.successAmount ?? 0)
     const netDiff = Number((rechargeAmount - withdrawAmount).toFixed(2))
-    const rewardAmount = Number(rewardRow?.totalPrizeAmount ?? 0)
+    const rewardOnlyAmount = Number(rewardRow?.totalPrizeAmount ?? 0)
+    const patronAmount = Number(patronRow?.patronAmount ?? 0)
+    // 优惠彩金总额 = 优惠明细 + 养客
+    const rewardAmount = rewardOnlyAmount + patronAmount
     const totalRechargeOrders = Number(rechargeRow?.totalOrders ?? 0)
     const successRechargeOrders = Number(rechargeRow?.successOrders ?? 0)
     const totalWithdrawOrders = Number(withdrawRow?.totalOrders ?? 0)
@@ -100,6 +114,11 @@ export class OverviewAnalytics {
       rewardClaimedRecords: Number(rewardRow?.claimedRecords ?? 0),
       rewardUsers: Number(rewardRow?.rewardUsers ?? 0),
       rewardAmount: Number(rewardAmount.toFixed(2)),
+      /** 优惠明细（不含养客） */
+      rewardOnlyAmount: Number(rewardOnlyAmount.toFixed(2)),
+      /** 养客（手动开启的预设养客金额） */
+      patronAmount: Number(patronAmount.toFixed(2)),
+      patronUsers: Number(patronRow?.patronUsers ?? 0),
       rewardToDepositRatio: rechargeAmount > 0 ? rewardAmount / rechargeAmount : 0,
       dailyRebateStats: this.getDailyRebateToDepositStats(startDate, endDate, 7),
     }

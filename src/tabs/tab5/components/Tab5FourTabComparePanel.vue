@@ -45,7 +45,43 @@ const props = defineProps<{
    * 不传（undefined）表示 Tab5 本机模式
    */
   remoteTab3?: Tab6ReportHistories | null
+  /** 换算成 USD 展示：1 USD = 多少本币（201 印尼盾 / 106 越南盾）；不传 / null = 按本币展示 */
+  usdRate?: number | null
+  /** 换算 USD 时的汇率说明，导出 Excel 时写进表名 / 文件名 / 说明表 */
+  usdNote?: string
 }>()
+
+// ===== 换算 USD：只换算金额，人数 / 笔数 / 比例不动 =====
+const usdRate = computed(() => (props.usdRate && props.usdRate > 0 ? props.usdRate : null))
+const toUsd = (v: number) => (usdRate.value ? Number((v / usdRate.value).toFixed(2)) : v)
+/** 日运营报表里的金额字段（字符串，两位小数） */
+const DAILY_OP_MONEY_FIELDS = [
+  'accountBalance', 'balanceChange', 'firstDepositAmount', 'totalDeposit', 'transferDeposit', 'thirdPartyDeposit',
+  'totalWithdraw', 'transferWithdraw', 'depositWithdrawDiff', 'manualAdd', 'manualSub', 'gameEffectiveBet',
+  'gameProfitLoss', 'gameBetSettlementNo', 'gameCapital', 'commission', 'giftTotal', 'activityRewards',
+  'vipBackwater', 'vipRewards', 'rechargeGift',
+] as const
+function dailyOpToUsd(item: Tab3BackendDailyReportItem): Tab3BackendDailyReportItem {
+  if (!usdRate.value) return item
+  const out: any = { ...item, currencyDesc: 'USD' }
+  for (const f of DAILY_OP_MONEY_FIELDS) out[f] = toUsd(parseRawNum(String(out[f] ?? 0))).toFixed(2)
+  // 人工填写的广告费 / 自媒体费用 / 手续费本来就是按 USD 填的，不换算
+  return out
+}
+/** 首充养客：字段名带 amount 的数字都是金额（比例 / 占比除外），逐层换算 */
+function moneyDeepToUsd(v: any, key = ''): any {
+  if (!usdRate.value) return v
+  if (Array.isArray(v)) return v.map((x) => moneyDeepToUsd(x))
+  if (v && typeof v === 'object') {
+    const out: any = {}
+    for (const [k, x] of Object.entries(v)) out[k] = moneyDeepToUsd(x, k)
+    return out
+  }
+  if (typeof v === 'number' && /amount/i.test(key) && !/ratio|rate|count/i.test(key)) return toUsd(v)
+  return v
+}
+const patronItems = computed(() => moneyDeepToUsd(props.localData?.firstDepositPatron || []))
+const patronGiftCohort = computed(() => moneyDeepToUsd(props.localData?.newUserGiftCohort || []))
 
 const isRemote = computed(() => props.remoteTab3 !== undefined)
 
@@ -180,7 +216,7 @@ const localDailyOpItems = computed<Tab3BackendDailyReportItem[]>(() => {
       otherTrafficCost: isRemote.value ? manual?.otherTrafficCost ?? null : t3?.otherTrafficCost ?? null,
       withdrawFee: isRemote.value ? manual?.withdrawFee ?? null : t3?.withdrawFee ?? null,
     }
-  })
+  }).map(dailyOpToUsd)
 })
 
 const localDataCategoryRows = computed<Tab3DataCategoryRow[]>(() => {
@@ -203,12 +239,13 @@ const localDataCategoryRows = computed<Tab3DataCategoryRow[]>(() => {
       const lCell = lCat?.tasks?.[col.taskType]
       const t3Cell = t3Cat?.tasks?.[col.taskType]
       const useLocalPatron = col.taskType === 15 && Boolean(lCell)
-      const prizeAmount =
+      const prizeAmount = toUsd(
         col.taskType === 15
           ? useLocalPatron
             ? Number(lCell?.prizeAmount ?? 0)
             : Number(t3Cell?.prizeAmount ?? 0)
           : Number(lCell?.prizeAmount ?? 0)
+      )
       const claimedCount =
         col.taskType === 15
           ? useLocalPatron
@@ -257,9 +294,9 @@ const localRechargeChannelRows = computed<Tab3RechargeChannelDayRow[]>(() => {
         tripartiteId: def.tripartiteId,
         channelName: def.channelName,
         orderCount: Number(found?.orderCount ?? 0),
-        orderAmount: Number(Number(found?.orderAmount ?? 0).toFixed(2)),
+        orderAmount: toUsd(Number(Number(found?.orderAmount ?? 0).toFixed(2))),
         successCount: Number(found?.successCount ?? 0),
-        successAmount: Number(Number(found?.successAmount ?? 0).toFixed(2)),
+        successAmount: toUsd(Number(Number(found?.successAmount ?? 0).toFixed(2))),
       }
     })
     const totalOrderCount = rawChannels.reduce((s, c) => s + c.orderCount, 0)
@@ -340,6 +377,7 @@ function handleExportFourTabExcel() {
     rechargeChannelHistory: localRechargeChannelRows.value,
     startDate: props.startDate,
     endDate: props.endDate,
+    usdNote: usdRate.value ? props.usdNote || `1 USD = ${usdRate.value}` : undefined,
   })
 }
 
@@ -865,8 +903,9 @@ const channelCompareRows = computed(() => {
   <!-- ==================== 菜单 2：首充养客统计分析（纯 Tab5 本地 SQLite 计算） ==================== -->
   <Tab5FirstDepositPatronPanel
     v-else
-    :items="localData?.firstDepositPatron || []"
-    :gift-cohort="localData?.newUserGiftCohort || []"
+    :items="patronItems"
+    :gift-cohort="patronGiftCohort"
+    :usd-note="usdRate ? usdNote || `1 USD = ${usdRate}` : undefined"
     :remote="isRemote"
     :start-date="startDate"
     :end-date="endDate"

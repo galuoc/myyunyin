@@ -1707,6 +1707,33 @@ export class ViewManager {
       const c = tab6SuperDoubleController()
       return c ? c.createSuperDoubleRule(input || {}) : { ok: false, message: '本机数据仓库（Tab5）未启用，无法导入' }
     })
+    // 运营报表换算 USD：ExchangeRate-API 免费接口（每天更新一次），本机缓存 1 小时
+    let usdRatesCache: { at: number; data: any } | null = null
+    ipcMain.handle('tab6:usd-rates', async (_, force?: boolean) => {
+      if (!force && usdRatesCache && Date.now() - usdRatesCache.at < 3_600_000) return usdRatesCache.data
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), 15_000)
+      try {
+        const resp = await fetch('https://open.er-api.com/v6/latest/USD', { signal: controller.signal })
+        const json: any = await resp.json().catch(() => null)
+        if (!json || json.result !== 'success' || !json.rates) {
+          return { ok: false, error: `汇率接口返回异常（HTTP ${resp.status}${json?.['error-type'] ? `，${json['error-type']}` : ''}）` }
+        }
+        const data = {
+          ok: true,
+          rates: { IDR: Number(json.rates.IDR) || 0, VND: Number(json.rates.VND) || 0 },
+          updatedAt: Number(json.time_last_update_unix) * 1000 || Date.now(),
+        }
+        usdRatesCache = { at: Date.now(), data }
+        return data
+      } catch (err: any) {
+        // 拿不到新的就用上次的
+        if (usdRatesCache) return { ...usdRatesCache.data, stale: true }
+        return { ok: false, error: err?.name === 'AbortError' ? '请求汇率超时' : `请求汇率失败：${err?.message || err}` }
+      } finally {
+        clearTimeout(timer)
+      }
+    })
     ipcMain.handle('tab6:get-tab3-reports', () => {
       const cfg = this.tab6Controller.getConfig()
       if (!cfg.useLocal) return this.tab6Controller.getTab3Reports()
