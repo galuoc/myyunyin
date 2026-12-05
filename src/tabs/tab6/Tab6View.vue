@@ -16,18 +16,20 @@ import Tab5ChannelsPanel from '../tab5/components/Tab5ChannelsPanel.vue'
 import Tab6RecallPanel from './Tab6RecallPanel.vue'
 import { isSiteAllowed } from '../../allowedSites'
 import Tab6RecallClaimsPanel from './Tab6RecallClaimsPanel.vue'
+import Tab6OpsAnalysisPanel from './Tab6OpsAnalysisPanel.vue'
 
 /**
  * 窗口 6：远程数据（只读）。连另一台电脑 Tab5 开启的「数据共享服务」，复用 Tab5 的 5 个页面查看对方的数据库；
  * 平时本机不存业务数据。隐藏功能（Shift+Alt+K）可把对方的库整库同步到本机 Tab5
  */
 
-type Tab6Menu = 'overview' | 'orders' | 'compare' | 'channels' | 'rewards' | 'recallClaims' | 'recall'
+type Tab6Menu = 'overview' | 'orders' | 'compare' | 'ops' | 'channels' | 'rewards' | 'recallClaims' | 'recall'
 
 const MENU_ITEMS: { id: Tab6Menu; icon: string; label: string; desc: string }[] = [
   { id: 'overview', icon: '📊', label: '原始数据纵览', desc: '核心 KPI 与充提、优惠概况' },
   { id: 'orders', icon: '🔎', label: '数据检索', desc: '会员、充提、优惠、养客明细查询' },
   { id: 'compare', icon: '📋', label: '运营报表统计', desc: '4-Tab 运营报表、首充养客分析' },
+  { id: 'ops', icon: '🕵️', label: '运营数据分析', desc: '疑似刷子：拿优惠打码就提、提完就走' },
   { id: 'channels', icon: '🔀', label: '渠道与来源分析', desc: '充值三方通道 & 注册来源转化' },
   { id: 'rewards', icon: '🎁', label: '优惠彩金结构', desc: '各优惠类型金额、领取率与占比' },
   { id: 'recallClaims', icon: '📬', label: '赠送领取', desc: '活动赠送配送后的领取、超级加倍和回充情况' },
@@ -292,7 +294,8 @@ async function loadAnalytics() {
   try {
     const [res] = await Promise.all([
       window.browserAPI.tab6.queryAnalytics({
-        menu: activeMenu.value,
+        // 运营数据分析目前只有「疑似刷子」一个子菜单
+        menu: activeMenu.value === 'ops' ? 'abuse' : activeMenu.value,
         startDate: startDate.value,
         endDate: endDate.value,
         keyword: rawKeyword.value,
@@ -660,6 +663,15 @@ onMounted(async () => {
             :remote-tab3="remoteTab3"
             :usd-rate="compareUsdRate"
             :usd-note="usdNoteText"
+          />
+
+          <Tab6OpsAnalysisPanel
+            v-else-if="activeMenu === 'ops'"
+            :data="analyticsData"
+            :loading="isQuerying"
+            :site-id="activeSiteId"
+            :start-date="startDate"
+            :end-date="endDate"
           />
 
           <Tab5ChannelsPanel v-else-if="activeMenu === 'channels'" :data="analyticsData" />

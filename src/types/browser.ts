@@ -632,6 +632,7 @@ export type Tab5AnalyticsMenu =
   | 'orders'
   | 'compare'
   | 'recall'
+  | 'abuse'
   | 'sql'
   | 'ai'
   | 'local'
