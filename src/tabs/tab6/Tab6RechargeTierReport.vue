@@ -1,0 +1,432 @@
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+import { formatNumberWithCommas } from '../tab3/utils/formatters'
+import { buildWorksheetXml, triggerMultiSheetXlsxDownload, type ExcelCellItem } from '../tab3/utils/excelExport'
+import GiftLineChart from './giftCharts/GiftLineChart.vue'
+import { SERIES_COLORS } from './giftCharts/chartUtils'
+
+/**
+ * 运营数据分析 · 充值分层与留存：每日充值金额分层人数（含 / 扣除当天首充）+ 四种留存（D+1 ~ D+7）
+ */
+
+type RetentionKind = 'base' | 'newId' | 'lostBack' | 'firstDeposit'
+interface RetentionRow {
+  date: string
+  base: number
+  days: (number | null)[]
+}
+interface TierReport {
+  tiers: { key: string; label: string }[]
+  days: string[]
+  tierCounts: number[][]
+  tierCountsExFirst: number[][]
+  dayTotals: { users: number; amount: number; firstUsers: number }[]
+  retention: Record<RetentionKind, RetentionRow[]>
+  today: string
+}
+
+const props = defineProps<{
+  data: TierReport | null
+  loading: boolean
+  siteId: string
+  startDate: string
+  endDate: string
+}>()
+
+const report = computed(() => (props.data && Array.isArray(props.data.days) ? props.data : null))
+
+// ===== 分层勾选（存本机）；颜色按分层固定，不随勾选变 =====
+const TIER_KEY = 'tab6RechargeTiers'
+function loadTiers(): string[] | null {
+  try {
+    const v = JSON.parse(localStorage.getItem(TIER_KEY) || 'null')
+    return Array.isArray(v) ? v : null
+  } catch {
+    return null
+  }
+}
+/** 默认不看「1万以下」 */
+const selectedTiers = ref<string[] | null>(loadTiers())
+const activeTiers = computed(() => {
+  const all = report.value?.tiers ?? []
+  const sel = selectedTiers.value ?? all.filter((t) => t.key !== 'lt1w').map((t) => t.key)
+  return all.map((t, i) => ({ ...t, i, on: sel.includes(t.key), color: SERIES_COLORS[i % SERIES_COLORS.length] }))
+})
+function toggleTier(key: string) {
+  const cur = activeTiers.value.filter((t) => t.on).map((t) => t.key)
+  selectedTiers.value = cur.includes(key) ? cur.filter((k) => k !== key) : [...cur, key]
+}
+watch(selectedTiers, (v) => {
+  try {
+    localStorage.setItem(TIER_KEY, JSON.stringify(v))
+  } catch {}
+})
+
+const shortDate = (d: string) => `${Number(d.slice(5, 7))}/${Number(d.slice(8, 10))}`
+const categories = computed(() => (report.value?.days ?? []).map(shortDate))
+const seriesOf = (counts: number[][] | undefined) =>
+  activeTiers.value
+    .filter((t) => t.on)
+    .map((t) => ({ name: t.label, color: t.color, values: (counts ?? []).map((row) => row[t.i] ?? 0) }))
+const tierSeries = computed(() => seriesOf(report.value?.tierCounts))
+const tierSeriesExFirst = computed(() => seriesOf(report.value?.tierCountsExFirst))
+const fmtCount = (v: number) => `${formatNumberWithCommas(v)} 人`
+
+// ===== 留存 =====
+const RETENTION_TABS: { id: RetentionKind; label: string; baseLabel: string; desc: string }[] = [
+  {
+    id: 'base',
+    label: '🔵 基准留存',
+    baseLabel: '充值ID',
+    desc: '基准 = 当天有充值（金额 > 0）的所有会员；D+N = 这批人在第 N 天有没有再充值。占比 = 再充值人数 ÷ 基准人数。',
+  },
+  {
+    id: 'newId',
+    label: '🟢 新增ID留存',
+    baseLabel: '新增ID',
+    desc: '基准 = 当天有充值、但前一天没充值的会员（相比昨天新出现的充值ID，不等于首充，可能是沉寂后回来的老会员）；D+N 同上。',
+  },
+  {
+    id: 'lostBack',
+    label: '🟠 隔天流失回流',
+    baseLabel: '隔天流失',
+    desc: '基准 = 当天有充值、次日（D+1）没充值的会员（隔天流失）；D+2 ~ D+7 = 这批人哪天回来充值了。D+1 按定义固定为 0。占比 = 回流人数 ÷ 隔天流失人数。',
+  },
+  {
+    id: 'firstDeposit',
+    label: '🟣 首充留存',
+    baseLabel: '首充ID',
+    desc: '基准 = 当天首充的会员（会员列表里的首充时间）；D+N = 这批人在第 N 天有没有再充值。比基准留存更能看出新会员的留存质量。',
+  },
+]
+const retentionTab = ref<RetentionKind>('base')
+const retentionMeta = computed(() => RETENTION_TABS.find((t) => t.id === retentionTab.value) ?? RETENTION_TABS[0])
+const retentionRows = computed(() => report.value?.retention?.[retentionTab.value] ?? [])
+const showPct = ref(true)
+
+const ratio = (n: number | null, base: number) => (n === null || base <= 0 ? null : n / base)
+/** 平均行：每个 D+N 只算已经到了的日期，按人数加权 */
+const retentionAvg = computed(() => {
+  const rows = retentionRows.value
+  return Array.from({ length: 7 }, (_, k) => {
+    let n = 0
+    let base = 0
+    for (const r of rows) {
+      const v = r.days[k]
+      if (v === null || v === undefined) continue
+      n += v
+      base += r.base
+    }
+    return base > 0 ? n / base : null
+  })
+})
+
+/** 占比热力：单色蓝阶（浅 → 深），深色底配白字 */
+const HEAT = ['#eef5fd', '#cde2fb', '#9ec5f4', '#6da7ec', '#3987e5', '#256abf']
+function heatStyle(p: number | null) {
+  if (p === null) return {}
+  const idx = Math.min(HEAT.length - 1, Math.floor(p / 0.1))
+  return { background: HEAT[idx], color: idx >= 4 ? '#ffffff' : '#0f172a' }
+}
+const pctText = (p: number | null) => (p === null ? '' : `${(p * 100).toFixed(1)}%`)
+function cellText(n: number | null, base: number) {
+  if (n === null) return '-'
+  return showPct.value ? pctText(ratio(n, base)) : formatNumberWithCommas(n)
+}
+function cellTitle(n: number | null, base: number, k: number) {
+  if (n === null) return `D+${k + 1} 还没到`
+  return `D+${k + 1}：${formatNumberWithCommas(n)} / ${formatNumberWithCommas(base)} 人（${pctText(ratio(n, base))}）`
+}
+
+// ===== 导出 =====
+function stamp() {
+  const d = new Date()
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}`
+}
+function exportExcel() {
+  const r = report.value
+  if (!r) return
+  const range = `${props.startDate} ~ ${props.endDate}`
+  const tierSheet = (title: string, counts: number[][]) => {
+    const head: ExcelCellItem[] = ['日期', ...r.tiers.map((t) => t.label), '合计'].map((h) => ({ value: h, isHeader: true }))
+    const rows = r.days.map((d, i) => [d, ...counts[i], counts[i].reduce((a, b) => a + b, 0)])
+    const widths = [12, ...r.tiers.map(() => 12), 10]
+    const last = String.fromCharCode(64 + widths.length)
+    return buildWorksheetXml([[{ value: `${title}（${props.siteId}）　｜　${range}`, isHeader: true }], head, ...rows], widths, 1, [`A1:${last}1`], 22, 2)
+  }
+  const retentionSheet = (t: (typeof RETENTION_TABS)[number]) => {
+    const head: ExcelCellItem[] = ['日期', t.baseLabel, ...Array.from({ length: 7 }, (_, k) => `D+${k + 1}`), ...Array.from({ length: 7 }, (_, k) => `D+${k + 1} 占比`)].map(
+      (h) => ({ value: h, isHeader: true })
+    )
+    const rows = r.retention[t.id].map((row) => [
+      row.date,
+      row.base,
+      ...row.days.map((n) => (n === null ? '-' : n)),
+      ...row.days.map((n) => pctText(ratio(n, row.base)) || '-'),
+    ])
+    const widths = [12, 10, ...Array.from({ length: 14 }, () => 10)]
+    const last = String.fromCharCode(64 + widths.length)
+    return buildWorksheetXml(
+      [[{ value: `${t.label.slice(2).trim()}（${props.siteId}）　｜　${range}　｜　${t.desc}`, isHeader: true }], head, ...rows],
+      widths,
+      1,
+      [`A1:${last}1`],
+      22,
+      2
+    )
+  }
+  triggerMultiSheetXlsxDownload(
+    [
+      { name: '充值分层', xml: tierSheet('每日充值金额分层人数', r.tierCounts) },
+      { name: '充值分层(扣除首充)', xml: tierSheet('每日充值金额分层人数（扣除当日首充）', r.tierCountsExFirst) },
+      ...RETENTION_TABS.map((t) => ({ name: t.label.slice(2).trim(), xml: retentionSheet(t) })),
+    ],
+    `充值分层与留存_${props.siteId}_${stamp()}.xlsx`
+  )
+}
+</script>
+
+<template>
+  <div class="tier-wrap">
+    <div class="panel-card">
+      <div class="panel-header">
+        <span>💰 每日充值金额分层趋势 · 每个会员当天成功充值合计落在哪一档</span>
+        <div class="header-tools">
+          <button class="btn-mini" :disabled="!report" @click="exportExcel">📥 导出</button>
+        </div>
+      </div>
+      <div class="tier-pick">
+        <span class="tool-label">充值分层</span>
+        <button
+          v-for="t in activeTiers"
+          :key="t.key"
+          class="tier-chip"
+          :class="{ on: t.on }"
+          :style="t.on ? { borderColor: t.color } : {}"
+          @click="toggleTier(t.key)"
+        >
+          <i class="tier-dot" :style="{ background: t.on ? t.color : '#cbd5e1' }"></i>{{ t.label }}
+        </button>
+      </div>
+      <div v-if="!report" class="empty-box">{{ loading ? '查询中...' : '选好日期后点「刷新分析」' }}</div>
+      <template v-else>
+        <div class="chart-block">
+          <div class="chart-title">每日充值金额分层 ID 数量</div>
+          <GiftLineChart :categories="categories" :series="tierSeries" :format="fmtCount" :height="300" />
+        </div>
+        <div class="chart-block">
+          <div class="chart-title">每日充值金额分层 ID 数量（扣除当日首充ID）</div>
+          <div class="chart-sub">口径和上面一样，只是把当天首充的会员（会员列表里的首充时间）从当天的分层里去掉，只看老会员的充值分层变化。</div>
+          <GiftLineChart :categories="categories" :series="tierSeriesExFirst" :format="fmtCount" :height="300" />
+        </div>
+      </template>
+    </div>
+
+    <div class="panel-card">
+      <div class="panel-header">
+        <span>📅 留存统计 · D+1 ~ D+7 再充值</span>
+        <div class="header-tools">
+          <div class="seg">
+            <button :class="{ active: showPct }" @click="showPct = true">占比</button>
+            <button :class="{ active: !showPct }" @click="showPct = false">人数</button>
+          </div>
+        </div>
+      </div>
+      <div class="mode-tabs ret-tabs">
+        <button v-for="t in RETENTION_TABS" :key="t.id" class="mode-tab" :class="{ active: retentionTab === t.id }" @click="retentionTab = t.id">
+          {{ t.label }}
+        </button>
+      </div>
+      <div class="ret-desc">{{ retentionMeta.desc }}</div>
+      <div class="table-wrap">
+        <table class="data-table ret-table">
+          <thead>
+            <tr>
+              <th>日期</th>
+              <th class="text-right">{{ retentionMeta.baseLabel }}</th>
+              <th v-for="k in 7" :key="k" class="text-center">D+{{ k }}</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="retentionRows.length === 0">
+              <td colspan="9" class="empty-cell">{{ loading ? '查询中...' : '没有数据' }}</td>
+            </tr>
+            <tr v-for="row in retentionRows" :key="row.date">
+              <td class="mono">{{ row.date }}</td>
+              <td class="text-right mono font-bold">{{ formatNumberWithCommas(row.base) }}</td>
+              <td
+                v-for="(n, k) in row.days"
+                :key="k"
+                class="text-center mono heat"
+                :class="{ muted: n === null }"
+                :style="heatStyle(ratio(n, row.base))"
+                :title="cellTitle(n, row.base, k)"
+              >
+                {{ cellText(n, row.base) }}
+              </td>
+            </tr>
+          </tbody>
+          <tfoot v-if="retentionRows.length > 0">
+            <tr>
+              <td class="font-bold">加权平均</td>
+              <td class="text-right mono">{{ formatNumberWithCommas(retentionRows.reduce((s, r) => s + r.base, 0)) }}</td>
+              <td v-for="(p, k) in retentionAvg" :key="k" class="text-center mono font-bold">{{ p === null ? '-' : pctText(p) }}</td>
+            </tr>
+          </tfoot>
+        </table>
+      </div>
+      <div class="panel-note">
+        「-」= 那天还没到。加权平均 = 各天再充值人数合计 ÷ 各天基准人数合计（只算已经到了的日期）。充值按到账日期，测试号不算。
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped src="../tab5/styles/tab5Shared.css"></style>
+
+<style scoped>
+.tier-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.header-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tier-pick {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 10px 16px 0;
+}
+
+.tool-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #475569;
+  margin-right: 4px;
+}
+
+.tier-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border: 1px solid #e2e8f0;
+  border-radius: 14px;
+  background: #ffffff;
+  color: #94a3b8;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.tier-chip.on {
+  color: #0f172a;
+  font-weight: 600;
+}
+
+.tier-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+.chart-block {
+  padding: 12px 16px 4px;
+}
+
+.chart-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: #0f172a;
+  margin-bottom: 4px;
+}
+
+.chart-sub {
+  font-size: 12px;
+  color: #64748b;
+  margin-bottom: 6px;
+}
+
+.empty-box {
+  padding: 40px 16px;
+  text-align: center;
+  color: #94a3b8;
+  font-size: 13px;
+}
+
+.seg {
+  display: inline-flex;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.seg button {
+  padding: 3px 10px;
+  border: none;
+  background: #ffffff;
+  color: #475569;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.seg button.active {
+  background: #2563eb;
+  color: #ffffff;
+}
+
+.mode-tabs {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ret-tabs {
+  padding: 10px 16px 0;
+}
+
+.mode-tab {
+  padding: 5px 14px;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  background: #ffffff;
+  color: #475569;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.mode-tab.active {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #ffffff;
+}
+
+.ret-desc {
+  padding: 8px 16px;
+  font-size: 12px;
+  color: #475569;
+}
+
+.ret-table td.heat {
+  min-width: 64px;
+}
+
+.ret-table td.muted {
+  color: #cbd5e1;
+}
+
+.ret-table tfoot td {
+  background: #f1f5f9;
+  border-top: 1px solid #cbd5e1;
+}
+</style>

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { SERIES_COLORS, niceTicks, shortNumber, useWidth, type ChartSeries } from './chartUtils'
+import { niceTicks, seriesColor, shortNumber, useWidth, type ChartSeries } from './chartUtils'
 
 /**
  * 折线图（SVG）：同一个纵轴的几条线，2px 线宽，点少时画 8px 圆点；
@@ -37,6 +37,7 @@ const layout = computed(() => {
   const lines = props.series.map((s, k) => ({
     k,
     name: s.name,
+    color: seriesColor(s, k),
     d: s.values.map((v, i) => `${i ? 'L' : 'M'}${x(i)},${y(v)}`).join(' '),
     pts: s.values.map((v, i) => ({ cx: x(i), cy: y(v) })),
     endY: y(s.values[n - 1] ?? 0),
@@ -70,7 +71,7 @@ const tipStyle = computed(() => {
   <div ref="el" class="chart">
     <div v-if="series.length > 1" class="legend">
       <span v-for="(s, k) in series" :key="s.name" class="legend-item">
-        <i class="swatch line" :style="{ background: SERIES_COLORS[k % SERIES_COLORS.length] }"></i>{{ s.name }}
+        <i class="swatch line" :style="{ background: seriesColor(s, k) }"></i>{{ s.name }}
       </span>
     </div>
     <div class="plot">
@@ -90,7 +91,7 @@ const tipStyle = computed(() => {
           :y2="PAD.top + layout.plotH"
         />
         <g v-for="l in layout.lines" :key="l.name">
-          <path :d="l.d" fill="none" :stroke="SERIES_COLORS[l.k % SERIES_COLORS.length]" stroke-width="2" stroke-linejoin="round" />
+          <path :d="l.d" fill="none" :stroke="l.color" stroke-width="2" stroke-linejoin="round" />
           <template v-if="layout.showDots">
             <circle
               v-for="(p, i) in l.pts"
@@ -98,7 +99,7 @@ const tipStyle = computed(() => {
               :cx="p.cx"
               :cy="p.cy"
               :r="hover === i ? 5 : 4"
-              :fill="SERIES_COLORS[l.k % SERIES_COLORS.length]"
+              :fill="l.color"
               class="dot"
             />
           </template>
@@ -113,7 +114,7 @@ const tipStyle = computed(() => {
       <div v-if="hover !== null" class="tip" :style="tipStyle">
         <div class="tip-title">{{ categories[hover] }}</div>
         <div v-for="(s, k) in series" :key="s.name" class="tip-row">
-          <i class="swatch line" :style="{ background: SERIES_COLORS[k % SERIES_COLORS.length] }"></i>
+          <i class="swatch line" :style="{ background: seriesColor(s, k) }"></i>
           <span>{{ s.name }}</span>
           <b>{{ format(s.values[hover] ?? 0) }}</b>
         </div>

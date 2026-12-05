@@ -633,6 +633,7 @@ export type Tab5AnalyticsMenu =
   | 'compare'
   | 'recall'
   | 'abuse'
+  | 'rechargeTier'
   | 'sql'
   | 'ai'
   | 'local'

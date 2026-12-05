@@ -16,7 +16,7 @@ import Tab5ChannelsPanel from '../tab5/components/Tab5ChannelsPanel.vue'
 import Tab6RecallPanel from './Tab6RecallPanel.vue'
 import { isSiteAllowed } from '../../allowedSites'
 import Tab6RecallClaimsPanel from './Tab6RecallClaimsPanel.vue'
-import Tab6OpsAnalysisPanel from './Tab6OpsAnalysisPanel.vue'
+import Tab6OpsAnalysisPanel, { type OpsSubTab } from './Tab6OpsAnalysisPanel.vue'
 
 /**
  * 窗口 6：远程数据（只读）。连另一台电脑 Tab5 开启的「数据共享服务」，复用 Tab5 的 5 个页面查看对方的数据库；
@@ -29,7 +29,7 @@ const MENU_ITEMS: { id: Tab6Menu; icon: string; label: string; desc: string }[] 
   { id: 'overview', icon: '📊', label: '原始数据纵览', desc: '核心 KPI 与充提、优惠概况' },
   { id: 'orders', icon: '🔎', label: '数据检索', desc: '会员、充提、优惠、养客明细查询' },
   { id: 'compare', icon: '📋', label: '运营报表统计', desc: '4-Tab 运营报表、首充养客分析' },
-  { id: 'ops', icon: '🕵️', label: '运营数据分析', desc: '疑似刷子：拿优惠打码就提、提完就走' },
+  { id: 'ops', icon: '🕵️', label: '运营数据分析', desc: '疑似刷子、充值分层与留存' },
   { id: 'channels', icon: '🔀', label: '渠道与来源分析', desc: '充值三方通道 & 注册来源转化' },
   { id: 'rewards', icon: '🎁', label: '优惠彩金结构', desc: '各优惠类型金额、领取率与占比' },
   { id: 'recallClaims', icon: '📬', label: '赠送领取', desc: '活动赠送配送后的领取、超级加倍和回充情况' },
@@ -140,6 +140,13 @@ const usdUpdatedText = computed(() => {
 
 // ===== 查询 =====
 const activeMenu = ref<Tab6Menu>('overview')
+/** 运营数据分析的子菜单，决定查哪个数据 */
+const opsSubTab = ref<OpsSubTab>('abuse')
+function handleOpsSubTab(tab: OpsSubTab) {
+  opsSubTab.value = tab
+  analyticsData.value = null
+  void loadAnalytics()
+}
 const startDate = ref(getUtc7DateByOffset(-29))
 const endDate = ref(getUtc7DateByOffset(0))
 const activeQuickRange = ref<'today' | '7d' | '30d' | '90d' | 'custom'>('30d')
@@ -294,8 +301,8 @@ async function loadAnalytics() {
   try {
     const [res] = await Promise.all([
       window.browserAPI.tab6.queryAnalytics({
-        // 运营数据分析目前只有「疑似刷子」一个子菜单
-        menu: activeMenu.value === 'ops' ? 'abuse' : activeMenu.value,
+        // 运营数据分析按子菜单查
+        menu: activeMenu.value === 'ops' ? opsSubTab.value : activeMenu.value,
         startDate: startDate.value,
         endDate: endDate.value,
         keyword: rawKeyword.value,
@@ -668,6 +675,8 @@ onMounted(async () => {
           <Tab6OpsAnalysisPanel
             v-else-if="activeMenu === 'ops'"
             :data="analyticsData"
+            :sub-tab="opsSubTab"
+            @update:sub-tab="handleOpsSubTab"
             :loading="isQuerying"
             :site-id="activeSiteId"
             :start-date="startDate"

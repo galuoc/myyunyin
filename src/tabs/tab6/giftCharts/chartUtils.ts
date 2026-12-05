@@ -1,12 +1,20 @@
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 
-/** 赠送报表图表配色：分类色按固定顺序取（已用 dataviz 校验：浅色底上色盲可分辨；第 3 个对比度偏低，图上都带数值标签） */
-export const SERIES_COLORS = ['#2a78d6', '#eb6834', '#1baf7a'] as const
+/**
+ * 图表分类色，按固定顺序取（dataviz 参考调色板 8 色，相邻色色盲可分辨；第 3 个对比度偏低，图上带数值标签或悬停提示）。
+ * 超过 8 个系列不要再生成新颜色
+ */
+export const SERIES_COLORS = ['#2a78d6', '#eb6834', '#1baf7a', '#eda100', '#e87ba4', '#008300', '#6250d6', '#e34948'] as const
 
 export interface ChartSeries {
   name: string
   values: number[]
+  /** 固定颜色（系列可勾选时用，颜色跟着系列走，不随位置变） */
+  color?: string
 }
+
+/** 系列颜色：有固定颜色用固定的，否则按位置取 */
+export const seriesColor = (s: ChartSeries, k: number) => s.color ?? SERIES_COLORS[k % SERIES_COLORS.length]
 
 /** 容器宽度（随窗口变化） */
 export function useWidth() {

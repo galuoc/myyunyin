@@ -3,9 +3,10 @@ import { computed, ref, watch } from 'vue'
 import { formatNumberWithCommas } from '../tab3/utils/formatters'
 import { buildWorksheetXml, triggerMultiSheetXlsxDownload, type ExcelCellItem } from '../tab3/utils/excelExport'
 import { useVirtualRows } from '../../composables/useVirtualRows'
+import Tab6RechargeTierReport from './Tab6RechargeTierReport.vue'
 
 /**
- * 运营数据分析：顶部子菜单，第一个是「疑似刷子」。
+ * 运营数据分析：顶部子菜单「疑似刷子」「充值分层与留存」，子菜单由 Tab6View 记着，切换时按子菜单重新查询。
  * 数据端只出每个会员的指标（日期范围内有成功提现的会员），这里按规则打分；规则开关、权重、阈值存在本机
  */
 
@@ -42,17 +43,27 @@ interface AbuseCandidate {
   avgBetMultiple?: number | null
 }
 
+export type OpsSubTab = 'abuse' | 'rechargeTier'
+
 const props = defineProps<{
-  data: { rows: AbuseCandidate[]; hasFlows: boolean } | null
+  /** 当前子菜单查到的数据（结构跟着子菜单） */
+  data: any
+  subTab: OpsSubTab
   loading: boolean
   siteId: string
   startDate: string
   endDate: string
 }>()
+const emit = defineEmits<{ 'update:subTab': [OpsSubTab] }>()
 
-type SubTab = 'abuse'
-const SUB_TABS: { id: SubTab; label: string }[] = [{ id: 'abuse', label: '🕵️ 疑似刷子' }]
-const subTab = ref<SubTab>('abuse')
+const SUB_TABS: { id: OpsSubTab; label: string }[] = [
+  { id: 'abuse', label: '🕵️ 疑似刷子' },
+  { id: 'rechargeTier', label: '💰 充值分层与留存' },
+]
+/** 疑似刷子的数据；切到别的子菜单、数据还没换过来时为 null */
+const abuseData = computed<{ rows: AbuseCandidate[]; hasFlows: boolean } | null>(() =>
+  props.subTab === 'abuse' && Array.isArray(props.data?.rows) ? props.data : null
+)
 
 // ===== 规则 =====
 type RuleId = 'loss' | 'depend' | 'rechargeQuick' | 'leave' | 'shortLife' | 'multiPromo' | 'lowBet' | 'highBet'
@@ -236,7 +247,7 @@ interface ScoredRow {
 const scored = computed<ScoredRow[]>(() => {
   const cfg = config.value
   const active = RULES.filter((r) => cfg.enabled[r.id])
-  return (props.data?.rows ?? []).map((c) => {
+  return (abuseData.value?.rows ?? []).map((c) => {
     const hits = active.filter((r) => r.test(c, cfg.params[r.id])).map((r) => r.id)
     return {
       c,
@@ -306,7 +317,7 @@ const sorted = computed(() => {
 
 const ROW_HEIGHT = 34
 const { containerRef, onScroll, visibleRows, padTop, padBottom, scrollToTop } = useVirtualRows(sorted, ROW_HEIGHT)
-watch(() => props.data, () => scrollToTop())
+watch(abuseData, () => scrollToTop())
 
 // ===== 汇总 =====
 const summary = computed(() => {
@@ -414,7 +425,7 @@ function exportExcel() {
 <template>
   <div class="ops-wrap">
     <div class="mode-tabs">
-      <button v-for="t in SUB_TABS" :key="t.id" class="mode-tab" :class="{ active: subTab === t.id }" @click="subTab = t.id">
+      <button v-for="t in SUB_TABS" :key="t.id" class="mode-tab" :class="{ active: subTab === t.id }" @click="emit('update:subTab', t.id)">
         {{ t.label }}
       </button>
     </div>
@@ -478,7 +489,7 @@ function exportExcel() {
               <span class="abuse-rule-param"><input :value="config.weights[r.id]" type="text" inputmode="decimal" class="abuse-num" @change="onNumChange(config.weights, r.id, $event)" />分</span>
             </label>
           </div>
-          <div v-if="data && !data.hasFlows" class="rules-tip">
+          <div v-if="abuseData && !abuseData.hasFlows" class="rules-tip">
             「打码倍数低 / 打码充足」要用提现前流水，这些会员还没有数据（新提现同步后才开始有），暂时不会命中。
           </div>
         </div>
@@ -523,7 +534,7 @@ function exportExcel() {
             </thead>
             <tbody>
               <tr v-if="sorted.length === 0">
-                <td colspan="18" class="empty-cell">{{ loading ? '查询中...' : data ? '没有符合条件的会员' : '选好日期后点「刷新分析」' }}</td>
+                <td colspan="18" class="empty-cell">{{ loading ? '查询中...' : abuseData ? '没有符合条件的会员' : '选好日期后点「刷新分析」' }}</td>
               </tr>
               <tr v-if="padTop > 0" class="pad-row" :style="{ height: `${padTop}px` }"><td colspan="18"></td></tr>
               <tr v-for="{ row: r, index: i } in visibleRows" :key="r.c.userId" :style="{ height: `${ROW_HEIGHT}px` }">
@@ -565,6 +576,15 @@ function exportExcel() {
         </div>
       </div>
     </template>
+
+    <Tab6RechargeTierReport
+      v-else-if="subTab === 'rechargeTier'"
+      :data="data"
+      :loading="loading"
+      :site-id="siteId"
+      :start-date="startDate"
+      :end-date="endDate"
+    />
   </div>
 </template>
 
