@@ -137,6 +137,8 @@ export class ViewManager {
   public tab4Controller: Tab4Controller
   public tab7Controller: Tab7Controller
   public tab5Controllers: Record<Tab1SiteId, Tab5Controller> | null = null
+  /** 打包隐藏了 Tab5 时，窗口 6 调后台接口（配送、审核、导入档次、读表格）用的精简控制器：不同步、不跑定时任务，用到才建 */
+  private tab6BackendControllers: Partial<Record<Tab1SiteId, Tab5Controller>> = {}
   private notifyRendererFn: (channel: string, payload: any) => void
   // AI 数据分析、Telegram 机器人：201 / 106 各一套，界面操作的是当前选中站点的那套
   private tab5AiAnalysts: Record<Tab1SiteId, Tab5AiAnalyst> = {
@@ -1655,7 +1657,20 @@ export class ViewManager {
       return controllers[this.tab6Controller.getConfig().siteId].queryAnalytics(input || {})
     })
     // 导入超级加倍档次：不管窗口 6 连没连远程，都用本机窗口 1 的后台登录态写入（不经过共享服务）
-    const tab6SuperDoubleController = () => this.tab5Controllers?.[this.tab6Controller.getConfig().siteId] ?? null
+    const tab6SuperDoubleController = () => {
+      const siteId = this.tab6Controller.getConfig().siteId
+      if (this.tab5Controllers) return this.tab5Controllers[siteId] ?? null
+      // 没有 Tab5（打包给别人的版本）：后台请求一样走窗口 1 的登录态
+      if (!this.tab6BackendControllers[siteId]) {
+        this.tab6BackendControllers[siteId] = new Tab5Controller(
+          this.notifyRendererFn,
+          () => this.tabViews.tab1,
+          () => this.tab2Controller.resolveActiveToken(),
+          { siteProfile: TAB1_SITE_PROFILES[siteId], backendOnly: true }
+        )
+      }
+      return this.tab6BackendControllers[siteId] ?? null
+    }
     ipcMain.handle('tab6:super-double-pick-import', () => {
       const c = tab6SuperDoubleController()
       return c ? c.pickSuperDoubleImportFile() : { ok: false, error: '本机数据仓库（Tab5）未启用，无法导入' }
@@ -1674,7 +1689,7 @@ export class ViewManager {
     })
     // 召回领取用的是本机库：先跑一轮本机 Tab5 增量同步（优惠明细、充值等），完成后再查
     ipcMain.handle('tab6:recall-claims-sync', async () => {
-      const c = tab6SuperDoubleController()
+      const c = this.tab5Controllers?.[this.tab6Controller.getConfig().siteId] ?? null
       if (!c) return { ok: false, error: '本机数据仓库（Tab5）未启用' }
       await c.runSyncCycle('manual')
       return { ok: true }

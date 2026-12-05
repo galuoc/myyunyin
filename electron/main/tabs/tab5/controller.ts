@@ -338,6 +338,8 @@ export class Tab5Controller {
       siteProfile?: Tab1SiteProfile
       onStateChanged?: (siteId: Tab1SiteId) => void
       otherSiteSummaryGetter?: () => Tab5SiteSyncSummary | undefined
+      /** 只给窗口 6 调后台接口用（打包隐藏了 Tab5 时）：不跑定时任务、不自动同步 */
+      backendOnly?: boolean
     }
   ) {
     this.siteProfile = options?.siteProfile || getTab1SiteProfile('201')
@@ -369,8 +371,8 @@ export class Tab5Controller {
     ) {
       this.retentionDays = Math.floor(siteCfg.retentionDays)
     }
-    // 这个包不能看的站点：不跑定时任务、不同步
-    if (!isSiteAllowed(this.siteProfile.id)) return
+    // 这个包不能看的站点 / 只调后台接口：不跑定时任务、不同步
+    if (!isSiteAllowed(this.siteProfile.id) || options?.backendOnly) return
     this.startDailyOpScheduler()
     if (siteCfg.autoSyncEnabled === true) {
       const startupDelayMs = this.siteProfile.id === '201' ? 5000 : 8000
