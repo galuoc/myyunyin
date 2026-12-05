@@ -72,7 +72,7 @@ const superDoubleFilter = ref<'' | 'yes' | 'no'>('')
 const rechargeFilter = ref<'' | 'yes' | 'no'>('')
 
 /** 点表头排序：再点一次换方向，第三次恢复默认（配送时间从新到旧）；没领取 / 没有的始终排最后 */
-type SortKey = 'claimTime' | 'superDouble'
+type SortKey = 'claimTime' | 'superDouble' | 'recharge'
 const sortKey = ref<SortKey | null>(null)
 const sortDesc = ref(true)
 function toggleSort(key: SortKey) {
@@ -181,13 +181,15 @@ const sorted = computed(() => {
   const key = sortKey.value
   if (!key) return filtered.value
   const dir = sortDesc.value ? -1 : 1
-  const has = (r: ClaimRow) => (key === 'claimTime' ? !!r.claimTime : r.superDoubleCount > 0)
+  const has = (r: ClaimRow) =>
+    key === 'claimTime' ? !!r.claimTime : key === 'superDouble' ? r.superDoubleCount > 0 : r.rechargeCount > 0
   return [...filtered.value].sort((a, b) => {
     const ha = has(a)
     const hb = has(b)
     if (ha !== hb) return ha ? -1 : 1
     if (!ha) return 0
     if (key === 'claimTime') return a.claimTime < b.claimTime ? -dir : a.claimTime > b.claimTime ? dir : 0
+    if (key === 'recharge') return (a.rechargeAmount - b.rechargeAmount || a.rechargeCount - b.rechargeCount) * dir
     return (a.superDoubleAmount - b.superDoubleAmount || a.superDoubleCount - b.superDoubleCount) * dir
   })
 })
@@ -361,7 +363,9 @@ function exportExcel() {
               <th class="text-right sort-th" title="点击排序（按奖励金额）" @click="toggleSort('superDouble')">
                 超级加倍奖励 <span class="sort-mark" :class="{ active: sortKey === 'superDouble' }">{{ sortMark('superDouble') }}</span>
               </th>
-              <th class="text-right">配送后充值</th>
+              <th class="text-right sort-th" title="点击排序（按充值金额）" @click="toggleSort('recharge')">
+                配送后充值 <span class="sort-mark" :class="{ active: sortKey === 'recharge' }">{{ sortMark('recharge') }}</span>
+              </th>
             </tr>
           </thead>
           <tbody>
@@ -404,7 +408,7 @@ function exportExcel() {
         </table>
       </div>
       <div class="panel-note">
-        实际领取金额 = 配送的彩金已领取时的金额；超级加倍奖励、配送后充值都算到这个会员下一次配送之前。配送记录存在数据库里（连远程就是对方电脑的库），几台电脑共用。
+        实际领取金额 = 配送的彩金已领取时的金额；超级加倍奖励只算金额 = 领取金额 × 这次档次某一阶倍数的（倍数对不上的是会员参加的别的超级加倍活动）；配送后充值算到这个会员下一次配送之前。配送记录存在数据库里（连远程就是对方电脑的库），几台电脑共用。
       </div>
     </div>
   </div>

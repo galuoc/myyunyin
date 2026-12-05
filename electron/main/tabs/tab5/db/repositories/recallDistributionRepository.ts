@@ -203,6 +203,20 @@ export class RecallDistributionRepository {
    * - 配送的彩金：同账号、自定义活动 (6-11)、活动 ID 相同（后台没返回活动 ID 的不比）、金额相同、配送后创建的第一条优惠记录
    * - 超级加倍奖励 (6-52)、成功充值：归到这个会员在它之前最近的一次配送
    */
+  /** 每个超级加倍档次各阶的奖励倍数（从同步下来的档次 raw_json 里读） */
+  private ruleMultiples(): Map<string, number[]> {
+    const out = new Map<string, number[]>()
+    const rows: any[] = this.db.prepare('SELECT id, raw_json FROM super_double_rules').all()
+    for (const r of rows) {
+      try {
+        const tiers = JSON.parse(String(r.raw_json || '{}'))?.tiers
+        const mults = (Array.isArray(tiers) ? tiers : []).map((t: any) => Number(t?.bonusMultiple)).filter((m: number) => m > 0)
+        if (mults.length) out.set(String(r.id), [...new Set<number>(mults)])
+      } catch {}
+    }
+    return out
+  }
+
   public claims(startTs: number, endTs: number, tag: string | null, windowDays = 7) {
     const windowMs = Math.min(30, Math.max(1, Math.floor(windowDays) || 7)) * 86_400_000
     const params: any[] = [startTs, endTs]
@@ -285,18 +299,12 @@ export class RecallDistributionRepository {
       )
       .all(minTime)
     const usedDist = new Set<number>()
+    // 先对上配送的彩金（领取状态 / 领取金额），超级加倍要靠领取金额来认
     for (const rw of rewards) {
+      if (Number(rw.task_son_type) === 52) continue
       const acc = String(rw.user_account)
       if (!accounts.has(acc)) continue
       const ts = Number(rw.event_ts) || parseBackendTime(rw.create_time)
-      if (Number(rw.task_son_type) === 52) {
-        const owner = ownerOf(acc, ts)
-        if (!owner) continue
-        const row = result.get(Number(owner.id))!
-        row.superDoubleCount++
-        row.superDoubleAmount += Number(rw.prize_amount) || 0
-        continue
-      }
       // 配送的彩金：同一个活动、金额相同、还没对上的最早一次配送
       const amount = Number(rw.prize_amount) || 0
       const rwActivity = String(rw.activity_id || '')
@@ -314,6 +322,30 @@ export class RecallDistributionRepository {
       row.claimStatus = claimed ? 'claimed' : 'unclaimed'
       row.claimTime = claimed ? String(rw.get_time || '') : ''
       row.claimedAmount = claimed ? amount : 0
+    }
+
+    // 超级加倍奖励 = 领取的彩金 × 档次某一阶的倍数（bonusMultiple）；倍数对不上的是会员参加的别的超级加倍活动，不算
+    const multiplesByRule = this.ruleMultiples()
+    const allMultiples = [...new Set([...multiplesByRule.values()].flat())]
+    for (const rw of rewards) {
+      if (Number(rw.task_son_type) !== 52) continue
+      const acc = String(rw.user_account)
+      if (!accounts.has(acc)) continue
+      const prize = Number(rw.prize_amount) || 0
+      if (prize <= 0) continue
+      const rwTime = String(rw.create_time || '')
+      // 这个会员已领取、开了超级加倍、领取在奖励之前的配送里，倍数对得上的最近一次
+      const list = (byAccount.get(acc) || [])
+        .map((d) => ({ d, row: result.get(Number(d.id))! }))
+        .filter(({ d, row }) => row.claimStatus === 'claimed' && row.claimedAmount > 0 && String(d.rule_id) && row.claimTime && row.claimTime <= rwTime)
+        .sort((a, b) => (a.row.claimTime < b.row.claimTime ? 1 : -1))
+      const hit = list.find(({ d, row }) => {
+        const mults = multiplesByRule.get(String(d.rule_id)) ?? allMultiples
+        return mults.some((m) => Math.abs(row.claimedAmount * m - prize) < 1)
+      })
+      if (!hit) continue
+      hit.row.superDoubleCount++
+      hit.row.superDoubleAmount += prize
     }
 
     // 配送后的成功充值
