@@ -32,6 +32,10 @@
   border-radius: 2px;
 }
 
+.swatch.line.dashed {
+  background: repeating-linear-gradient(90deg, var(--c) 0 5px, transparent 5px 8px);
+}
+
 .plot {
   position: relative;
 }

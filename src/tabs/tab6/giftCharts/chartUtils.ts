@@ -11,6 +11,8 @@ export interface ChartSeries {
   values: number[]
   /** 固定颜色（系列可勾选时用，颜色跟着系列走，不随位置变） */
   color?: string
+  /** 虚线、不画圆点（均线等辅助线） */
+  dashed?: boolean
 }
 
 /** 系列颜色：有固定颜色用固定的，否则按位置取 */

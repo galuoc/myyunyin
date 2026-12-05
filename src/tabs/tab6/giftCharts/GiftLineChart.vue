@@ -38,6 +38,7 @@ const layout = computed(() => {
     k,
     name: s.name,
     color: seriesColor(s, k),
+    dashed: !!s.dashed,
     d: s.values.map((v, i) => `${i ? 'L' : 'M'}${x(i)},${y(v)}`).join(' '),
     pts: s.values.map((v, i) => ({ cx: x(i), cy: y(v) })),
     endY: y(s.values[n - 1] ?? 0),
@@ -71,7 +72,7 @@ const tipStyle = computed(() => {
   <div ref="el" class="chart">
     <div v-if="series.length > 1" class="legend">
       <span v-for="(s, k) in series" :key="s.name" class="legend-item">
-        <i class="swatch line" :style="{ background: seriesColor(s, k) }"></i>{{ s.name }}
+        <i class="swatch line" :class="{ dashed: s.dashed }" :style="{ '--c': seriesColor(s, k), background: s.dashed ? undefined : seriesColor(s, k) }"></i>{{ s.name }}
       </span>
     </div>
     <div class="plot">
@@ -91,8 +92,15 @@ const tipStyle = computed(() => {
           :y2="PAD.top + layout.plotH"
         />
         <g v-for="l in layout.lines" :key="l.name">
-          <path :d="l.d" fill="none" :stroke="l.color" stroke-width="2" stroke-linejoin="round" />
-          <template v-if="layout.showDots">
+          <path
+            :d="l.d"
+            fill="none"
+            :stroke="l.color"
+            stroke-width="2"
+            stroke-linejoin="round"
+            :stroke-dasharray="l.dashed ? '6 4' : undefined"
+          />
+          <template v-if="layout.showDots && !l.dashed">
             <circle
               v-for="(p, i) in l.pts"
               :key="i"
@@ -114,7 +122,7 @@ const tipStyle = computed(() => {
       <div v-if="hover !== null" class="tip" :style="tipStyle">
         <div class="tip-title">{{ categories[hover] }}</div>
         <div v-for="(s, k) in series" :key="s.name" class="tip-row">
-          <i class="swatch line" :style="{ background: seriesColor(s, k) }"></i>
+          <i class="swatch line" :class="{ dashed: s.dashed }" :style="{ '--c': seriesColor(s, k), background: s.dashed ? undefined : seriesColor(s, k) }"></i>
           <span>{{ s.name }}</span>
           <b>{{ format(s.values[hover] ?? 0) }}</b>
         </div>

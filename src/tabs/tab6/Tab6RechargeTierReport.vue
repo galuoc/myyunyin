@@ -6,7 +6,8 @@ import GiftLineChart from './giftCharts/GiftLineChart.vue'
 import { SERIES_COLORS } from './giftCharts/chartUtils'
 
 /**
- * 运营数据分析 · 充值分层与留存：每日充值金额分层人数（含 / 扣除当天首充）+ 四种留存（D+1 ~ D+7）
+ * 运营数据分析 · 充值分层与留存：每日充值金额分层人数（含 / 扣除当天首充）、每日活跃会员数对比（4 组，带 7 日均线）、
+ * 四种留存（D+1 ~ D+7）
  */
 
 type RetentionKind = 'base' | 'newId' | 'lostBack' | 'firstDeposit'
@@ -15,7 +16,16 @@ interface RetentionRow {
   base: number
   days: (number | null)[]
 }
+interface ActiveGroup {
+  key: string
+  label: string
+  desc: string
+  values: number[]
+  ma7: number[]
+}
 interface TierReport {
+  /** 数据端旧版本没有 */
+  activeGroups?: ActiveGroup[]
   tiers: { key: string; label: string }[]
   days: string[]
   tierCounts: number[][]
@@ -71,6 +81,19 @@ const seriesOf = (counts: number[][] | undefined) =>
 const tierSeries = computed(() => seriesOf(report.value?.tierCounts))
 const tierSeriesExFirst = computed(() => seriesOf(report.value?.tierCountsExFirst))
 const fmtCount = (v: number) => `${formatNumberWithCommas(v)} 人`
+
+// ===== 每日活跃会员数对比 =====
+const activeGroups = computed(() => report.value?.activeGroups ?? [])
+/** 四组放一张图对比（同一组颜色和下面各自的图一致）；线尾标签位置窄，用短名 */
+const ACTIVE_SHORT: Record<string, string> = { pay: '① 充值', payExFirst: '② 充值-首充', any: '③ 任一', anyExFirst: '④ 任一-首充' }
+const activeCompareSeries = computed(() =>
+  activeGroups.value.map((g, i) => ({ name: ACTIVE_SHORT[g.key] ?? g.label, values: g.values, color: SERIES_COLORS[i % SERIES_COLORS.length] }))
+)
+const activeSeriesOf = (g: ActiveGroup, i: number) => [
+  { name: '活跃会员数', values: g.values, color: SERIES_COLORS[i % SERIES_COLORS.length] },
+  { name: '7日均线', values: g.ma7, color: '#64748b', dashed: true },
+]
+const fmtActive = (v: number) => `${formatNumberWithCommas(Math.round(v * 10) / 10)} 人`
 
 // ===== 留存 =====
 const RETENTION_TABS: { id: RetentionKind; label: string; baseLabel: string; desc: string }[] = [
@@ -176,10 +199,26 @@ function exportExcel() {
       2
     )
   }
+  const activeSheet = (groups: ActiveGroup[]) => {
+    const head: ExcelCellItem[] = ['日期', ...groups.flatMap((g) => [g.label, `${g.label.slice(0, 1)} 7日均线`])].map((h) => ({ value: h, isHeader: true }))
+    const rows = r.days.map((d, i) => [d, ...groups.flatMap((g) => [g.values[i], g.ma7[i]])])
+    const widths = [12, ...groups.flatMap(() => [24, 12])]
+    const last = String.fromCharCode(64 + widths.length)
+    const notes = groups.map((g) => [g.label, g.desc])
+    return buildWorksheetXml(
+      [[{ value: `每日活跃会员数对比（${props.siteId}）　｜　${range}　｜　有投注 = 当天有打码返水记录`, isHeader: true }], head, ...rows, [], ...notes],
+      widths,
+      1,
+      [`A1:${last}1`],
+      22,
+      2
+    )
+  }
   triggerMultiSheetXlsxDownload(
     [
       { name: '充值分层', xml: tierSheet('每日充值金额分层人数', r.tierCounts) },
       { name: '充值分层(扣除首充)', xml: tierSheet('每日充值金额分层人数（扣除当日首充）', r.tierCountsExFirst) },
+      ...(r.activeGroups?.length ? [{ name: '每日活跃会员数', xml: activeSheet(r.activeGroups) }] : []),
       ...RETENTION_TABS.map((t) => ({ name: t.label.slice(2).trim(), xml: retentionSheet(t) })),
     ],
     `充值分层与留存_${props.siteId}_${stamp()}.xlsx`
@@ -221,6 +260,32 @@ function exportExcel() {
           <GiftLineChart :categories="categories" :series="tierSeriesExFirst" :format="fmtCount" :height="300" />
         </div>
       </template>
+    </div>
+
+    <div class="panel-card">
+      <div class="panel-header">
+        <span>👥 每日活跃会员数对比</span>
+      </div>
+      <div v-if="!report" class="empty-box">{{ loading ? '查询中...' : '选好日期后点「刷新分析」' }}</div>
+      <div v-else-if="activeGroups.length === 0" class="empty-box">查数据的程序还是旧版本，更新后才有每日活跃会员数</div>
+      <template v-else>
+        <div class="chart-block">
+          <div class="chart-title">四组对比</div>
+          <div class="chart-sub">① 有充值　② 有充值、排除首充　③ 充值 / 提现 / 投注任一　④ 同 ③、排除首充</div>
+          <GiftLineChart :categories="categories" :series="activeCompareSeries" :format="fmtActive" :height="300" />
+        </div>
+        <div class="active-grid">
+          <div v-for="(g, i) in activeGroups" :key="g.key" class="chart-block">
+            <div class="chart-title">{{ g.label }}（含7日均线）</div>
+            <div class="chart-sub">{{ g.desc }}</div>
+            <GiftLineChart :categories="categories" :series="activeSeriesOf(g, i)" :format="fmtActive" :height="240" />
+          </div>
+        </div>
+      </template>
+      <div class="panel-note">
+        首充 = 会员列表里的首充时间在当天；提现 = 当天发起过提现（不管成没成功）；没有投注明细，「有投注」按当天有「打码返水」记录算（返水跟着投注实时生成，不返水的游戏会漏算）。
+        7日均线 = 当天和前 6 天的平均。测试号不算。
+      </div>
     </div>
 
     <div class="panel-card">
@@ -353,6 +418,11 @@ function exportExcel() {
   font-size: 12px;
   color: #64748b;
   margin-bottom: 6px;
+}
+
+.active-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(520px, 1fr));
 }
 
 .empty-box {
