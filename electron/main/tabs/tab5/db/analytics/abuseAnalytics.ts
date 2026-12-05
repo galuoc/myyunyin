@@ -34,14 +34,16 @@ export interface AbuseCandidate {
   lastWithdrawTime: string
   /** 范围内各笔提现「最近一次领优惠 → 提现」的最短间隔（分钟），没领过优惠为 null */
   minClaimToWithdrawMin: number | null
+  /** 范围内各笔提现「之前最后一笔成功充值 → 提现」的最短间隔（分钟），之前没有充值为 null */
+  minRechargeToWithdrawMin: number | null
   /** 全部时间：最后一笔成功充值（判断提现后有没有回充） */
   lastRechargeTime: string
-  /** 提现前流水（withdraw_flows，新功能上线后的提现才有） */
+  /** 提现前流水（withdraw_flows，新功能上线后的提现才有），全部时间 */
   flowCount: number
   flowValidBet: number
   flowRecharge: number
-  /** 各笔提现「有效投注 ÷ 上次充值」的最小值 */
-  minBetMultiple: number | null
+  /** 历史平均打码倍数 = 各笔提现前有效投注合计 ÷ 各笔上次充值合计 */
+  avgBetMultiple: number | null
 }
 
 /** 后台时间文本（UTC+7）转毫秒 */
@@ -95,11 +97,12 @@ export class AbuseAnalytics {
         firstWithdrawTime: String(r.first_w ?? ''),
         lastWithdrawTime: String(r.last_w ?? ''),
         minClaimToWithdrawMin: null,
+        minRechargeToWithdrawMin: null,
         lastRechargeTime: '',
         flowCount: 0,
         flowValidBet: 0,
         flowRecharge: 0,
-        minBetMultiple: null,
+        avgBetMultiple: null,
       }
       map.set(c.userId, c)
       if (c.account) byAccount.set(c.account, c)
@@ -205,17 +208,35 @@ export class AbuseAnalytics {
       if (c.minClaimToWithdrawMin === null || mins < c.minClaimToWithdrawMin) c.minClaimToWithdrawMin = Math.round(mins)
     }
 
+    // 每笔提现之前最后一笔成功充值（event_ts = 到账时间，没有就是下单时间）
+    const rechargeGaps: any[] = this.db
+      .prepare(
+        `SELECT w.user_id, w.create_ts,
+                (SELECT MAX(r.event_ts) FROM recharges r
+                 WHERE r.user_id = w.user_id AND r.is_success = 1 AND r.event_ts > 0 AND r.event_ts <= w.create_ts) AS last_r
+         FROM withdraws w JOIN abuse_cand c ON c.user_id = w.user_id
+         WHERE w.is_success = 1 AND w.event_date >= ? AND w.event_date <= ? AND w.create_ts > 0`
+      )
+      .all(startDate, endDate)
+    for (const g of rechargeGaps) {
+      const c = map.get(String(g.user_id))
+      if (!c || !g.last_r) continue
+      const mins = Math.round((Number(g.create_ts) - Number(g.last_r)) / 60000)
+      if (c.minRechargeToWithdrawMin === null || mins < c.minRechargeToWithdrawMin) c.minRechargeToWithdrawMin = mins
+    }
+
     let hasFlows = false
     try {
       const flows: any[] = this.db
         .prepare(
           `SELECT f.user_id, COUNT(*) AS cnt, SUM(COALESCE(f.valid_bet, 0)) AS vb, SUM(f.last_recharge_amount) AS rc,
-                  MIN(CASE WHEN f.last_recharge_amount > 0 AND f.valid_bet IS NOT NULL THEN f.valid_bet / f.last_recharge_amount END) AS min_mul
+                  SUM(CASE WHEN f.last_recharge_amount > 0 AND f.valid_bet IS NOT NULL THEN f.valid_bet END) AS mul_bet,
+                  SUM(CASE WHEN f.last_recharge_amount > 0 AND f.valid_bet IS NOT NULL THEN f.last_recharge_amount END) AS mul_rc
            FROM withdraw_flows f JOIN abuse_cand c ON c.user_id = f.user_id
-           WHERE f.status = 'done' AND substr(f.withdraw_time, 1, 10) >= ? AND substr(f.withdraw_time, 1, 10) <= ?
+           WHERE f.status = 'done'
            GROUP BY f.user_id`
         )
-        .all(startDate, endDate)
+        .all()
       for (const f of flows) {
         const c = map.get(String(f.user_id))
         if (!c) continue
@@ -223,7 +244,8 @@ export class AbuseAnalytics {
         c.flowCount = Number(f.cnt) || 0
         c.flowValidBet = Number(f.vb) || 0
         c.flowRecharge = Number(f.rc) || 0
-        c.minBetMultiple = f.min_mul === null || f.min_mul === undefined ? null : Number(Number(f.min_mul).toFixed(2))
+        const mulRc = Number(f.mul_rc) || 0
+        c.avgBetMultiple = mulRc > 0 ? Number(((Number(f.mul_bet) || 0) / mulRc).toFixed(2)) : null
       }
     } catch {
       // 数据端还没有 withdraw_flows 表（旧版本）
