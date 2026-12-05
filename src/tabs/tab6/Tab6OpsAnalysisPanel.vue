@@ -26,7 +26,6 @@ interface AbuseCandidate {
   rewardSum: number
   rewardCount: number
   rewardTypes: number
-  patronSum: number
   firstWithdrawTime: string
   lastWithdrawTime: string
   minClaimToWithdrawMin: number | null
@@ -60,8 +59,9 @@ const textMs = (t: string) => {
   const ms = Date.parse(`${t.slice(0, 19).replace(' ', 'T')}+07:00`)
   return Number.isFinite(ms) ? ms : 0
 }
-const bonusOf = (c: AbuseCandidate) => c.rewardSum + c.patronSum
-/** 优惠 + 养客 占区间充值的比例；没充值但拿了优惠算无穷大 */
+/** 只算优惠，不算养客 */
+const bonusOf = (c: AbuseCandidate) => c.rewardSum
+/** 优惠占区间充值的比例；没充值但拿了优惠算无穷大 */
 const dependRatio = (c: AbuseCandidate) => (c.rechargeSum > 0 ? bonusOf(c) / c.rechargeSum : bonusOf(c) > 0 ? Infinity : 0)
 /** 最后一笔提现之后没有再充值 */
 const noRechargeAfter = (c: AbuseCandidate) => !c.lastRechargeTime || c.lastRechargeTime < c.lastWithdrawTime
@@ -80,14 +80,14 @@ const RULES: RuleDef[] = [
   {
     id: 'loss',
     label: '倒贴',
-    desc: '区间提现 ≥ 区间充值，而且拿了优惠或养客',
+    desc: '区间提现 ≥ 区间充值，而且拿了优惠',
     weight: 3,
     test: (c) => c.withdrawSum >= c.rechargeSum && bonusOf(c) > 0,
   },
   {
     id: 'depend',
     label: '优惠依赖',
-    desc: '优惠 + 养客 ≥ 区间充值的 {p}%',
+    desc: '优惠 ≥ 区间充值的 {p}%',
     weight: 3,
     param: { default: 50, unit: '%', step: 5 },
     test: (c, p) => bonusOf(c) > 0 && dependRatio(c) >= p / 100,
@@ -154,7 +154,7 @@ interface RuleConfig {
 
 const CONFIG_KEY = 'tab6AbuseRules'
 function defaultConfig(): RuleConfig {
-  const cfg = { enabled: {}, weights: {}, params: {}, threshold: 8 } as RuleConfig
+  const cfg = { enabled: {}, weights: {}, params: {}, threshold: 7 } as RuleConfig
   for (const r of RULES) {
     cfg.enabled[r.id] = true
     cfg.weights[r.id] = r.weight
@@ -317,13 +317,13 @@ function exportExcel() {
   if (list.length === 0) return
   const headers = [
     '风险分', '判定', '命中规则', '账号', '会员ID', 'VIP', '渠道', '代理', '注册时间', '首充时间',
-    '区间充值', '充值笔数', '区间提现', '提现笔数', '净入金(充-提)', '优惠', '优惠笔数', '优惠种类', '养客',
-    '优惠+养客占充值', '领优惠→提现最短', '最后提现', '最后充值', '提现前打码倍数(最小)', '最后登录',
+    '区间充值', '充值笔数', '区间提现', '提现笔数', '净入金(充-提)', '优惠', '优惠笔数', '优惠种类',
+    '优惠占充值', '领优惠→提现最短', '最后提现', '最后充值', '提现前打码倍数(最小)', '最后登录',
   ]
   const s = summary.value
   const title: ExcelCellItem[] = [
     {
-      value: `疑似刷子（${props.siteId}）　｜　${props.startDate} ~ ${props.endDate}　｜　有提现 ${s.total} 人，疑似 ${s.suspects} 人（阈值 ${config.value.threshold} 分），疑似刷子拿走优惠+养客 ${money(s.susBonus)}（占 ${pct(s.bonusShare)}）`,
+      value: `疑似刷子（${props.siteId}）　｜　${props.startDate} ~ ${props.endDate}　｜　有提现 ${s.total} 人，疑似 ${s.suspects} 人（阈值 ${config.value.threshold} 分），疑似刷子拿走优惠 ${money(s.susBonus)}（占 ${pct(s.bonusShare)}）`,
       isHeader: true,
     },
   ]
@@ -347,7 +347,6 @@ function exportExcel() {
     Math.round(r.c.rewardSum),
     r.c.rewardCount,
     r.c.rewardTypes,
-    r.c.patronSum,
     pct(r.ratio),
     gapText(r.c.minClaimToWithdrawMin),
     r.c.lastWithdrawTime,
@@ -396,7 +395,7 @@ function exportExcel() {
           </div>
           <div class="stat stat-danger"><span>其中高度疑似（≥ {{ config.threshold + 3 }} 分）</span><b>{{ formatNumberWithCommas(summary.high) }} 人</b></div>
           <div class="stat">
-            <span>疑似刷子拿走 优惠+养客</span>
+            <span>疑似刷子拿走的优惠</span>
             <b>{{ money(summary.susBonus) }} · 占 {{ pct(summary.bonusShare) }}</b>
           </div>
           <div class="stat">
@@ -411,18 +410,18 @@ function exportExcel() {
 
         <div v-if="showRules" class="rules-box">
           <div class="rules-head">
-            <span>命中一条加对应分数，总分 ≥ <input v-model.number="config.threshold" type="number" min="1" class="num-input" /> 分算疑似，≥ {{ config.threshold + 3 }} 分算高度疑似</span>
+            <span>命中一条加对应分数，总分 ≥ <input v-model.number="config.threshold" type="number" min="1" class="abuse-num" /> 分算疑似，≥ {{ config.threshold + 3 }} 分算高度疑似</span>
             <button class="btn-mini" @click="resetConfig">恢复默认</button>
           </div>
           <div class="rules-grid">
-            <label v-for="r in RULES" :key="r.id" class="rule-item" :class="{ off: !config.enabled[r.id] }">
+            <label v-for="r in RULES" :key="r.id" class="abuse-rule" :class="{ off: !config.enabled[r.id] }">
               <input v-model="config.enabled[r.id]" type="checkbox" />
               <b>{{ r.label }}</b>
-              <span class="rule-desc">{{ ruleDesc(r) }}</span>
-              <span v-if="r.param" class="rule-param">
-                <input v-model.number="config.params[r.id]" type="number" :step="r.param.step" min="0" class="num-input" />{{ r.param.unit }}
+              <span class="abuse-rule-desc">{{ ruleDesc(r) }}</span>
+              <span v-if="r.param" class="abuse-rule-param">
+                <input v-model.number="config.params[r.id]" type="number" :step="r.param.step" min="0" class="abuse-num" />{{ r.param.unit }}
               </span>
-              <span class="rule-param">+<input v-model.number="config.weights[r.id]" type="number" min="0" class="num-input" />分</span>
+              <span class="abuse-rule-param">+<input v-model.number="config.weights[r.id]" type="number" min="0" class="abuse-num" />分</span>
             </label>
           </div>
           <div v-if="data && !data.hasFlows" class="rules-tip">
@@ -436,11 +435,11 @@ function exportExcel() {
             <button :class="{ active: viewMode === 'all' }" @click="viewMode = 'all'">全部有提现会员</button>
           </div>
           <span class="tool-label">命中规则</span>
-          <select v-model="ruleFilter" class="text-input">
+          <select v-model="ruleFilter" class="abuse-input">
             <option value="">不限</option>
             <option v-for="r in RULES" :key="r.id" :value="r.id">{{ r.label }}（{{ ruleHitCounts[r.id] }}）</option>
           </select>
-          <input v-model="keyword" class="text-input" placeholder="搜账号 / 会员ID / 渠道" />
+          <input v-model="keyword" class="abuse-input" placeholder="搜账号 / 会员ID / 渠道" />
           <span class="text-muted">共 {{ formatNumberWithCommas(filtered.length) }} 人</span>
         </div>
 
@@ -458,7 +457,7 @@ function exportExcel() {
                 <th class="text-right sort-th" @click="toggleSort('recharge')">区间充值 <span class="sort-mark" :class="{ active: sortKey === 'recharge' }">{{ sortMark('recharge') }}</span></th>
                 <th class="text-right sort-th" @click="toggleSort('withdraw')">区间提现 <span class="sort-mark" :class="{ active: sortKey === 'withdraw' }">{{ sortMark('withdraw') }}</span></th>
                 <th class="text-right sort-th" @click="toggleSort('net')">净入金 <span class="sort-mark" :class="{ active: sortKey === 'net' }">{{ sortMark('net') }}</span></th>
-                <th class="text-right sort-th" @click="toggleSort('bonus')">优惠+养客 <span class="sort-mark" :class="{ active: sortKey === 'bonus' }">{{ sortMark('bonus') }}</span></th>
+                <th class="text-right sort-th" @click="toggleSort('bonus')">优惠 <span class="sort-mark" :class="{ active: sortKey === 'bonus' }">{{ sortMark('bonus') }}</span></th>
                 <th class="text-right sort-th" @click="toggleSort('ratio')">占充值 <span class="sort-mark" :class="{ active: sortKey === 'ratio' }">{{ sortMark('ratio') }}</span></th>
                 <th class="text-right sort-th" @click="toggleSort('gap')">领优惠→提现 <span class="sort-mark" :class="{ active: sortKey === 'gap' }">{{ sortMark('gap') }}</span></th>
                 <th>最后提现</th>
@@ -489,7 +488,7 @@ function exportExcel() {
                 <td class="text-right mono">{{ money(r.c.rechargeSum) }} <span class="sub">{{ r.c.rechargeCount }}笔</span></td>
                 <td class="text-right mono">{{ money(r.c.withdrawSum) }} <span class="sub">{{ r.c.withdrawCount }}笔</span></td>
                 <td class="text-right mono font-bold" :class="r.net < 0 ? 'text-red' : 'text-emerald'">{{ money(r.net) }}</td>
-                <td class="text-right mono" :title="`优惠 ${money(r.c.rewardSum)}（${r.c.rewardCount} 笔 ${r.c.rewardTypes} 种）+ 养客 ${money(r.c.patronSum)}`">
+                <td class="text-right mono" :title="`优惠 ${money(r.c.rewardSum)}（${r.c.rewardCount} 笔 ${r.c.rewardTypes} 种）`">
                   {{ money(r.bonus) }}
                 </td>
                 <td class="text-right mono">{{ pct(r.ratio) }}</td>
@@ -504,7 +503,7 @@ function exportExcel() {
           </table>
         </div>
         <div class="panel-note">
-          区间 = 顶部选的日期范围；优惠按创建日期、只算已领取；养客取手动开启的预设金额；「领优惠→提现」是各笔提现与之前 7 天内最近一次领优惠的最短间隔；
+          区间 = 顶部选的日期范围；优惠按创建日期、只算已领取，不含养客；「领优惠→提现」是各笔提现与之前 7 天内最近一次领优惠的最短间隔；
           「提现后充值」看全部时间，最后一笔充值早于最后一笔提现就是没有。规则只是筛选线索，提现多也可能是正常赢钱，最终要人工核对。
         </div>
       </div>
@@ -614,22 +613,22 @@ function exportExcel() {
   gap: 6px 16px;
 }
 
-.rule-item {
+.abuse-rule {
   display: flex;
   align-items: center;
   gap: 6px;
 }
 
-.rule-item.off {
+.abuse-rule.off {
   opacity: 0.5;
 }
 
-.rule-desc {
+.abuse-rule-desc {
   flex: 1;
   color: #64748b;
 }
 
-.rule-param {
+.abuse-rule-param {
   white-space: nowrap;
 }
 
@@ -638,13 +637,15 @@ function exportExcel() {
   color: #b45309;
 }
 
-.num-input {
+.abuse-num {
   width: 56px;
   padding: 2px 4px;
   margin: 0 2px;
   border: 1px solid #cbd5e1;
   border-radius: 4px;
   font-size: 12px;
+  background: #ffffff;
+  color: #0f172a;
 }
 
 .cond-row {
@@ -683,7 +684,7 @@ function exportExcel() {
   color: #475569;
 }
 
-.text-input {
+.abuse-input {
   padding: 4px 8px;
   border: 1px solid #cbd5e1;
   border-radius: 6px;

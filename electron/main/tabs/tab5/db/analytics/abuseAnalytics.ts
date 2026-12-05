@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 
 /**
- * 运营数据分析 · 疑似刷子：日期范围内有成功提现的会员，逐个算充提、优惠、养客、领优惠到提现的间隔、提现后是否回充、
+ * 运营数据分析 · 疑似刷子：日期范围内有成功提现的会员，逐个算充提、优惠（不含养客）、领优惠到提现的间隔、提现后是否回充、
  * 提现前打码（withdraw_flows）等指标。这里只出指标，打分规则和阈值放在前端，方便调整不用更新数据端
  */
 
@@ -23,7 +23,6 @@ export interface AbuseCandidate {
   rewardSum: number
   rewardCount: number
   rewardTypes: number
-  patronSum: number
   firstWithdrawTime: string
   lastWithdrawTime: string
   /** 范围内各笔提现「最近一次领优惠 → 提现」的最短间隔（分钟），没领过优惠为 null */
@@ -85,7 +84,6 @@ export class AbuseAnalytics {
         rewardSum: 0,
         rewardCount: 0,
         rewardTypes: 0,
-        patronSum: 0,
         firstWithdrawTime: String(r.first_w ?? ''),
         lastWithdrawTime: String(r.last_w ?? ''),
         minClaimToWithdrawMin: null,
@@ -165,20 +163,6 @@ export class AbuseAnalytics {
       c.rewardSum = Number(r.amt) || 0
       c.rewardCount = Number(r.cnt) || 0
       c.rewardTypes = Number(r.types) || 0
-    }
-
-    // 养客：和原始数据纵览一致，取手动开启（op_type=1）的预设养客金额
-    const patrons: any[] = this.db
-      .prepare(
-        `SELECT p.user_id, p.user_account, SUM(p.preset_amount) AS amt
-         FROM patrons p
-         WHERE p.op_type = 1 AND p.event_date >= ? AND p.event_date <= ?
-         GROUP BY p.user_id, p.user_account`
-      )
-      .all(startDate, endDate)
-    for (const p of patrons) {
-      const c = map.get(String(p.user_id ?? '')) ?? byAccount.get(String(p.user_account ?? ''))
-      if (c) c.patronSum += Number(p.amt) || 0
     }
 
     // 每笔提现之前 7 天内最近一次领优惠的时间（同为 UTC+7 文本，可直接比较）
