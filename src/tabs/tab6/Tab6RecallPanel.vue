@@ -78,8 +78,8 @@ interface Tier {
   dayRules: DayRule[]
 }
 interface DayRule {
-  /** days：按未充值 / 未登录天数；date：某天~某天（含首尾）有成功充值 */
-  kind: 'days' | 'date'
+  /** days：按未充值 / 未登录天数；date：某天~某天（含首尾）有成功充值；firstDeposit：某天~某天（含首尾）首充 */
+  kind: 'days' | 'date' | 'firstDeposit'
   dateStart: string
   dateEnd: string
   daysMin: string
@@ -531,8 +531,14 @@ function rechargeSumBetween(r: RecallRow, start: string, end: string): number {
   }
   return sum
 }
+/** 会员的首充日期在 start~end（含首尾，空 = 不限） */
+function firstDepositBetween(r: RecallRow, start: string, end: string): boolean {
+  const d = (r.firstRechargeTime || '').slice(0, 10)
+  return !!d && (!start || d >= start) && (!end || d <= end)
+}
 function dayRuleHit(r: RecallRow, d: DayRule, days: number | null): boolean {
   if (d.kind === 'date') return (!!d.dateStart || !!d.dateEnd) && rechargedBetween(r, d.dateStart, d.dateEnd)
+  if (d.kind === 'firstDeposit') return (!!d.dateStart || !!d.dateEnd) && firstDepositBetween(r, d.dateStart, d.dateEnd)
   return days !== null && inDayRange(days, d.daysMin, d.daysMax)
 }
 /** 按充值日期菜单的充值日期行：赠送金额 = 这几天充值总额 × 百分比，不按金额范围 */
@@ -822,7 +828,7 @@ function closeTierDialog() {
 function saveTier() {
   const t: Tier = JSON.parse(JSON.stringify(draft.value))
   t.dayRules = t.dayRules.filter((d) =>
-    d.kind === 'date'
+    d.kind === 'date' || d.kind === 'firstDeposit'
       ? d.dateStart || d.dateEnd || d.amountMin || d.amountMax || d.rechargePct
       : d.daysMin || d.daysMax || d.amountMin || d.amountMax
   )
@@ -874,8 +880,8 @@ function resetPlan() {
 }
 /** 细分行的条件文字：1~3天 / 12-01~12-02 充值 */
 const dayRuleText = (d: DayRule) =>
-  d.kind === 'date'
-    ? `${d.dateStart ? d.dateStart.slice(5) : '不限'}~${d.dateEnd ? d.dateEnd.slice(5) : '不限'} 有充值`
+  d.kind === 'date' || d.kind === 'firstDeposit'
+    ? `${d.dateStart ? d.dateStart.slice(5) : '不限'}~${d.dateEnd ? d.dateEnd.slice(5) : '不限'} ${d.kind === 'date' ? '有充值' : '首充'}`
     : rangeText(d.daysMin, d.daysMax, '天')
 const tierText = (idx: number, dayIdx = -1, ruleId = '') => {
   if (idx < 0) return '-'
@@ -1185,7 +1191,7 @@ function exportExcel() {
             <div class="form-section-title">
               细分条件
               <span class="text-muted text-xs">
-                （每行选按{{ daysLabel }}或按充值日期。天数：下限 ≤ 天数 ≤ 上限，两头都算，如 1~1 = 正好 1 天；充值日期：这几天（含首尾，UTC+7）有成功充值就算，如 12-01~12-02 充过的都送，只看最近 120 天<template v-if="mode === 'recharge'">；充值日期行送这几天充值总额的百分比，如填 1 = 送 1%，再按取整单位往下取整</template>。从上往下命中第一行，没命中任何一行的会员这一档不送）
+                （每行选按{{ daysLabel }}或按充值日期。天数：下限 ≤ 天数 ≤ 上限，两头都算，如 1~1 = 正好 1 天；充值日期：这几天（含首尾，UTC+7）有成功充值就算，如 12-01~12-02 充过的都送，只看最近 120 天<template v-if="mode === 'recharge'">；充值日期行送这几天充值总额的百分比，如填 1 = 送 1%，再按取整单位往下取整；首充日期：这几天（含首尾）首充的会员（看会员的首充时间），按赠送金额范围送</template>。从上往下命中第一行，没命中任何一行的会员这一档不送）
               </span>
             </div>
             <table class="data-table day-table">
@@ -1202,8 +1208,9 @@ function exportExcel() {
                     <select v-model="d.kind" class="select-input">
                       <option value="days">{{ daysLabel }}</option>
                       <option value="date">充值日期</option>
+                      <option v-if="mode === 'recharge' || d.kind === 'firstDeposit'" value="firstDeposit">首充日期</option>
                     </select>
-                    <template v-if="d.kind === 'date'">
+                    <template v-if="d.kind === 'date' || d.kind === 'firstDeposit'">
                       <input v-model="d.dateStart" type="date" class="date-input" />
                       <span class="cond-sep">~</span>
                       <input v-model="d.dateEnd" type="date" class="date-input" />
