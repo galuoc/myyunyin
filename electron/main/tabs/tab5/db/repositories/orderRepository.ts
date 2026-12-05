@@ -201,11 +201,11 @@ export class OrderRepository {
   }
 
   /**
-   * 查出超过 minAgeMs (默认 20 分钟) 仍处于「支付中 / 审核中 / 补单中」且距离上次复查超过 cooldownMs 的充值或提现单
+   * 查出超过 minAgeMs (默认 60 分钟) 仍处于「支付中 / 审核中 / 补单中」且距离上次复查超过 cooldownMs 的充值或提现单
    */
   public getStalePending(
     source: 'recharges' | 'withdraws',
-    minAgeMs = 20 * 60 * 1000,
+    minAgeMs = 60 * 60 * 1000,
     cooldownMs = 10 * 60 * 1000,
     limit = 20
   ): { orderKey: string; orderNo: string; userAccount: string; orderStatusText: string }[] {
@@ -237,6 +237,24 @@ export class OrderRepository {
       userAccount: String(r.user_account || ''),
       orderStatusText: String(r.order_status_text || ''),
     }))
+  }
+
+  /**
+   * 时间段 [startTs, endTs]（毫秒，含首尾）内的本地订单数，两种口径各数一遍：
+   * byCreate 按下单时间，byEvent 按到账/完成时间（没有就用下单时间）。查缺补漏时和后台同一时间段的条数比
+   */
+  public countInTimeRange(
+    source: 'recharges' | 'withdraws',
+    startTs: number,
+    endTs: number
+  ): { byCreate: number; byEvent: number } {
+    const byCreate: any = this.db
+      .prepare(`SELECT COUNT(*) AS c FROM ${source} WHERE create_ts >= ? AND create_ts <= ?`)
+      .get(startTs, endTs)
+    const byEvent: any = this.db
+      .prepare(`SELECT COUNT(*) AS c FROM ${source} WHERE event_ts >= ? AND event_ts <= ?`)
+      .get(startTs, endTs)
+    return { byCreate: Number(byCreate?.c ?? 0), byEvent: Number(byEvent?.c ?? 0) }
   }
 
   public touchUpdatedAt(source: 'recharges' | 'withdraws', orderKey: string): void {

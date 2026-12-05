@@ -210,6 +210,20 @@ function formatTimeText(raw: any, ts: number): string {
   return ''
 }
 
+/** 充值 / 提现列表的时间段参数：传日期（YYYY-MM-DD）按整天，传到秒（YYYY-MM-DD HH:mm:ss）原样用（查缺补漏按时间段二分） */
+function rangeStartText(d: string): string {
+  return d.length > 10 ? d : `${d} 00:00:00`
+}
+function rangeEndText(d: string): string {
+  return d.length > 10 ? d : `${d} 23:59:59`
+}
+
+/** 充值 / 提现单下单后超过这么久仍是「支付中 / 审核中 / 补单中」，才按订单号复查最新状态 */
+const STALE_PENDING_MIN_AGE_MS = 60 * 60 * 1000
+
+/** 充值 / 提现查缺补漏：后台条数 ≤ 这么多页就整段拉，不再往下拆 */
+const ORDER_RECONCILE_LEAF_PAGES = 3
+
 /** 后台接口成功返回 */
 function isRespOk(resp: any): boolean {
   return !!resp && (resp.code === 200 || resp.code === 0 || resp.success === true)
@@ -1204,6 +1218,62 @@ export class Tab5Controller {
       }
     }
 
+    // 充值 / 提现：按时间段二分对账（旧的订单号二分会把区间里别的日期的本地单也算进来，缺漏被抵消成「一致」）
+    if (source === 'recharges' || source === 'withdraws') {
+      try {
+        const res = await this.reconcileOrdersByTime(source, startDate, endDate, autoRepair)
+        const localAfter = this.db.maintenance.getCounts()[source]
+        this.db.syncState.update(source, {
+          ...(isCustomRange ? {} : { totalRemote: res.remoteTotal }),
+          syncedRows: localAfter,
+          lastSyncAt: Date.now(),
+        })
+        const repairedCount = autoRepair ? res.missingRows.length : 0
+        const stoppedTag = this.shouldStopCurrentCycle ? '（已手动停止）' : ''
+        const msg =
+          `[时间二分对账] ${cfg.label} (${startDate}~${endDate}): 请求 ${res.requests} 次（其中整段拉取 ${res.pulledPages} 页）` +
+          ` · 区间远端 ${res.remoteTotal} / 本地 ${res.localInRange}→${res.localInRangeAfter} / 发现缺漏 ${res.missingRows.length} 条` +
+          `${repairedCount > 0 ? `（已自动补齐 ${repairedCount} 条）` : ''}${stoppedTag}`
+        this.statusText = msg
+        this.pushLog(true, msg)
+        this.activeSourceStatus.delete(source)
+        this.broadcastState()
+        return {
+          ok: true,
+          source,
+          remoteTotal: res.remoteTotal,
+          localBefore,
+          localAfter,
+          missingCount: res.missingRows.length,
+          repairedCount,
+          localOnlyCount: Math.max(0, res.localInRangeAfter - res.remoteTotal),
+          scannedPages: res.requests,
+          totalPages: Math.ceil(res.remoteTotal / cfg.pageSize),
+          missingItems: res.missingRows.slice(0, 200).map((r) => extractRowMeta(r, 0)),
+        }
+      } catch (err: any) {
+        const msg = err?.message || '核对缺漏失败'
+        this.statusText = `[时间二分对账] ${cfg.label} 失败: ${msg}`
+        this.pushLog(false, this.statusText)
+        this.activeSourceStatus.delete(source)
+        this.broadcastState()
+        return {
+          ok: false,
+          source,
+          remoteTotal: 0,
+          localBefore,
+          localAfter: this.db.maintenance.getCounts()[source],
+          missingCount: 0,
+          repairedCount: 0,
+          localOnlyCount: 0,
+          scannedPages: 0,
+          totalPages: 0,
+          missingItems: [],
+          error: msg,
+        }
+      }
+    }
+
     const getNumericId = (raw: any): number => {
       const k = extractRowMeta(raw, 0).key
       const n = Number(k)
@@ -1422,9 +1492,12 @@ export class Tab5Controller {
         const res = await wc.executeJavaScript(
           `(async function() {
             const ctrl = new AbortController();
+            // 窗口 1 可能已经跳到另一个站点（切站点 / 页面加载中）：域名不对就不发请求，交给主进程按本站 Cookie 请求
+            if (location.origin !== ${JSON.stringify(allowedOrigin)}) return { __tab5WrongOrigin: location.origin };
             const timer = setTimeout(() => ctrl.abort(), 45000);
             try {
-              const resp = await fetch(${JSON.stringify(options.pathnameAndSearch)}, {
+              // 用完整地址：页面中途跳走时跨域请求直接失败，不会拿到别的站点的数据
+              const resp = await fetch(${JSON.stringify(allowedOrigin + options.pathnameAndSearch)}, {
                 method: ${JSON.stringify(options.method)},
                 credentials: 'include',
                 signal: ctrl.signal,
@@ -1451,10 +1524,12 @@ export class Tab5Controller {
           })()`,
           true
         )
-        if (res && typeof res === 'object') {
+        const wrongOrigin = !!(res && typeof res === 'object' && '__tab5WrongOrigin' in res)
+        if (res && typeof res === 'object' && !wrongOrigin) {
           return res
         }
-        if (options.noFallback) throw new Error('后台没有返回 JSON')
+        // 域名不对时请求没有发出：noFallback 走下面的「请先切到站点」提示，其余改用 Cookie 请求
+        if (options.noFallback && !wrongOrigin) throw new Error('后台没有返回 JSON')
       } catch (err: any) {
         // fallback to session cookie fetch
         if (options.noFallback) {
@@ -1559,8 +1634,8 @@ export class Tab5Controller {
             limit: pageSize,
             userAccount: '',
             orderStatus: '',
-            startTime: `${startDate} 00:00:00`,
-            endTime: `${endDate} 23:59:59`,
+            startTime: rangeStartText(startDate),
+            endTime: rangeEndText(endDate),
             timeSearchType: '2',
             tripartiteId: null,
             orderIndex: '',
@@ -1581,9 +1656,9 @@ export class Tab5Controller {
 
       if (source === 'withdraws') {
         const qs = `/withdraw/list?offset=${offset}&limit=${pageSize}&userAccount=&orderStatus=&startTime=${encodeURIComponent(
-          `${startDate} 00:00:00`
+          rangeStartText(startDate)
         )}&endTime=${encodeURIComponent(
-          `${endDate} 23:59:59`
+          rangeEndText(endDate)
         )}&timeSearchType=2&tripartiteId=&financeAuditWithdrawType=&withdrawOrderMoney=&testTierFilter=2&pageNumber=${pageNumber}&pageSize=${pageSize}&_=${Date.now()}`
         const resp = await this.requestTab1Json({
           pathnameAndSearch: qs,
@@ -2397,6 +2472,95 @@ export class Tab5Controller {
   }
 
   /**
+   * 充值 / 提现查缺补漏：按时间段二分对账
+   * 1. 问后台某个时间段有几条（每段 1 次请求，limit=1）
+   * 2. 和本地同一时间段的条数比。后台按下单时间还是到账时间筛不确定，本地两种口径各数一遍取小的：
+   *    口径对的那个数就是本地真实条数，取小只会多查、不会漏查
+   * 3. 后台 ≤ 本地：这一段没缺，跳过；否则对半拆开再比。拆到后台 ≤ ORDER_RECONCILE_LEAF_PAGES 页、
+   *    缺得多（超过三分之一）或只剩 1 秒时，整段拉完，本地没有的补进来（整页入库，状态有变化的也一起刷新）
+   * 缺漏集中在少数时间段时只请求那几小段；缺得很散时最多和整段拉一遍差不多
+   */
+  private async reconcileOrdersByTime(
+    source: 'recharges' | 'withdraws',
+    startDate: string,
+    endDate: string,
+    autoRepair: boolean
+  ): Promise<{
+    remoteTotal: number
+    localInRange: number
+    localInRangeAfter: number
+    missingRows: any[]
+    requests: number
+    pulledPages: number
+  }> {
+    const label = source === 'recharges' ? '充值列表' : '提现列表'
+    const pageSize = TAB5_SYNC_SOURCES.find((s) => s.source === source)?.pageSize || 100
+    const localKeys = this.db.maintenance.getAllKeys(source)
+    const missingRows: any[] = []
+    let requests = 0
+    let pulledPages = 0
+
+    // 时间都用秒（UTC+7 文本给后台，毫秒区间给本地）
+    const startSec = Math.floor(Date.parse(`${startDate}T00:00:00+07:00`) / 1000)
+    const endSec = Math.floor(Date.parse(`${endDate}T23:59:59+07:00`) / 1000)
+    const text = (sec: number) => formatTimeText('', sec * 1000)
+    const remoteCount = async (s: number, e: number) => {
+      this.updateSourceStatus(source, `[${label}] 对账 ${text(s)} ~ ${text(e)}`)
+      requests++
+      return (await this.fetchSourcePage(source, 1, 1, text(s), text(e), 1)).total
+    }
+    const localCount = (s: number, e: number) => {
+      const c = this.db.orders.countInTimeRange(source, s * 1000, e * 1000 + 999)
+      return Math.min(c.byCreate, c.byEvent)
+    }
+    const pullWindow = async (s: number, e: number, remote: number) => {
+      const pages = Math.max(1, Math.ceil(remote / pageSize))
+      for (let p = 1; p <= pages && !this.shouldStopCurrentCycle; p++) {
+        this.updateSourceStatus(source, `[${label}] 补齐 ${text(s)} ~ ${text(e)} 第${p}/${pages}页`)
+        const res = await this.fetchSourcePage(source, p, pageSize, text(s), text(e))
+        requests++
+        pulledPages++
+        if (res.rows.length === 0) break
+        for (const r of res.rows) {
+          const key = this.rawRowKey(source, r)
+          if (!key || localKeys.has(key)) continue
+          localKeys.add(key)
+          missingRows.push(r)
+        }
+        if (autoRepair) this.mapAndUpsert(source, res.rows)
+      }
+    }
+    const visit = async (s: number, e: number, remote: number): Promise<void> => {
+      if (this.shouldStopCurrentCycle) return
+      const local = localCount(s, e)
+      if (remote <= local) return
+      if (remote <= pageSize * ORDER_RECONCILE_LEAF_PAGES || remote - local > remote / 3 || e <= s) {
+        await pullWindow(s, e, remote)
+        return
+      }
+      const mid = Math.floor((s + e) / 2)
+      // 右半边也单独问一次：今天的时间段一直有新单，用「总数 - 左半」推算会不准
+      const left = await remoteCount(s, mid)
+      await visit(s, mid, left)
+      if (this.shouldStopCurrentCycle) return
+      const right = await remoteCount(mid + 1, e)
+      await visit(mid + 1, e, right)
+    }
+
+    const localInRange = localCount(startSec, endSec)
+    const remoteTotal = await remoteCount(startSec, endSec)
+    await visit(startSec, endSec, remoteTotal)
+    return {
+      remoteTotal,
+      localInRange,
+      localInRangeAfter: localCount(startSec, endSec),
+      missingRows,
+      requests,
+      pulledPages,
+    }
+  }
+
+  /**
    * 查缺补漏（rewards / users）：日期区间二分对账，替代旧的 ID 二分跳页
    * （rewards 接口 offset 上限 10000 无法跳页；users 本地主键 userId 与远端排序无关，无法按 ID 二分）
    */
@@ -2868,7 +3032,7 @@ export class Tab5Controller {
   }
 
   /**
-   * 复查本地超过 20 分钟仍处于「支付中 / 审核中 / 补单中」的充值与提现单：
+   * 复查本地超过 60 分钟（STALE_PENDING_MIN_AGE_MS）仍处于「支付中 / 审核中 / 补单中」的充值与提现单：
    * - 优先按 rechargeOrderNumber / withdrawOrderNumber 精准单笔查询（无订单号的旧记录回退按 userAccount 查询）
    * - 查到新状态后自动更新明细表并联动幂等重算会员表（首充/总充/总提/次数/充提差）
    */
@@ -2878,11 +3042,11 @@ export class Tab5Controller {
 
     for (const source of ['recharges', 'withdraws'] as const) {
       if (this.shouldStopCurrentCycle) break
-      const staleList = this.db.orders.getStalePending(source, 20 * 60 * 1000, 10 * 60 * 1000, 15)
+      const staleList = this.db.orders.getStalePending(source, STALE_PENDING_MIN_AGE_MS, 10 * 60 * 1000, 15)
       if (staleList.length === 0) continue
 
       const label = source === 'recharges' ? '充值' : '提现'
-      this.statusText = `正在复查超过 20 分钟仍为支付中的${label}单 (${staleList.length} 笔)...`
+      this.statusText = `正在复查超过 ${STALE_PENDING_MIN_AGE_MS / 60_000} 分钟仍为支付中的${label}单 (${staleList.length} 笔)...`
       this.broadcastState()
 
       for (const item of staleList) {
@@ -3099,7 +3263,7 @@ export class Tab5Controller {
 
       await Promise.all(Array.from({ length: workerCount }, () => runWorker()))
 
-      // 复查超过 20 分钟仍为「支付中」的充值与提现单，按订单号查最新状态并同步更新会员数据
+      // 复查超过 60 分钟仍为「支付中」的充值与提现单，按订单号查最新状态并同步更新会员数据
       let recheckNote = ''
       if (!this.shouldStopCurrentCycle) {
         const rc = await this.recheckStalePendingOrders()

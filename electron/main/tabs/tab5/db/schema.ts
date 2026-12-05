@@ -69,6 +69,7 @@ function createTablesAndMigrate(db: DatabaseSync): void {
     );
     CREATE INDEX IF NOT EXISTS idx_recharges_event_date ON recharges(event_date, is_success);
     CREATE INDEX IF NOT EXISTS idx_recharges_event_ts ON recharges(event_ts);
+    CREATE INDEX IF NOT EXISTS idx_recharges_create_ts ON recharges(create_ts);
     CREATE INDEX IF NOT EXISTS idx_recharges_user ON recharges(user_account, event_date);
     CREATE INDEX IF NOT EXISTS idx_recharges_user_ts ON recharges(user_account, is_success, event_ts);
     CREATE INDEX IF NOT EXISTS idx_recharges_uid_ts ON recharges(user_id, is_success, event_ts);
@@ -98,6 +99,7 @@ function createTablesAndMigrate(db: DatabaseSync): void {
     );
     CREATE INDEX IF NOT EXISTS idx_withdraws_event_date ON withdraws(event_date, is_success);
     CREATE INDEX IF NOT EXISTS idx_withdraws_event_ts ON withdraws(event_ts);
+    CREATE INDEX IF NOT EXISTS idx_withdraws_create_ts ON withdraws(create_ts);
     CREATE INDEX IF NOT EXISTS idx_withdraws_user ON withdraws(user_account, event_date);
     CREATE INDEX IF NOT EXISTS idx_withdraws_user_ts ON withdraws(user_account, is_success, event_ts);
     CREATE INDEX IF NOT EXISTS idx_withdraws_uid_ts ON withdraws(user_id, is_success, event_ts);
