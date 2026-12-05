@@ -95,6 +95,8 @@ export class WithdrawFlowRepository {
       );
       CREATE INDEX IF NOT EXISTS idx_withdraws_create_ts ON withdraws(create_ts);
     `)
+    // 旧版本找不到会员报表行时把有效投注记成 0、报表留空，删掉让它重新查
+    this.db.exec(`DELETE FROM withdraw_flows WHERE status = 'done' AND report_json = ''`)
     // 第一次建表时记下起点，之前创建的提现单不处理
     this.db.prepare(`INSERT OR IGNORE INTO withdraw_flow_meta (k, v) VALUES ('since_ts', ?)`).run(String(Date.now()))
   }

@@ -33,7 +33,6 @@ interface AbuseCandidate {
   newbieClaimSum?: number
   firstWithdrawTime: string
   lastWithdrawTime: string
-  minClaimToWithdrawMin: number | null
   minRechargeToWithdrawMin?: number | null
   lastRechargeTime: string
   flowCount: number
@@ -56,7 +55,7 @@ const SUB_TABS: { id: SubTab; label: string }[] = [{ id: 'abuse', label: '🕵�
 const subTab = ref<SubTab>('abuse')
 
 // ===== 规则 =====
-type RuleId = 'loss' | 'depend' | 'quick' | 'leave' | 'shortLife' | 'multiPromo' | 'lowBet' | 'highBet'
+type RuleId = 'loss' | 'depend' | 'rechargeQuick' | 'leave' | 'shortLife' | 'multiPromo' | 'lowBet' | 'highBet'
 
 /** 后台时间文本（UTC+7）转毫秒 */
 const textMs = (t: string) => {
@@ -98,12 +97,12 @@ const RULES: RuleDef[] = [
     test: (c, p) => bonusOf(c) > 0 && dependRatio(c) >= p / 100,
   },
   {
-    id: 'quick',
-    label: '领完就提',
-    desc: '领优惠后 {p} 分钟内就提现',
+    id: 'rechargeQuick',
+    label: '充完就提',
+    desc: '充值后 {p} 分钟内就提现',
     weight: 2,
-    param: { default: 30, unit: '分钟' },
-    test: (c, p) => c.minClaimToWithdrawMin !== null && c.minClaimToWithdrawMin <= p,
+    param: { default: 60, unit: '分钟' },
+    test: (c, p) => c.minRechargeToWithdrawMin != null && c.minRechargeToWithdrawMin <= p,
   },
   {
     id: 'leave',
@@ -269,7 +268,7 @@ const filtered = computed(() => {
   })
 })
 
-type SortKey = 'score' | 'recharge' | 'withdraw' | 'net' | 'bonus' | 'ratio' | 'gap' | 'rgap'
+type SortKey = 'score' | 'recharge' | 'withdraw' | 'net' | 'bonus' | 'ratio' | 'rgap'
 const sortKey = ref<SortKey>('score')
 const sortDesc = ref(true)
 function toggleSort(key: SortKey) {
@@ -277,7 +276,7 @@ function toggleSort(key: SortKey) {
   else {
     sortKey.value = key
     // 间隔越短越可疑，默认从短到长
-    sortDesc.value = key !== 'gap' && key !== 'rgap'
+    sortDesc.value = key !== 'rgap'
   }
 }
 const sortMark = (key: SortKey) => (sortKey.value !== key ? '↕' : sortDesc.value ? '↓' : '↑')
@@ -295,8 +294,6 @@ const sortValue = (r: ScoredRow, key: SortKey): number => {
       return r.bonus
     case 'ratio':
       return Number.isFinite(r.ratio) ? r.ratio : 1e9
-    case 'gap':
-      return r.c.minClaimToWithdrawMin ?? Number.MAX_SAFE_INTEGER
     case 'rgap':
       return r.c.minRechargeToWithdrawMin ?? Number.MAX_SAFE_INTEGER
   }
@@ -359,7 +356,7 @@ function exportExcel() {
   const headers = [
     '风险分', '判定', '命中规则', '排除原因', '账号', '会员ID', 'VIP', '渠道', '代理', '注册时间', '首充时间',
     '累计充值', '充值笔数', '累计提现', '提现笔数', '本期提现', '净入金(充-提)', '累计优惠', '优惠笔数', '优惠种类',
-    '新人送领取次数', '优惠占充值', '领优惠→提现最短', '充值→提现最短', '最后提现', '最后充值', '历史平均打码倍数', '最后登录',
+    '新人送领取次数', '优惠占充值', '充值→提现最短', '最后提现', '最后充值', '历史平均打码倍数', '最后登录',
   ]
   const s = summary.value
   const title: ExcelCellItem[] = [
@@ -392,7 +389,6 @@ function exportExcel() {
     r.c.rewardTypes,
     newbieText(r.c),
     pct(r.ratio),
-    gapText(r.c.minClaimToWithdrawMin),
     gapText(r.c.minRechargeToWithdrawMin),
     r.c.lastWithdrawTime,
     afterText(r.c),
@@ -405,7 +401,7 @@ function exportExcel() {
     ...(config.value.newbieGate ? [['前提', `累计充值 ≤ ${newbieTimes.value} 次（新人首充送的次数）而且领过新人送，否则不算疑似`]] : []),
     ...RULES.filter((r) => config.value.enabled[r.id]).map((r) => [`${r.label}（${config.value.weights[r.id] >= 0 ? '+' : ''}${config.value.weights[r.id]} 分）`, ruleDesc(r)]),
   ]
-  const widths = [8, 10, 30, 14, 26, 12, 6, 16, 14, 20, 20, 14, 8, 14, 8, 14, 14, 8, 8, 12, 12, 14, 14, 14, 20, 20, 14, 20]
+  const widths = [8, 10, 30, 14, 26, 12, 6, 16, 14, 20, 20, 14, 8, 14, 8, 14, 14, 8, 8, 12, 12, 14, 14, 20, 20, 14, 20]
   const last = String.fromCharCode(64 + headers.length)
   const xml = buildWorksheetXml([title, head, ...data, ...rulesNote], widths, 1, [`A1:${last}1`], 22, 2)
   const d = new Date()
@@ -518,7 +514,6 @@ function exportExcel() {
                 <th class="text-right sort-th" @click="toggleSort('bonus')">累计优惠 <span class="sort-mark" :class="{ active: sortKey === 'bonus' }">{{ sortMark('bonus') }}</span></th>
                 <th class="text-right">新人送</th>
                 <th class="text-right sort-th" @click="toggleSort('ratio')">占充值 <span class="sort-mark" :class="{ active: sortKey === 'ratio' }">{{ sortMark('ratio') }}</span></th>
-                <th class="text-right sort-th" @click="toggleSort('gap')">领优惠→提现 <span class="sort-mark" :class="{ active: sortKey === 'gap' }">{{ sortMark('gap') }}</span></th>
                 <th class="text-right sort-th" @click="toggleSort('rgap')">充值→提现 <span class="sort-mark" :class="{ active: sortKey === 'rgap' }">{{ sortMark('rgap') }}</span></th>
                 <th>最后提现</th>
                 <th>提现后充值</th>
@@ -528,9 +523,9 @@ function exportExcel() {
             </thead>
             <tbody>
               <tr v-if="sorted.length === 0">
-                <td colspan="19" class="empty-cell">{{ loading ? '查询中...' : data ? '没有符合条件的会员' : '选好日期后点「刷新分析」' }}</td>
+                <td colspan="18" class="empty-cell">{{ loading ? '查询中...' : data ? '没有符合条件的会员' : '选好日期后点「刷新分析」' }}</td>
               </tr>
-              <tr v-if="padTop > 0" class="pad-row" :style="{ height: `${padTop}px` }"><td colspan="19"></td></tr>
+              <tr v-if="padTop > 0" class="pad-row" :style="{ height: `${padTop}px` }"><td colspan="18"></td></tr>
               <tr v-for="{ row: r, index: i } in visibleRows" :key="r.c.userId" :style="{ height: `${ROW_HEIGHT}px` }">
                 <td class="mono">{{ i + 1 }}</td>
                 <td>
@@ -554,19 +549,18 @@ function exportExcel() {
                 </td>
                 <td class="text-right mono" :title="`新人福利充值领了 ${dash(r.c.newbieClaimCount)} 次，共 ${dash(r.c.newbieClaimSum, money)}`">{{ newbieText(r.c) }}</td>
                 <td class="text-right mono">{{ pct(r.ratio) }}</td>
-                <td class="text-right mono">{{ gapText(r.c.minClaimToWithdrawMin) }}</td>
                 <td class="text-right mono">{{ gapText(r.c.minRechargeToWithdrawMin) }}</td>
                 <td class="mono">{{ r.c.lastWithdrawTime }}</td>
                 <td class="mono" :class="{ 'text-red': r.c.lastRechargeTime < r.c.lastWithdrawTime || !r.c.lastRechargeTime }">{{ afterText(r.c) }}</td>
                 <td class="text-right mono" :title="r.c.flowCount ? `${r.c.flowCount} 笔提现有流水，有效投注合计 ${money(r.c.flowValidBet)} ÷ 上次充值合计 ${money(r.c.flowRecharge)}` : '没有提现前流水数据'">{{ betText(r.c) }}</td>
                 <td class="mono">{{ r.c.lastLoginTime || '-' }}</td>
               </tr>
-              <tr v-if="padBottom > 0" class="pad-row" :style="{ height: `${padBottom}px` }"><td colspan="19"></td></tr>
+              <tr v-if="padBottom > 0" class="pad-row" :style="{ height: `${padBottom}px` }"><td colspan="18"></td></tr>
             </tbody>
           </table>
         </div>
         <div class="panel-note">
-          顶部日期范围只用来挑「这段时间有成功提现」的会员；充值、提现、优惠都是累计（本机库里全部时间），优惠只算已领取、不含养客；鼠标放在累计提现上能看本期提现；「领优惠→提现」是各笔提现与之前 7 天内最近一次领优惠的最短间隔，「充值→提现」是各笔提现与之前最后一笔成功充值的最短间隔；
+          顶部日期范围只用来挑「这段时间有成功提现」的会员；充值、提现、优惠都是累计（本机库里全部时间），优惠只算已领取、不含养客；鼠标放在累计提现上能看本期提现；「充值→提现」是各笔提现与之前最后一笔成功充值的最短间隔；
           「提现后充值」看全部时间，最后一笔充值早于最后一笔提现就是没有。「新人送」= 领了几次新人福利充值 / 前几次充值送。规则只是筛选线索，提现多也可能是正常赢钱，最终要人工核对。
         </div>
       </div>

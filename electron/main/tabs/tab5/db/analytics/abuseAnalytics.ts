@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 
 /**
- * 运营数据分析 · 疑似刷子：日期范围内有成功提现的会员，逐个算累计充提、累计优惠（不含养客）、领优惠到提现的间隔、提现后是否回充、
+ * 运营数据分析 · 疑似刷子：日期范围内有成功提现的会员，逐个算累计充提、累计优惠（不含养客）、充值到提现的间隔、提现后是否回充、
  * 提现前打码（withdraw_flows）等指标。日期范围只用来挑会员和算这段时间的提现，充提、优惠看全部时间。这里只出指标，打分规则和阈值放在前端，方便调整不用更新数据端
  */
 
@@ -32,8 +32,6 @@ export interface AbuseCandidate {
   newbieClaimSum: number
   firstWithdrawTime: string
   lastWithdrawTime: string
-  /** 范围内各笔提现「最近一次领优惠 → 提现」的最短间隔（分钟），没领过优惠为 null */
-  minClaimToWithdrawMin: number | null
   /** 范围内各笔提现「之前最后一笔成功充值 → 提现」的最短间隔（分钟），之前没有充值为 null */
   minRechargeToWithdrawMin: number | null
   /** 全部时间：最后一笔成功充值（判断提现后有没有回充） */
@@ -44,13 +42,6 @@ export interface AbuseCandidate {
   flowRecharge: number
   /** 历史平均打码倍数 = 各笔提现前有效投注合计 ÷ 各笔上次充值合计 */
   avgBetMultiple: number | null
-}
-
-/** 后台时间文本（UTC+7）转毫秒 */
-function textToMs(text: string): number {
-  if (!text) return 0
-  const ms = Date.parse(`${text.slice(0, 19).replace(' ', 'T')}+07:00`)
-  return Number.isFinite(ms) ? ms : 0
 }
 
 export class AbuseAnalytics {
@@ -96,7 +87,6 @@ export class AbuseAnalytics {
         newbieClaimSum: 0,
         firstWithdrawTime: String(r.first_w ?? ''),
         lastWithdrawTime: String(r.last_w ?? ''),
-        minClaimToWithdrawMin: null,
         minRechargeToWithdrawMin: null,
         lastRechargeTime: '',
         flowCount: 0,
@@ -187,25 +177,6 @@ export class AbuseAnalytics {
       c.rewardTypes = Number(r.types) || 0
       c.newbieClaimCount = Number(r.newbie_cnt) || 0
       c.newbieClaimSum = Number(r.newbie_amt) || 0
-    }
-
-    // 每笔提现之前 7 天内最近一次领优惠的时间（同为 UTC+7 文本，可直接比较）
-    const gaps: any[] = this.db
-      .prepare(
-        `SELECT w.user_id, w.create_time,
-                (SELECT MAX(r.get_time) FROM rewards r
-                 WHERE r.user_account = w.user_account AND r.is_claimed = 1 AND r.get_time <> ''
-                   AND r.get_time <= w.create_time AND r.event_date >= date(w.event_date, '-7 day')) AS last_claim
-         FROM withdraws w JOIN abuse_cand c ON c.user_id = w.user_id
-         WHERE w.is_success = 1 AND w.event_date >= ? AND w.event_date <= ?`
-      )
-      .all(startDate, endDate)
-    for (const g of gaps) {
-      const c = map.get(String(g.user_id))
-      if (!c || !g.last_claim) continue
-      const mins = (textToMs(String(g.create_time)) - textToMs(String(g.last_claim))) / 60000
-      if (mins < 0) continue
-      if (c.minClaimToWithdrawMin === null || mins < c.minClaimToWithdrawMin) c.minClaimToWithdrawMin = Math.round(mins)
     }
 
     // 每笔提现之前最后一笔成功充值（event_ts = 到账时间，没有就是下单时间）

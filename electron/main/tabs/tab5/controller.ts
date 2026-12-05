@@ -3016,11 +3016,11 @@ export class Tab5Controller {
           start,
           // 两个接口有一个退回按日期查，这一笔就算按日期
           granularity: rep.granularity === 'time' && plat.granularity === 'time' ? 'time' : 'day',
-          // 报表没有这个会员的行 = 这段时间没有投注
-          validBet: row ? pickMoney(row, VALID_BET_KEYS, VALID_BET_RE) : 0,
-          betAmount: row ? pickMoney(row, BET_KEYS, BET_RE) : 0,
+          // 找不到这个会员的行（可能是返回结构没认出来）记成未知，不当 0；原始返回整个存下来方便排查
+          validBet: row ? pickMoney(row, VALID_BET_KEYS, VALID_BET_RE) : null,
+          betAmount: row ? pickMoney(row, BET_KEYS, BET_RE) : null,
           winLoss: row ? pickMoney(row, WIN_LOSS_KEYS, WIN_LOSS_RE) : null,
-          report: row,
+          report: row ?? { _noRow: true, response: rep.resp?.data ?? rep.resp },
           games,
         })
         ok++
