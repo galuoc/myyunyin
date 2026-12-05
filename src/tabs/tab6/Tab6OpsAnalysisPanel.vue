@@ -23,15 +23,17 @@ interface AbuseCandidate {
   rechargeCount: number
   withdrawSum: number
   withdrawCount: number
+  rangeWithdrawSum: number
+  rangeWithdrawCount: number
   rewardSum: number
   rewardCount: number
   rewardTypes: number
+  newbieClaimCount: number
+  newbieClaimSum: number
   firstWithdrawTime: string
   lastWithdrawTime: string
   minClaimToWithdrawMin: number | null
   lastRechargeTime: string
-  totalRecharge: number
-  totalWithdraw: number
   flowCount: number
   flowValidBet: number
   flowRecharge: number
@@ -51,7 +53,7 @@ const SUB_TABS: { id: SubTab; label: string }[] = [{ id: 'abuse', label: '🕵�
 const subTab = ref<SubTab>('abuse')
 
 // ===== 规则 =====
-type RuleId = 'loss' | 'depend' | 'quick' | 'leave' | 'fewRecharge' | 'shortLife' | 'multiPromo' | 'lowBet'
+type RuleId = 'loss' | 'depend' | 'quick' | 'leave' | 'shortLife' | 'multiPromo' | 'lowBet'
 
 /** 后台时间文本（UTC+7）转毫秒 */
 const textMs = (t: string) => {
@@ -61,7 +63,7 @@ const textMs = (t: string) => {
 }
 /** 只算优惠，不算养客 */
 const bonusOf = (c: AbuseCandidate) => c.rewardSum
-/** 优惠占区间充值的比例；没充值但拿了优惠算无穷大 */
+/** 累计优惠占累计充值的比例；没充值但拿了优惠算无穷大 */
 const dependRatio = (c: AbuseCandidate) => (c.rechargeSum > 0 ? bonusOf(c) / c.rechargeSum : bonusOf(c) > 0 ? Infinity : 0)
 /** 最后一笔提现之后没有再充值 */
 const noRechargeAfter = (c: AbuseCandidate) => !c.lastRechargeTime || c.lastRechargeTime < c.lastWithdrawTime
@@ -80,14 +82,14 @@ const RULES: RuleDef[] = [
   {
     id: 'loss',
     label: '倒贴',
-    desc: '区间提现 ≥ 区间充值，而且拿了优惠',
+    desc: '累计提现 ≥ 累计充值，而且领过优惠',
     weight: 3,
     test: (c) => c.withdrawSum >= c.rechargeSum && bonusOf(c) > 0,
   },
   {
     id: 'depend',
     label: '优惠依赖',
-    desc: '优惠 ≥ 区间充值的 {p}%',
+    desc: '累计优惠 ≥ 累计充值的 {p}%',
     weight: 3,
     param: { default: 50, unit: '%', step: 5 },
     test: (c, p) => bonusOf(c) > 0 && dependRatio(c) >= p / 100,
@@ -109,14 +111,6 @@ const RULES: RuleDef[] = [
     test: (c, p) => noRechargeAfter(c) && Date.now() - textMs(c.lastWithdrawTime) >= p * 86400_000,
   },
   {
-    id: 'fewRecharge',
-    label: '充值次数少',
-    desc: '区间充值 ≤ {p} 次',
-    weight: 1,
-    param: { default: 2, unit: '次', step: 1 },
-    test: (c, p) => c.rechargeCount <= p,
-  },
-  {
     id: 'shortLife',
     label: '短命号',
     desc: '首充到最后一笔提现 ≤ {p} 天',
@@ -130,7 +124,7 @@ const RULES: RuleDef[] = [
   {
     id: 'multiPromo',
     label: '多活动叠加',
-    desc: '区间内领过 ≥ {p} 种优惠',
+    desc: '累计领过 ≥ {p} 种优惠',
     weight: 1,
     param: { default: 5, unit: '种', step: 1 },
     test: (c, p) => c.rewardTypes >= p,
@@ -145,16 +139,22 @@ const RULES: RuleDef[] = [
   },
 ]
 
+/** 新人首充送（任务中心-新人福利充值）：201 前 6 次充值送，106 前 3 次 */
+const NEWBIE_TIMES_DEFAULT: Record<string, number> = { '201': 6, '106': 3 }
+
 interface RuleConfig {
   enabled: Record<RuleId, boolean>
   weights: Record<RuleId, number>
   params: Record<RuleId, number>
   threshold: number
+  /** 前提：累计充值不超过新人送的次数、而且领过新人送，才可能是刷子 */
+  newbieGate: boolean
+  newbieTimes: Record<string, number>
 }
 
 const CONFIG_KEY = 'tab6AbuseRules'
 function defaultConfig(): RuleConfig {
-  const cfg = { enabled: {}, weights: {}, params: {}, threshold: 7 } as RuleConfig
+  const cfg = { enabled: {}, weights: {}, params: {}, threshold: 6, newbieGate: true, newbieTimes: { ...NEWBIE_TIMES_DEFAULT } } as RuleConfig
   for (const r of RULES) {
     cfg.enabled[r.id] = true
     cfg.weights[r.id] = r.weight
@@ -170,7 +170,9 @@ function loadConfig(): RuleConfig {
       Object.assign(cfg.enabled, saved.enabled)
       Object.assign(cfg.weights, saved.weights)
       Object.assign(cfg.params, saved.params)
+      Object.assign(cfg.newbieTimes, saved.newbieTimes)
       if (Number.isFinite(saved.threshold)) cfg.threshold = saved.threshold
+      if (typeof saved.newbieGate === 'boolean') cfg.newbieGate = saved.newbieGate
     }
   } catch {}
   return cfg
@@ -190,12 +192,22 @@ function resetConfig() {
   config.value = defaultConfig()
 }
 const ruleDesc = (r: RuleDef) => r.desc.replace('{p}', String(config.value.params[r.id]))
+const newbieTimes = computed(() => config.value.newbieTimes[props.siteId] ?? NEWBIE_TIMES_DEFAULT[props.siteId] ?? 6)
+/** 不满足新人送前提的原因（充值次数超过、没领过），满足返回空 */
+function excludeReason(c: AbuseCandidate): string {
+  if (!config.value.newbieGate) return ''
+  if (c.rechargeCount > newbieTimes.value) return `充值超过 ${newbieTimes.value} 次`
+  if (c.newbieClaimCount === 0) return '没领新人送'
+  return ''
+}
 
 // ===== 打分 =====
 interface ScoredRow {
   c: AbuseCandidate
   score: number
   hits: RuleId[]
+  /** 不满足新人送前提的原因，有就不算疑似 */
+  excluded: string
   net: number
   bonus: number
   ratio: number
@@ -209,6 +221,7 @@ const scored = computed<ScoredRow[]>(() => {
     return {
       c,
       hits,
+      excluded: excludeReason(c),
       score: hits.reduce((s, id) => s + (cfg.weights[id] || 0), 0),
       net: c.rechargeSum - c.withdrawSum,
       bonus: bonusOf(c),
@@ -217,8 +230,9 @@ const scored = computed<ScoredRow[]>(() => {
   })
 })
 
-const level = (s: number) => (s >= config.value.threshold + 3 ? 'high' : s >= config.value.threshold ? 'mid' : 'low')
-const levelText = (s: number) => ({ high: '高度疑似', mid: '疑似', low: '' })[level(s)]
+const isSuspect = (r: ScoredRow) => !r.excluded && r.score >= config.value.threshold
+const level = (r: ScoredRow) => (!isSuspect(r) ? 'low' : r.score >= config.value.threshold + 3 ? 'high' : 'mid')
+const levelText = (r: ScoredRow) => ({ high: '高度疑似', mid: '疑似', low: '' })[level(r)]
 
 const viewMode = ref<'suspect' | 'all'>('suspect')
 const keyword = ref('')
@@ -227,7 +241,7 @@ const ruleFilter = ref<RuleId | ''>('')
 const filtered = computed(() => {
   const kw = keyword.value.trim().toLowerCase()
   return scored.value.filter((r) => {
-    if (viewMode.value === 'suspect' && r.score < config.value.threshold) return false
+    if (viewMode.value === 'suspect' && !isSuspect(r)) return false
     if (ruleFilter.value && !r.hits.includes(ruleFilter.value)) return false
     if (kw && !r.c.account.toLowerCase().includes(kw) && !r.c.userId.includes(kw) && !r.c.channel.toLowerCase().includes(kw)) return false
     return true
@@ -277,14 +291,15 @@ watch(() => props.data, () => scrollToTop())
 // ===== 汇总 =====
 const summary = computed(() => {
   const all = scored.value
-  const sus = all.filter((r) => r.score >= config.value.threshold)
+  const sus = all.filter(isSuspect)
   const sum = (list: ScoredRow[], f: (r: ScoredRow) => number) => list.reduce((s, r) => s + f(r), 0)
   const allBonus = sum(all, (r) => r.bonus)
   const susBonus = sum(sus, (r) => r.bonus)
   return {
     total: all.length,
     suspects: sus.length,
-    high: sus.filter((r) => level(r.score) === 'high').length,
+    high: sus.filter((r) => level(r) === 'high').length,
+    excluded: all.filter((r) => r.excluded).length,
     susBonus,
     bonusShare: allBonus > 0 ? susBonus / allBonus : 0,
     susRecharge: sum(sus, (r) => r.c.rechargeSum),
@@ -295,7 +310,7 @@ const summary = computed(() => {
 const ruleHitCounts = computed(() => {
   const m = {} as Record<RuleId, number>
   for (const r of RULES) m[r.id] = 0
-  for (const r of scored.value) if (r.score >= config.value.threshold) for (const id of r.hits) m[id]++
+  for (const r of scored.value) if (isSuspect(r)) for (const id of r.hits) m[id]++
   return m
 })
 
@@ -316,9 +331,9 @@ function exportExcel() {
   const list = sorted.value
   if (list.length === 0) return
   const headers = [
-    '风险分', '判定', '命中规则', '账号', '会员ID', 'VIP', '渠道', '代理', '注册时间', '首充时间',
-    '区间充值', '充值笔数', '区间提现', '提现笔数', '净入金(充-提)', '优惠', '优惠笔数', '优惠种类',
-    '优惠占充值', '领优惠→提现最短', '最后提现', '最后充值', '提现前打码倍数(最小)', '最后登录',
+    '风险分', '判定', '命中规则', '排除原因', '账号', '会员ID', 'VIP', '渠道', '代理', '注册时间', '首充时间',
+    '累计充值', '充值笔数', '累计提现', '提现笔数', '本期提现', '净入金(充-提)', '累计优惠', '优惠笔数', '优惠种类',
+    '新人送领取次数', '优惠占充值', '领优惠→提现最短', '最后提现', '最后充值', '提现前打码倍数(最小)', '最后登录',
   ]
   const s = summary.value
   const title: ExcelCellItem[] = [
@@ -330,8 +345,9 @@ function exportExcel() {
   const head: ExcelCellItem[] = headers.map((h) => ({ value: h, isHeader: true }))
   const data = list.map((r) => [
     r.score,
-    levelText(r.score),
+    levelText(r),
     r.hits.map(ruleLabel).join('、'),
+    r.excluded,
     r.c.account,
     r.c.userId,
     r.c.vipLevel,
@@ -343,10 +359,12 @@ function exportExcel() {
     r.c.rechargeCount,
     r.c.withdrawSum,
     r.c.withdrawCount,
+    r.c.rangeWithdrawSum,
     r.net,
     Math.round(r.c.rewardSum),
     r.c.rewardCount,
     r.c.rewardTypes,
+    `${r.c.newbieClaimCount} / ${newbieTimes.value}`,
     pct(r.ratio),
     gapText(r.c.minClaimToWithdrawMin),
     r.c.lastWithdrawTime,
@@ -357,9 +375,10 @@ function exportExcel() {
   const rulesNote: (string | ExcelCellItem)[][] = [
     [],
     [{ value: '规则（命中加分，总分 ≥ 阈值算疑似，≥ 阈值+3 算高度疑似）', isHeader: true }],
+    ...(config.value.newbieGate ? [['前提', `累计充值 ≤ ${newbieTimes.value} 次（新人首充送的次数）而且领过新人送，否则不算疑似`]] : []),
     ...RULES.filter((r) => config.value.enabled[r.id]).map((r) => [`${r.label}（+${config.value.weights[r.id]}）`, ruleDesc(r)]),
   ]
-  const widths = [8, 10, 30, 26, 12, 6, 16, 14, 20, 20, 14, 8, 14, 8, 14, 14, 8, 8, 12, 14, 14, 20, 20, 14, 20]
+  const widths = [8, 10, 30, 14, 26, 12, 6, 16, 14, 20, 20, 14, 8, 14, 8, 14, 14, 8, 8, 12, 12, 14, 14, 20, 20, 14, 20]
   const last = String.fromCharCode(64 + headers.length)
   const xml = buildWorksheetXml([title, head, ...data, ...rulesNote], widths, 1, [`A1:${last}1`], 22, 2)
   const d = new Date()
@@ -389,21 +408,24 @@ function exportExcel() {
 
         <div class="summary-row">
           <div class="stat"><span>有提现会员</span><b>{{ formatNumberWithCommas(summary.total) }} 人</b></div>
+          <div v-if="config.newbieGate" class="stat" :title="`累计充值超过 ${newbieTimes} 次或没领过新人送，基本不是刷子`">
+            <span>不满足新人送前提</span><b>{{ formatNumberWithCommas(summary.excluded) }} 人</b>
+          </div>
           <div class="stat stat-warn">
             <span>疑似刷子（≥ {{ config.threshold }} 分）</span>
             <b>{{ formatNumberWithCommas(summary.suspects) }} 人 · {{ pct(summary.total ? summary.suspects / summary.total : 0) }}</b>
           </div>
           <div class="stat stat-danger"><span>其中高度疑似（≥ {{ config.threshold + 3 }} 分）</span><b>{{ formatNumberWithCommas(summary.high) }} 人</b></div>
           <div class="stat">
-            <span>疑似刷子拿走的优惠</span>
+            <span>疑似刷子累计拿走的优惠</span>
             <b>{{ money(summary.susBonus) }} · 占 {{ pct(summary.bonusShare) }}</b>
           </div>
           <div class="stat">
-            <span>疑似刷子 充值 / 提现</span>
+            <span>疑似刷子 累计充值 / 提现</span>
             <b>{{ money(summary.susRecharge) }} / {{ money(summary.susWithdraw) }}</b>
           </div>
           <div class="stat">
-            <span>疑似刷子 净入金（充 − 提）</span>
+            <span>疑似刷子 累计净入金（充 − 提）</span>
             <b :class="summary.susNet < 0 ? 'text-red' : 'text-emerald'">{{ money(summary.susNet) }}</b>
           </div>
         </div>
@@ -413,6 +435,15 @@ function exportExcel() {
             <span>命中一条加对应分数，总分 ≥ <input v-model.number="config.threshold" type="number" min="1" class="abuse-num" /> 分算疑似，≥ {{ config.threshold + 3 }} 分算高度疑似</span>
             <button class="btn-mini" @click="resetConfig">恢复默认</button>
           </div>
+          <label class="abuse-rule abuse-gate" :class="{ off: !config.newbieGate }">
+            <input v-model="config.newbieGate" type="checkbox" />
+            <b>前提</b>
+            <span class="abuse-rule-desc">
+              新人首充送是前
+              <input v-model.number="config.newbieTimes[siteId]" type="number" min="1" class="abuse-num" />
+              次充值送（{{ siteId }}）；累计充值超过这个次数、或者没领过新人送的，基本不是刷子，不算疑似
+            </span>
+          </label>
           <div class="rules-grid">
             <label v-for="r in RULES" :key="r.id" class="abuse-rule" :class="{ off: !config.enabled[r.id] }">
               <input v-model="config.enabled[r.id]" type="checkbox" />
@@ -454,10 +485,11 @@ function exportExcel() {
                 <th>会员ID</th>
                 <th>渠道</th>
                 <th>首充时间</th>
-                <th class="text-right sort-th" @click="toggleSort('recharge')">区间充值 <span class="sort-mark" :class="{ active: sortKey === 'recharge' }">{{ sortMark('recharge') }}</span></th>
-                <th class="text-right sort-th" @click="toggleSort('withdraw')">区间提现 <span class="sort-mark" :class="{ active: sortKey === 'withdraw' }">{{ sortMark('withdraw') }}</span></th>
+                <th class="text-right sort-th" @click="toggleSort('recharge')">累计充值 <span class="sort-mark" :class="{ active: sortKey === 'recharge' }">{{ sortMark('recharge') }}</span></th>
+                <th class="text-right sort-th" @click="toggleSort('withdraw')">累计提现 <span class="sort-mark" :class="{ active: sortKey === 'withdraw' }">{{ sortMark('withdraw') }}</span></th>
                 <th class="text-right sort-th" @click="toggleSort('net')">净入金 <span class="sort-mark" :class="{ active: sortKey === 'net' }">{{ sortMark('net') }}</span></th>
-                <th class="text-right sort-th" @click="toggleSort('bonus')">优惠 <span class="sort-mark" :class="{ active: sortKey === 'bonus' }">{{ sortMark('bonus') }}</span></th>
+                <th class="text-right sort-th" @click="toggleSort('bonus')">累计优惠 <span class="sort-mark" :class="{ active: sortKey === 'bonus' }">{{ sortMark('bonus') }}</span></th>
+                <th class="text-right">新人送</th>
                 <th class="text-right sort-th" @click="toggleSort('ratio')">占充值 <span class="sort-mark" :class="{ active: sortKey === 'ratio' }">{{ sortMark('ratio') }}</span></th>
                 <th class="text-right sort-th" @click="toggleSort('gap')">领优惠→提现 <span class="sort-mark" :class="{ active: sortKey === 'gap' }">{{ sortMark('gap') }}</span></th>
                 <th>最后提现</th>
@@ -468,29 +500,31 @@ function exportExcel() {
             </thead>
             <tbody>
               <tr v-if="sorted.length === 0">
-                <td colspan="17" class="empty-cell">{{ loading ? '查询中...' : data ? '没有符合条件的会员' : '选好日期后点「刷新分析」' }}</td>
+                <td colspan="18" class="empty-cell">{{ loading ? '查询中...' : data ? '没有符合条件的会员' : '选好日期后点「刷新分析」' }}</td>
               </tr>
-              <tr v-if="padTop > 0" class="pad-row" :style="{ height: `${padTop}px` }"><td colspan="17"></td></tr>
+              <tr v-if="padTop > 0" class="pad-row" :style="{ height: `${padTop}px` }"><td colspan="18"></td></tr>
               <tr v-for="{ row: r, index: i } in visibleRows" :key="r.c.userId" :style="{ height: `${ROW_HEIGHT}px` }">
                 <td class="mono">{{ i + 1 }}</td>
                 <td>
-                  <span class="score" :class="`lv-${level(r.score)}`">{{ r.score }}</span>
-                  <span v-if="levelText(r.score)" class="lv-text" :class="`lv-${level(r.score)}`">{{ levelText(r.score) }}</span>
+                  <span class="score" :class="`lv-${level(r)}`">{{ r.score }}</span>
+                  <span v-if="levelText(r)" class="lv-text" :class="`lv-${level(r)}`">{{ levelText(r) }}</span>
                 </td>
-                <td class="hits" :title="r.hits.map((id) => ruleLabel(id)).join('、')">
+                <td class="hits" :title="[r.excluded, ...r.hits.map((id) => ruleLabel(id))].filter(Boolean).join('、')">
                   <span v-for="id in r.hits" :key="id" class="chip">{{ ruleLabel(id) }}</span>
-                  <span v-if="r.hits.length === 0" class="text-muted">-</span>
+                  <span v-if="r.excluded" class="chip chip-gray">{{ r.excluded }}</span>
+                  <span v-else-if="r.hits.length === 0" class="text-muted">-</span>
                 </td>
                 <td :title="r.c.account">{{ r.c.account }}</td>
                 <td class="mono">{{ r.c.userId }}</td>
                 <td :title="r.c.agentAccount ? `代理 ${r.c.agentAccount}` : ''">{{ r.c.channel || '-' }}</td>
                 <td class="mono">{{ r.c.firstRechargeTime || '-' }}</td>
                 <td class="text-right mono">{{ money(r.c.rechargeSum) }} <span class="sub">{{ r.c.rechargeCount }}笔</span></td>
-                <td class="text-right mono">{{ money(r.c.withdrawSum) }} <span class="sub">{{ r.c.withdrawCount }}笔</span></td>
+                <td class="text-right mono" :title="`本期（${startDate} ~ ${endDate}）提现 ${money(r.c.rangeWithdrawSum)}，${r.c.rangeWithdrawCount} 笔`">{{ money(r.c.withdrawSum) }} <span class="sub">{{ r.c.withdrawCount }}笔</span></td>
                 <td class="text-right mono font-bold" :class="r.net < 0 ? 'text-red' : 'text-emerald'">{{ money(r.net) }}</td>
                 <td class="text-right mono" :title="`优惠 ${money(r.c.rewardSum)}（${r.c.rewardCount} 笔 ${r.c.rewardTypes} 种）`">
                   {{ money(r.bonus) }}
                 </td>
+                <td class="text-right mono" :title="`新人福利充值领了 ${r.c.newbieClaimCount} 次，共 ${money(r.c.newbieClaimSum)}`">{{ r.c.newbieClaimCount }} / {{ newbieTimes }}</td>
                 <td class="text-right mono">{{ pct(r.ratio) }}</td>
                 <td class="text-right mono">{{ gapText(r.c.minClaimToWithdrawMin) }}</td>
                 <td class="mono">{{ r.c.lastWithdrawTime }}</td>
@@ -498,13 +532,13 @@ function exportExcel() {
                 <td class="text-right mono" :title="r.c.flowCount ? `${r.c.flowCount} 笔提现有流水，有效投注合计 ${money(r.c.flowValidBet)}` : '没有提现前流水数据'">{{ betText(r.c) }}</td>
                 <td class="mono">{{ r.c.lastLoginTime || '-' }}</td>
               </tr>
-              <tr v-if="padBottom > 0" class="pad-row" :style="{ height: `${padBottom}px` }"><td colspan="17"></td></tr>
+              <tr v-if="padBottom > 0" class="pad-row" :style="{ height: `${padBottom}px` }"><td colspan="18"></td></tr>
             </tbody>
           </table>
         </div>
         <div class="panel-note">
-          区间 = 顶部选的日期范围；优惠按创建日期、只算已领取，不含养客；「领优惠→提现」是各笔提现与之前 7 天内最近一次领优惠的最短间隔；
-          「提现后充值」看全部时间，最后一笔充值早于最后一笔提现就是没有。规则只是筛选线索，提现多也可能是正常赢钱，最终要人工核对。
+          顶部日期范围只用来挑「这段时间有成功提现」的会员；充值、提现、优惠都是累计（本机库里全部时间），优惠只算已领取、不含养客；鼠标放在累计提现上能看本期提现；「领优惠→提现」是各笔提现与之前 7 天内最近一次领优惠的最短间隔；
+          「提现后充值」看全部时间，最后一笔充值早于最后一笔提现就是没有。「新人送」= 领了几次新人福利充值 / 前几次充值送。规则只是筛选线索，提现多也可能是正常赢钱，最终要人工核对。
         </div>
       </div>
     </template>
@@ -775,6 +809,15 @@ function exportExcel() {
   max-width: 260px;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.chip-gray {
+  background: #f1f5f9 !important;
+  color: #64748b !important;
+}
+
+.abuse-gate {
+  margin-bottom: 8px;
 }
 
 .chip {
