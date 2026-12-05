@@ -104,6 +104,16 @@ export class RewardRepository {
   }
 
   /**
+   * rewards 某个创建日期、某个大类按已领取 / 未领取统计本地条数（单桶超过接口 offset 上限时再按领取状态拆分用）
+   */
+  public countByCreateDayTaskTypeClaimed(day: string, taskType: number, isClaimed: 0 | 1): number {
+    const row: any = this.db
+      .prepare(`SELECT COUNT(*) AS c FROM rewards WHERE event_date = ? AND task_type = ? AND is_claimed = ?`)
+      .get(day, taskType, isClaimed)
+    return Number(row?.c ?? 0)
+  }
+
+  /**
    * rewards 按领取日期(get_time)统计本地条数，与远端 timeType=1（按领取时间筛选）口径一致
    */
   public countByGetDay(startDate: string, endDate: string): number {

@@ -212,6 +212,37 @@ export class Tab5Controller {
   private tab1ViewGetter: () => WebContentsView | null
   private tokenResolver: () => Promise<string>
   private onStateChanged?: (siteId: Tab1SiteId) => void
+  /** 已经提示过「超过 offset 上限」的桶（天|桶|条数），同一桶不重复提示 */
+  private rewardCapWarned = new Set<string>()
+  /** 超过 offset 上限、已经拉过一遍的「天|大类」：自动对账不再重复拉（存在 userData，重启也记得），读的时候才加载 */
+  private rewardCapDone: Set<string> | null = null
+
+  private rewardCapDonePath(): string {
+    return path.join(app.getPath('userData'), `tab5-reward-cap-done-${this.siteProfile.id}.json`)
+  }
+
+  private getRewardCapDone(): Set<string> {
+    if (!this.rewardCapDone) {
+      try {
+        const list = JSON.parse(fs.readFileSync(this.rewardCapDonePath(), 'utf8'))
+        this.rewardCapDone = new Set(Array.isArray(list) ? list.map(String) : [])
+      } catch {
+        this.rewardCapDone = new Set()
+      }
+    }
+    return this.rewardCapDone
+  }
+
+  private markRewardCapDone(day: string, tType: number, label: string, remoteTotal: number): void {
+    const set = this.getRewardCapDone()
+    const key = `${day}|${tType}`
+    if (set.has(key)) return
+    set.add(key)
+    try {
+      fs.writeFileSync(this.rewardCapDonePath(), JSON.stringify([...set].sort()))
+    } catch {}
+    this.pushLog(true, `[${label}] ${day} 大类${tType} 共 ${remoteTotal} 条超过接口上限，已拉完能拉到的部分，之后自动对账不再重复拉这一天这一类`)
+  }
   private otherSiteSummaryGetter?: () => Tab5SiteSyncSummary | undefined
   private db: Tab5Database
 
@@ -2014,17 +2045,107 @@ export class Tab5Controller {
     autoRepair: boolean,
     stopWhenCaughtUp: boolean
   ): Promise<{ missingRows: any[]; requests: number }> {
-    const pageSize = 100
-    const bucketName = tType === '' ? '全天' : `大类${tType}`
+    const missingRows: any[] = []
+    let requests = 0
+    // 这一天这一类超过上限、已经拉过一遍：自动对账不再重复拉（手动查缺补漏照拉）
+    if (tType !== '' && stopWhenCaughtUp && this.getRewardCapDone().has(`${day}|${tType}`)) {
+      return { missingRows, requests }
+    }
+    // 单个大类超过 offset 上限：再按领取状态拆成两半分别拉（两半条数加起来等于这一桶才拆，参数值不对就按原样拉）
+    if (tType !== '' && remoteTotal > REWARD_OFFSET_CAP) {
+      const split = await this.probeRewardClaimSplit(day, tType, remoteTotal)
+      requests += split.requests
+      if (split.parts) {
+        // 拆开后还有一半超过上限：拉完记下来，之后不再重复拉
+        const stillOverCap = split.parts.some((x) => x.total > REWARD_OFFSET_CAP)
+        for (const part of split.parts) {
+          if (this.shouldStopCurrentCycle) break
+          const localPart = () => this.db.rewards.countByCreateDayTaskTypeClaimed(day, tType, part.claimed)
+          if (part.total <= localPart()) continue
+          const res = await this.pullRewardBucketPages(
+            label, day, tType, part.isGet, `大类${tType}${part.claimed ? '已领取' : '未领取'}`,
+            part.total, localPart, localKeys, autoRepair, stopWhenCaughtUp
+          )
+          requests += res.requests
+          missingRows.push(...res.missingRows)
+        }
+        if (stillOverCap && !this.shouldStopCurrentCycle) this.markRewardCapDone(day, tType, label, remoteTotal)
+        return { missingRows, requests }
+      }
+    }
     const localBucketCount = () =>
       tType === ''
         ? this.db.rewards.countByCreateDay(day, day)
         : this.db.rewards.countByCreateDayTaskType(day).get(tType) || 0
+    const res = await this.pullRewardBucketPages(
+      label, day, tType, '', tType === '' ? '全天' : `大类${tType}`,
+      remoteTotal, localBucketCount, localKeys, autoRepair, stopWhenCaughtUp
+    )
+    // 拆不开、只能拉到前 10000 条：拉完记下来，之后不再重复拉
+    if (tType !== '' && remoteTotal > REWARD_OFFSET_CAP && !this.shouldStopCurrentCycle) {
+      this.markRewardCapDone(day, tType, label, remoteTotal)
+    }
+    return { missingRows: [...missingRows, ...res.missingRows], requests: requests + res.requests }
+  }
+
+  /**
+   * 试出 /rewardRecord/list 的 isGet 取值：哪一组「已领取 + 未领取」条数加起来等于这一桶总数就用哪组；
+   * 两组都对不上返回 null（按原样拉，超出上限的部分拉不到）
+   */
+  private async probeRewardClaimSplit(
+    day: string,
+    tType: number,
+    remoteTotal: number
+  ): Promise<{ parts: { isGet: number; claimed: 0 | 1; total: number }[] | null; requests: number }> {
+    let requests = 0
+    const candidates: { claimedValue: number; unclaimedValue: number }[] = [
+      { claimedValue: 1, unclaimedValue: 0 },
+      { claimedValue: 1, unclaimedValue: 2 },
+    ]
+    for (const c of candidates) {
+      if (this.shouldStopCurrentCycle) break
+      const claimed = await this.fetchSourcePage('rewards', 1, 1, day, day, 1, tType, c.claimedValue, false, 2)
+      const unclaimed = await this.fetchSourcePage('rewards', 1, 1, day, day, 1, tType, c.unclaimedValue, false, 2)
+      requests += 2
+      const sum = claimed.total + unclaimed.total
+      // 拉取期间可能有新记录 / 状态变化，差几条也算对上
+      if (claimed.total > 0 && unclaimed.total > 0 && claimed.total < remoteTotal && Math.abs(sum - remoteTotal) <= 20) {
+        return {
+          parts: [
+            { isGet: c.claimedValue, claimed: 1, total: claimed.total },
+            { isGet: c.unclaimedValue, claimed: 0, total: unclaimed.total },
+          ],
+          requests,
+        }
+      }
+    }
+    return { parts: null, requests }
+  }
+
+  /** 正序翻一个桶（某天 + 大类 + 可选领取状态）的所有页，按 id 找出本地缺漏 */
+  private async pullRewardBucketPages(
+    label: string,
+    day: string,
+    tType: number | '',
+    isGet: number | '',
+    bucketName: string,
+    remoteTotal: number,
+    localBucketCount: () => number,
+    localKeys: Set<string>,
+    autoRepair: boolean,
+    stopWhenCaughtUp: boolean
+  ): Promise<{ missingRows: any[]; requests: number }> {
+    const pageSize = 100
     if (remoteTotal > REWARD_OFFSET_CAP) {
-      this.pushLog(
-        false,
-        `[${label}] ${day} ${bucketName} 共 ${remoteTotal} 条，超过接口 offset 上限 ${REWARD_OFFSET_CAP}，超出部分无法拉取`
-      )
+      // 同一桶同一条数只提示一次，不每轮刷屏
+      const capKey = `${day}|${bucketName}|${remoteTotal}`
+      if (!this.rewardCapWarned.has(capKey)) {
+        this.rewardCapWarned.add(capKey)
+        this.pushLog(
+          false,
+          `[${label}] ${day} ${bucketName} 共 ${remoteTotal} 条，超过接口 offset 上限 ${REWARD_OFFSET_CAP}，超出部分无法拉取`
+        )
+      }
     }
     const totalPages = Math.min(
       Math.ceil(remoteTotal / pageSize),
@@ -2035,7 +2156,7 @@ export class Tab5Controller {
     let requests = 0
     for (let p = 1; p <= totalPages && !this.shouldStopCurrentCycle; p++) {
       this.updateSourceStatus('rewards', `[${label}] ${day} ${bucketName} 第${p}/${totalPages}页`)
-      const res = await this.fetchSourcePage('rewards', p, pageSize, day, day, pageSize, tType, '', false, 2)
+      const res = await this.fetchSourcePage('rewards', p, pageSize, day, day, pageSize, tType, isGet, false, 2)
       requests++
       if (res.rows.length === 0) break
       for (const r of res.rows) {
