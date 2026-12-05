@@ -31,6 +31,7 @@ import { streamParseUserReportExcel } from './userExcelImporter'
 import { parseXlsxBufferToRows } from '../tab4/controller'
 import { parseXlsxAllSheets } from '../tab2/ppBetLimitHelper'
 import { normalizeSource } from './db/repositories/recallDistributionRepository'
+import type { WithdrawFlowGame, WithdrawFlowStart } from './db/repositories/withdrawFlowRepository'
 import type { Tab5AiContext } from './aiAnalyst'
 
 export interface Tab5SyncLogItem {
@@ -105,6 +106,9 @@ const CHANNEL_STATS_REFRESH_DAYS = 3
 // 首次补拉的历史天数，以及每轮最多补几天（避免拖慢同步周期）
 const CHANNEL_STATS_BACKFILL_DAYS = 150
 const CHANNEL_STATS_BACKFILL_PER_CYCLE = 30
+
+// 提现前流水：每轮最多处理几笔新提现（每笔请求 2 次后台接口）
+const WITHDRAW_FLOW_PER_CYCLE = 30
 
 // 首充养客统计快照生成时间 (UTC+7)：过了这个时间才生成昨天的快照
 const PATRON_SNAPSHOT_TIME = '12:00'
@@ -205,6 +209,43 @@ function formatTimeText(raw: any, ts: number): string {
   }
   return ''
 }
+
+/** 后台接口成功返回 */
+function isRespOk(resp: any): boolean {
+  return !!resp && (resp.code === 200 || resp.code === 0 || resp.success === true)
+}
+
+/** 在常见的分页结构里找数据行：data.result / data.list / data.rows / rows / list / data 本身是数组 */
+function findRespRows(resp: any): any[] | null {
+  const d = resp?.data
+  for (const v of [d?.result, d?.list, d?.rows, d?.records, resp?.rows, resp?.list, resp?.result, d]) {
+    if (Array.isArray(v)) return v
+  }
+  return null
+}
+
+/** 按候选字段名取金额，取不到再按字段名正则找（排除比例、次数类字段）；都没有返回 null */
+function pickMoney(row: any, keys: string[], re?: RegExp): number | null {
+  if (!row || typeof row !== 'object') return null
+  for (const k of keys) {
+    if (row[k] !== undefined && row[k] !== null && row[k] !== '') return parseMoney(row[k])
+  }
+  if (re) {
+    for (const [k, v] of Object.entries(row)) {
+      if (!re.test(k) || /rate|ratio|percent|count|times|num|formatter/i.test(k)) continue
+      if (v === null || v === '' || typeof v === 'object' || typeof v === 'boolean') continue
+      if (Number.isFinite(Number(String(v).replace(/[,\s]/g, '')))) return parseMoney(v)
+    }
+  }
+  return null
+}
+
+const VALID_BET_KEYS = ['validBetAmount', 'validBet', 'validBetMoney', 'effectiveBet', 'effectiveBetAmount', 'validAmount']
+const VALID_BET_RE = /valid.*bet|bet.*valid|effective/i
+const BET_KEYS = ['betAmount', 'betMoney', 'totalBet', 'totalBetAmount', 'bet']
+const BET_RE = /^(total)?bet(amount|money)?$/i
+const WIN_LOSS_KEYS = ['winLoss', 'winLose', 'profitLoss', 'userWinLoss', 'netWin', 'profit', 'winLossAmount']
+const WIN_LOSS_RE = /win.*los|profit|winlose|netwin/i
 
 export class Tab5Controller {
   public readonly siteProfile: Tab1SiteProfile
@@ -2921,6 +2962,93 @@ export class Tab5Controller {
     return { checked, updated }
   }
 
+  /**
+   * 提现前流水：新提现单（功能上线之后创建的）查「上次成功充值 → 本次提现」之间的会员综合报表（有效投注）
+   * 和游戏平台投注，存 withdraw_flows / withdraw_flow_games。每轮最多 WITHDRAW_FLOW_PER_CYCLE 笔，失败下轮重试，最多 3 次
+   */
+  private async syncWithdrawFlows(): Promise<string> {
+    const pending = this.db.withdrawFlows.listPending(WITHDRAW_FLOW_PER_CYCLE)
+    if (pending.length === 0) return ''
+    let ok = 0
+    let failed = 0
+    let firstError = ''
+    for (const p of pending) {
+      if (this.shouldStopCurrentCycle) break
+      let start: WithdrawFlowStart | null = null
+      try {
+        const found = this.db.withdrawFlows.findStart(p.userId, p.withdrawTs)
+        // 没有充值也没有注册时间：从提现当天 0 点 (UTC+7) 算
+        const startTs = found.startTs || Date.parse(`${formatTimeText('', p.withdrawTs).slice(0, 10)}T00:00:00+07:00`)
+        start = { ...found, startTs, startTime: formatTimeText('', startTs) }
+        const endTime = formatTimeText('', p.withdrawTs)
+
+        const rep = await this.requestWithTimeFallback(
+          (s, e) =>
+            `/report/userAllList?offset=0&limit=10&pageSize=10&pageNumber=1&startTime=${encodeURIComponent(s)}&endTime=${encodeURIComponent(
+              e
+            )}&channelId=&gamePrefTagId=&searchField=userId&searchValue=${encodeURIComponent(p.userId)}&_=${Date.now()}`,
+          start.startTime,
+          endTime
+        )
+        const repRows = findRespRows(rep.resp) ?? []
+        const row = repRows.find((r) => String(r?.userId ?? '') === p.userId) ?? repRows[0] ?? null
+
+        const plat = await this.requestWithTimeFallback(
+          (s, e) =>
+            `/user/bet/platBetList?userId=${encodeURIComponent(p.userId)}&type=2&startTime=${encodeURIComponent(
+              s
+            )}&endTime=${encodeURIComponent(e)}&_=${Date.now()}`,
+          start.startTime,
+          endTime
+        )
+        const platRows = findRespRows(plat.resp)
+        const games: WithdrawFlowGame[] = (platRows ?? (plat.resp?.data ? [plat.resp.data] : [])).map((g: any) => ({
+          platName: String(g?.platName ?? g?.platformName ?? g?.gameName ?? g?.plat ?? g?.platform ?? g?.name ?? ''),
+          betAmount: pickMoney(g, BET_KEYS, BET_RE) ?? 0,
+          validBet: pickMoney(g, VALID_BET_KEYS, VALID_BET_RE) ?? 0,
+          winLoss: pickMoney(g, WIN_LOSS_KEYS, WIN_LOSS_RE),
+          betCount: Number(g?.betCount ?? g?.betTimes ?? g?.betNum ?? 0) || 0,
+          raw: g,
+        }))
+
+        this.db.withdrawFlows.saveResult({
+          pending: p,
+          start,
+          // 两个接口有一个退回按日期查，这一笔就算按日期
+          granularity: rep.granularity === 'time' && plat.granularity === 'time' ? 'time' : 'day',
+          // 报表没有这个会员的行 = 这段时间没有投注
+          validBet: row ? pickMoney(row, VALID_BET_KEYS, VALID_BET_RE) : 0,
+          betAmount: row ? pickMoney(row, BET_KEYS, BET_RE) : 0,
+          winLoss: row ? pickMoney(row, WIN_LOSS_KEYS, WIN_LOSS_RE) : null,
+          report: row,
+          games,
+        })
+        ok++
+      } catch (err: any) {
+        const msg = err?.message || String(err)
+        if (!firstError) firstError = msg
+        failed++
+        this.db.withdrawFlows.saveError(p, start, msg)
+      }
+      await new Promise((r) => setTimeout(r, 150))
+    }
+    if (failed > 0) this.pushLog(false, `[提现流水] ${failed} 笔查询失败，下轮重试（最多 3 次）：${firstError}`)
+    return ` · 提现流水 ${ok} 笔${failed ? `(失败 ${failed})` : ''}`
+  }
+
+  /** 先按时分秒查，接口报错就退回按日期查 */
+  private async requestWithTimeFallback(
+    buildUrl: (start: string, end: string) => string,
+    start: string,
+    end: string
+  ): Promise<{ resp: any; granularity: 'time' | 'day' }> {
+    const resp = await this.requestTab1Json({ pathnameAndSearch: buildUrl(start, end), method: 'GET' })
+    if (isRespOk(resp)) return { resp, granularity: 'time' }
+    const dayResp = await this.requestTab1Json({ pathnameAndSearch: buildUrl(start.slice(0, 10), end.slice(0, 10)), method: 'GET' })
+    if (isRespOk(dayResp)) return { resp: dayResp, granularity: 'day' }
+    throw new Error(dayResp?.msg || resp?.msg || '后台接口返回异常')
+  }
+
   public async runSyncCycle(trigger: 'auto_start' | 'timer' | 'manual'): Promise<void> {
     if (this.isSyncing || !isSiteAllowed(this.siteProfile.id)) return
     this.isSyncing = true
@@ -2980,6 +3108,9 @@ export class Tab5Controller {
         }
       }
 
+      let flowNote = ''
+      if (!this.shouldStopCurrentCycle) flowNote = await this.syncWithdrawFlows()
+
       // 仅当 retentionDays > 0 时清理超期充值、提现、优惠明细；为 0 则永久保存不删除
       let pruneNote = ''
       if (this.retentionDays > 0) {
@@ -2998,7 +3129,7 @@ export class Tab5Controller {
 
       this.lastSyncTimeText = formatNowTimeText()
       const validParts = summaryParts.filter(Boolean)
-      const summary = `[${triggerLabel}·并发${workerCount}] ${validParts.join(' | ')}${recheckNote}${pruneNote}${channelNote}`
+      const summary = `[${triggerLabel}·并发${workerCount}] ${validParts.join(' | ')}${recheckNote}${flowNote}${pruneNote}${channelNote}`
       this.statusText = this.isAutoSyncEnabled
         ? `${summary}（1 分钟后继续）`
         : `${summary}（定时已停止）`

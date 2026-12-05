@@ -15,6 +15,7 @@ import { FirstDepositPatronSnapshotRepository } from './db/repositories/firstDep
 import { ChannelStatsRepository } from './db/repositories/channelStatsRepository'
 import { SuperDoubleRuleRepository } from './db/repositories/superDoubleRuleRepository'
 import { RecallDistributionRepository } from './db/repositories/recallDistributionRepository'
+import { WithdrawFlowRepository } from './db/repositories/withdrawFlowRepository'
 import { OverviewAnalytics } from './db/analytics/overviewAnalytics'
 import { ChannelAnalytics } from './db/analytics/channelAnalytics'
 import { RecallAnalytics } from './db/analytics/recallAnalytics'
@@ -57,6 +58,8 @@ export class Tab5Database {
   /** 超级加倍档次（召回赠送选档次用，按需同步） */
   public readonly superDoubleRules: SuperDoubleRuleRepository
   public readonly recallDistributions: RecallDistributionRepository
+  /** 提现前流水：上次充值到本次提现之间的有效投注、各游戏平台投注 */
+  public readonly withdrawFlows: WithdrawFlowRepository
 
   /** 概览与每日趋势 */
   public readonly overview: OverviewAnalytics
@@ -89,6 +92,7 @@ export class Tab5Database {
     this.channelStats = new ChannelStatsRepository(this.db)
     this.superDoubleRules = new SuperDoubleRuleRepository(this.db)
     this.recallDistributions = new RecallDistributionRepository(this.db)
+    this.withdrawFlows = new WithdrawFlowRepository(this.db)
 
     this.overview = new OverviewAnalytics(this.db)
     this.channels = new ChannelAnalytics(this.db)
