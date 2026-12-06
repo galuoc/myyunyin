@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /**
  * 按注册来源查会员名单（放在「会员注册来源转化」下面）
- * - 注册日期跟页面上的日期范围；注册来源可多选，不选 = 全部来源
+ * - 日期可选按注册日期或首充日期，默认跟页面上的日期范围；注册来源可多选，不选 = 全部来源
  * - 会员ID 重复只认第一个（注册最早的），后面的不要
  * - 活跃按成功充值 / 提现算，可筛最近 N 天没充提的（从没充提的也算没活跃）
  */
@@ -45,7 +45,10 @@ const props = defineProps<{
   query: (input: { menu: 'sourceMembers'; startDate: string; endDate: string; filters: Record<string, any> }) => Promise<any>
 }>()
 
-/** 注册日期：默认跟页面上的日期范围，可单独改（UTC+7） */
+/** 按哪个日期筛：注册日期 / 首充日期 */
+const dateField = ref<'register' | 'first'>('register')
+const DATE_FIELD_LABEL = { register: '注册', first: '首充' } as const
+/** 日期：默认跟页面上的日期范围，可单独改（UTC+7） */
 const regStart = ref(props.startDate)
 const regEnd = ref(props.endDate)
 const isDate = (d: string) => /^\d{4}-\d{2}-\d{2}$/.test(d)
@@ -100,13 +103,18 @@ function toggleSource(s: string) {
 async function loadOptions() {
   optionsError.value = ''
   try {
-    const res = await props.query({ menu: 'sourceMembers', startDate: regStart.value, endDate: regEnd.value, filters: { optionsOnly: true } })
+    const res = await props.query({ menu: 'sourceMembers', startDate: regStart.value, endDate: regEnd.value, filters: { optionsOnly: true, dateField: dateField.value } })
     if (!res?.ok) {
       optionsError.value = res?.error || '查询失败'
       return
     }
     if (!Array.isArray(res.data?.sourceOptions)) {
       optionsError.value = '数据端版本太旧，没有这个查询，请先更新数据端'
+      return
+    }
+    if (dateField.value === 'first' && res.data.dateField !== 'first') {
+      optionsError.value = '数据端版本较旧，还不支持按首充日期查，请先更新数据端'
+      options.value = []
       return
     }
     options.value = res.data.sourceOptions
@@ -125,7 +133,7 @@ async function runQuery() {
   loading.value = true
   error.value = ''
   try {
-    const filters = { sources: [...selected.value], deposit: deposit.value, inactiveDays: inactiveDays.value }
+    const filters = { sources: [...selected.value], deposit: deposit.value, inactiveDays: inactiveDays.value, dateField: dateField.value }
     const res = await props.query({ menu: 'sourceMembers', startDate: regStart.value, endDate: regEnd.value, filters })
     if (!res?.ok) {
       error.value = res?.error || '查询失败'
@@ -135,10 +143,14 @@ async function runQuery() {
       error.value = '数据端版本太旧，没有这个查询，请先更新数据端'
       return
     }
+    if (dateField.value === 'first' && res.data.dateField !== 'first') {
+      error.value = '数据端版本较旧，还不支持按首充日期查，请先更新数据端'
+      return
+    }
     result.value = res.data
     scrollToTop()
     resultDesc.value = [
-      `注册 ${regStart.value} ~ ${regEnd.value}`,
+      `${DATE_FIELD_LABEL[dateField.value]} ${regStart.value} ~ ${regEnd.value}`,
       sourceDesc(),
       { all: '充没充值都要', yes: '只看首充过的', no: '只看没充过值的' }[deposit.value],
       inactiveDays.value > 0 ? `最近 ${inactiveDays.value} 天没充提` : '不限活跃',
@@ -161,7 +173,7 @@ watch(
 )
 // 换日期 / 站点：来源人数要重算，旧结果作废
 watch(
-  () => [regStart.value, regEnd.value, props.siteId],
+  () => [regStart.value, regEnd.value, dateField.value, props.siteId],
   () => {
     if (!isDate(regStart.value) || !isDate(regEnd.value) || regStart.value > regEnd.value) return
     result.value = null
@@ -257,13 +269,15 @@ function exportExcel() {
 
     <div class="sm-filters">
       <div class="sm-row">
-        <span class="sm-label">注册日期</span>
+        <span class="sm-label">日期</span>
+        <button class="sm-chip" :class="{ on: dateField === 'register' }" @click="dateField = 'register'">注册日期</button>
+        <button class="sm-chip" :class="{ on: dateField === 'first' }" @click="dateField = 'first'">首充日期</button>
         <input v-model="regStart" type="date" class="sm-input" />
         <span class="sm-hint">~</span>
         <input v-model="regEnd" type="date" class="sm-input" />
         <button v-for="p in DATE_PRESETS" :key="p.label" class="sm-chip" @click="applyPreset(p.days)">{{ p.label }}</button>
         <span v-if="dateInvalid" class="sm-hint sm-bad">开始日期不能晚于结束日期</span>
-        <span v-else class="sm-hint">默认跟页面上的日期，可单独改；改了来源人数会重新算</span>
+        <span v-else class="sm-hint">默认跟页面上的日期，可单独改；按首充日期时只含首充过的会员；改了来源人数会重新算</span>
       </div>
       <div class="sm-row">
         <span class="sm-label">注册来源</span>

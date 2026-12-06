@@ -3902,6 +3902,7 @@ export class Tab5Controller {
           sources: Array.isArray(input.filters?.sources) ? input.filters.sources : [],
           inactiveDays: Number(input.filters?.inactiveDays) || 0,
           optionsOnly: !!input.filters?.optionsOnly,
+          dateField: input.filters?.dateField === 'first' ? 'first' : 'register',
           deposit: input.filters?.deposit === 'yes' || input.filters?.deposit === 'no' ? input.filters.deposit : 'all',
         })
         break

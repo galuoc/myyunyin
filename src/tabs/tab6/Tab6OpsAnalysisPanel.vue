@@ -60,7 +60,7 @@ const emit = defineEmits<{ 'update:subTab': [OpsSubTab] }>()
 const SUB_TABS: { id: OpsSubTab; label: string }[] = [
   { id: 'abuse', label: '🕵️ 疑似刷子' },
   { id: 'rechargeTier', label: '💰 充值分层与留存' },
-  { id: 'depositSeq', label: '🔁 首存 / 2存 / 3存' },
+  { id: 'depositSeq', label: '📈 首存复存转化' },
 ]
 /** 疑似刷子的数据；切到别的子菜单、数据还没换过来时为 null */
 const abuseData = computed<{ rows: AbuseCandidate[]; hasFlows: boolean } | null>(() =>

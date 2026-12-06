@@ -80,24 +80,41 @@ export class ChannelAnalytics {
   }
 
   /**
-   * 按注册来源查会员名单：注册日期在范围内、来源在 sources 里（不选 = 全部）
+   * 按注册来源查会员名单：注册日期（或首充日期，dateField）在范围内、来源在 sources 里（不选 = 全部）
    * - 会员ID 重复只留第一次出现的（按注册时间最早）
    * - 活跃按成功充值 / 提现算（活跃天数 = 有充提的日期数）：inactiveDays > 0 时只留最近 N 天没充提的（从没充提的也算没活跃）
    * - deposit：all 全部 / yes 首充过的 / no 没充过值的
    * - 另返回范围内各来源人数，给多选用
    */
-  public getSourceMembers(startDate: string, endDate: string, opts: { sources?: string[]; inactiveDays?: number; deposit?: 'all' | 'yes' | 'no'; optionsOnly?: boolean; nowMs?: number } = {}) {
+  public getSourceMembers(
+    startDate: string,
+    endDate: string,
+    opts: {
+      sources?: string[]
+      inactiveDays?: number
+      deposit?: 'all' | 'yes' | 'no'
+      /** 日期按注册日期还是首充日期筛，默认注册 */
+      dateField?: 'register' | 'first'
+      optionsOnly?: boolean
+      nowMs?: number
+    } = {}
+  ) {
     const SRC = `COALESCE(NULLIF(channel_source, ''), '自然/未知')`
+    const dateField = opts.dateField === 'first' ? 'first' : 'register'
+    const DATE_WHERE =
+      dateField === 'first'
+        ? `first_recharge_time <> '' AND substr(first_recharge_time, 1, 10) >= ? AND substr(first_recharge_time, 1, 10) <= ?`
+        : `register_date >= ? AND register_date <= ?`
     const sourceOptions = (
       this.db
         .prepare(
           `SELECT ${SRC} AS source, COUNT(*) AS n FROM users
-           WHERE is_test = 0 AND register_date >= ? AND register_date <= ?
+           WHERE is_test = 0 AND ${DATE_WHERE}
            GROUP BY ${SRC} ORDER BY n DESC`
         )
         .all(startDate, endDate) as any[]
     ).map((r) => ({ source: String(r.source), count: Number(r.n) || 0 }))
-    if (opts.optionsOnly) return { sourceOptions, members: [], duplicates: 0, total: 0, inactiveDays: 0, nowMs: Date.now() }
+    if (opts.optionsOnly) return { sourceOptions, members: [], duplicates: 0, total: 0, inactiveDays: 0, dateField, nowMs: Date.now() }
 
     const sources = (opts.sources ?? []).map((s) => String(s)).filter(Boolean)
     const inactiveDays = Math.max(0, Math.floor(Number(opts.inactiveDays) || 0))
@@ -112,7 +129,7 @@ export class ChannelAnalytics {
                 (SELECT MAX(r.event_ts) FROM recharges r WHERE r.user_id = u.user_id AND r.is_success = 1) AS last_recharge_ts,
                 (SELECT MAX(w.event_ts) FROM withdraws w WHERE w.user_id = u.user_id AND w.is_success = 1) AS last_withdraw_ts
          FROM users u
-         WHERE u.is_test = 0 AND u.register_date >= ? AND u.register_date <= ?
+         WHERE u.is_test = 0 AND ${DATE_WHERE.replace(/(first_recharge_time|register_date)/g, 'u.$1')}
            ${opts.deposit === 'yes' ? 'AND (u.first_recharge_amount > 0 OR u.total_recharge > 0)' : ''}
            ${opts.deposit === 'no' ? 'AND u.first_recharge_amount <= 0 AND u.total_recharge <= 0' : ''}
            ${sources.length ? `AND ${SRC} IN (${sources.map(() => '?').join(',')})` : ''}
@@ -174,11 +191,11 @@ export class ChannelAnalytics {
         inactiveDays: lastActive ? Math.floor((nowMs - lastActive) / 86400000) : null,
       })
     }
-    return { sourceOptions, members, duplicates, total: seen.size, inactiveDays, nowMs }
+    return { sourceOptions, members, duplicates, total: seen.size, inactiveDays, dateField, nowMs }
   }
 
   /**
-   * 首存 / 2存 / 3存：首充日期在范围内的会员（按首充那天算一批），每人带注册渠道、注册来源、成功充值笔数
+   * 首存复存转化（2存 / 3存）：首充日期在范围内的会员（按首充那天算一批），每人带注册渠道、注册来源、成功充值笔数
    * - 当天笔数 = 首充那天的成功充值笔数；累计笔数 = 首充那天起到现在的
    * - 另带范围内每天各渠道 + 来源的注册人数（算首充率用）
    * - 按渠道 / 来源筛选和汇总放在页面上做，改筛选不用重新查
@@ -189,7 +206,8 @@ export class ChannelAnalytics {
     const members = (
       this.db
         .prepare(
-          `SELECT substr(u.first_recharge_time, 1, 10) AS d, ${CH} AS ch, ${SRC} AS src,
+          `SELECT u.user_id AS uid, u.account, u.first_recharge_time AS ft, u.total_recharge AS tr, u.total_withdraw AS tw,
+                  substr(u.first_recharge_time, 1, 10) AS d, ${CH} AS ch, ${SRC} AS src,
                   (SELECT COUNT(*) FROM recharges r WHERE r.user_id = u.user_id AND r.is_success = 1 AND r.event_date = substr(u.first_recharge_time, 1, 10)) AS same,
                   (SELECT COUNT(*) FROM recharges r WHERE r.user_id = u.user_id AND r.is_success = 1 AND r.event_date >= substr(u.first_recharge_time, 1, 10)) AS total
            FROM users u
@@ -200,7 +218,18 @@ export class ChannelAnalytics {
     ).map((r) => {
       // 首充那笔本地没同步到时至少算 1 笔
       const same = Math.max(1, Number(r.same) || 0)
-      return { d: String(r.d), ch: String(r.ch), src: String(r.src), same, total: Math.max(same, Number(r.total) || 0) }
+      return {
+        uid: String(r.uid),
+        account: String(r.account || ''),
+        ft: String(r.ft || ''),
+        tr: Number(r.tr) || 0,
+        tw: Number(r.tw) || 0,
+        d: String(r.d),
+        ch: String(r.ch),
+        src: String(r.src),
+        same,
+        total: Math.max(same, Number(r.total) || 0),
+      }
     })
     const registers = (
       this.db
