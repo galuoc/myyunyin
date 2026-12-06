@@ -626,6 +626,7 @@ export type Tab5SyncSource = 'users' | 'recharges' | 'withdraws' | 'rewards' | '
 export type Tab5AnalyticsMenu =
   | 'overview'
   | 'daily'
+  | 'sameTime'
   | 'channels'
   | 'rewards'
   | 'users'

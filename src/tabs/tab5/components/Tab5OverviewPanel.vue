@@ -288,6 +288,9 @@ const rebateSummary = computed(() => {
     </div>
   </div>
 
+  <!-- KPI 卡片下面插入的内容（Tab6 首页看板） -->
+  <slot name="after-kpi" />
+
   <!-- 首页核心列表：近 7 日全体用户 & 新用户（截至当日提现 ≤ 2 次）每日充值与返水占充值比例 -->
   <div class="panel-card">
     <div class="panel-header filter-header">

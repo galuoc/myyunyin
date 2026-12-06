@@ -296,6 +296,77 @@ export class OverviewAnalytics {
       })
   }
 
+  /**
+   * 同时段对比：今天 0 点到现在，和昨天、上周同日 0 点到同一时刻（UTC+7）比，避免拿没过完的今天去比整天。
+   * 字段和 getDailyTrends 每天一行一样
+   */
+  public getSameTimeCompare(nowMs = Date.now()) {
+    const TZ = 7 * 3_600_000
+    const DAY = 86_400_000
+    const todayStart = Math.floor((nowMs + TZ) / DAY) * DAY - TZ
+    const elapsed = nowMs - todayStart
+    const period = (offsetDays: number) => {
+      const start = todayStart - offsetDays * DAY
+      return { date: new Date(start + TZ).toISOString().slice(0, 10), ...this.periodTotals(start, start + elapsed) }
+    }
+    return {
+      cutoff: new Date(nowMs + TZ).toISOString().slice(11, 16),
+      today: period(0),
+      yesterday: period(1),
+      lastWeek: period(7),
+    }
+  }
+
+  /** [startTs, endTs) 之间的注册、充值、提现、优惠合计 */
+  private periodTotals(startTs: number, endTs: number) {
+    const u: any = this.db
+      .prepare(
+        `SELECT COUNT(*) AS newUsers,
+                SUM(CASE WHEN first_recharge_amount > 0 AND first_recharge_ts > 0 AND first_recharge_ts < ? THEN 1 ELSE 0 END) AS firstDepositUsers
+         FROM users WHERE is_test = 0 AND register_ts >= ? AND register_ts < ?`
+      )
+      .get(endTs, startTs, endTs)
+    const money = (table: string) =>
+      this.db
+        .prepare(
+          `SELECT COUNT(*) AS orders,
+                  SUM(CASE WHEN is_success = 1 THEN 1 ELSE 0 END) AS successOrders,
+                  COUNT(DISTINCT CASE WHEN is_success = 1 THEN user_account END) AS users,
+                  COALESCE(SUM(CASE WHEN is_success = 1 THEN actual_money ELSE 0 END), 0) AS amount
+           FROM ${table} WHERE event_ts >= ? AND event_ts < ?`
+        )
+        .get(startTs, endTs) as any
+    const r = money('recharges')
+    const w = money('withdraws')
+    const rw: any = this.db
+      .prepare(`SELECT COALESCE(SUM(prize_amount), 0) AS amount FROM rewards WHERE event_ts >= ? AND event_ts < ?`)
+      .get(startTs, endTs)
+    const rechargeAmt = Number(Number(r?.amount ?? 0).toFixed(2))
+    const withdrawAmt = Number(Number(w?.amount ?? 0).toFixed(2))
+    const rewardAmt = Number(Number(rw?.amount ?? 0).toFixed(2))
+    const netDiff = Number((rechargeAmt - withdrawAmt).toFixed(2))
+    const rOrders = Number(r?.orders ?? 0)
+    const wOrders = Number(w?.orders ?? 0)
+    return {
+      newUsers: Number(u?.newUsers ?? 0),
+      firstDepositUsers: Number(u?.firstDepositUsers ?? 0),
+      rechargeOrders: rOrders,
+      rechargeSuccessOrders: Number(r?.successOrders ?? 0),
+      rechargeSuccessRate: rOrders > 0 ? Number(r?.successOrders ?? 0) / rOrders : 0,
+      rechargeUsers: Number(r?.users ?? 0),
+      rechargeAmount: rechargeAmt,
+      withdrawOrders: wOrders,
+      withdrawSuccessOrders: Number(w?.successOrders ?? 0),
+      withdrawSuccessRate: wOrders > 0 ? Number(w?.successOrders ?? 0) / wOrders : 0,
+      withdrawUsers: Number(w?.users ?? 0),
+      withdrawAmount: withdrawAmt,
+      netDiff,
+      surplusRate: rechargeAmt > 0 ? netDiff / rechargeAmt : 0,
+      rewardAmount: rewardAmt,
+      rewardRatio: rechargeAmt > 0 ? rewardAmt / rechargeAmt : 0,
+    }
+  }
+
   public getDailyTrends(startDate: string, endDate: string) {
     const userDays: any[] = this.db
       .prepare(

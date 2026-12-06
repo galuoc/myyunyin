@@ -3851,7 +3851,7 @@ export class Tab5Controller {
   }
 
   public async queryAnalytics(input: {
-    menu: 'overview' | 'daily' | 'channels' | 'rewards' | 'users' | 'orders' | 'compare' | 'recall' | 'abuse' | 'rechargeTier' | 'sql' | 'ai' | 'local' | 'telegram'
+    menu: 'overview' | 'daily' | 'sameTime' | 'channels' | 'rewards' | 'users' | 'orders' | 'compare' | 'recall' | 'abuse' | 'rechargeTier' | 'sql' | 'ai' | 'local' | 'telegram'
     startDate?: string
     endDate?: string
     sortBy?: 'recharge' | 'withdraw' | 'net' | 'reward'
@@ -3881,6 +3881,9 @@ export class Tab5Controller {
         break
       case 'daily':
         data = this.db.overview.getDailyTrends(startDate, endDate)
+        break
+      case 'sameTime':
+        data = this.db.overview.getSameTimeCompare()
         break
       case 'abuse':
         data = this.db.abuse.getAbuseCandidates(startDate, endDate)

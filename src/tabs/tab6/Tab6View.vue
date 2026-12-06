@@ -17,7 +17,7 @@ import Tab6RecallPanel from './Tab6RecallPanel.vue'
 import { isSiteAllowed } from '../../allowedSites'
 import Tab6RecallClaimsPanel from './Tab6RecallClaimsPanel.vue'
 import Tab6OpsAnalysisPanel, { type OpsSubTab } from './Tab6OpsAnalysisPanel.vue'
-import Tab6HomeBoard, { type HomeShortcut } from './Tab6HomeBoard.vue'
+import Tab6HomeBoard from './Tab6HomeBoard.vue'
 
 /**
  * 窗口 6：远程数据（只读）。连另一台电脑 Tab5 开启的「数据共享服务」，复用 Tab5 的 5 个页面查看对方的数据库；
@@ -280,21 +280,8 @@ function handleSwitchMenu(menu: Tab6Menu) {
   void loadAnalytics()
 }
 
-// ===== 首页快捷入口 / 菜单快捷键（Alt + 数字，按左边菜单顺序） =====
+// ===== 首页看板的跳转 / 菜单快捷键（Alt + 数字，按左边菜单顺序） =====
 const menuKey = (i: number) => `Alt+${i + 1}`
-const HOME_SHORTCUTS: HomeShortcut[] = [
-  { menu: 'ops', sub: 'abuse', icon: '🕵️', label: '疑似刷子', desc: '按规则打分，找蹭优惠就提的会员' },
-  { menu: 'ops', sub: 'rechargeTier', icon: '💰', label: '充值分层与留存', desc: '每日分层人数、活跃会员、D+1~D+7 留存' },
-  { menu: 'compare', icon: '📋', label: '运营报表统计', desc: '4-Tab 运营报表、首充养客' },
-  { menu: 'recall', icon: '🔥', label: '活动赠送', desc: '召回 / 按充值日期，分档算赠送并配送' },
-  { menu: 'recallClaims', icon: '📬', label: '赠送领取', desc: '领取率、回充、赠送效果报表' },
-  { menu: 'orders', icon: '🔎', label: '数据检索', desc: '会员、充提、优惠明细查询' },
-  { menu: 'channels', icon: '🔀', label: '渠道与来源', desc: '三方通道成功率、注册来源转化' },
-  { menu: 'rewards', icon: '🎁', label: '优惠彩金结构', desc: '各优惠类型金额与领取率' },
-].map((s) => {
-  const i = MENU_ITEMS.findIndex((m) => m.id === s.menu)
-  return { ...s, key: i >= 0 ? menuKey(i) : undefined }
-})
 function handleHomeGo(menu: string, sub?: string) {
   if (menu === 'ops' && sub) opsSubTab.value = sub as OpsSubTab
   handleSwitchMenu(menu as Tab6Menu)
@@ -686,22 +673,23 @@ onMounted(async () => {
         </div>
 
         <template v-else>
-          <div v-if="activeMenu === 'overview' && siteState">
-            <Tab6HomeBoard
-              :key="`home-${activeSiteId}-${useLocal}`"
-              :site-id="activeSiteId"
-              :site-state="siteState"
-              :shortcuts="HOME_SHORTCUTS"
-              @go="handleHomeGo"
-            />
-            <Tab5OverviewPanel
-              :analytics-data="overviewData"
-              :warehouse-state="siteState"
-              checking-source=""
-              :missing-check-result="null"
-              readonly
-            />
-          </div>
+          <Tab5OverviewPanel
+            v-if="activeMenu === 'overview' && siteState"
+            :analytics-data="overviewData"
+            :warehouse-state="siteState"
+            checking-source=""
+            :missing-check-result="null"
+            readonly
+          >
+            <template #after-kpi>
+              <Tab6HomeBoard
+                :key="`home-${activeSiteId}-${useLocal}`"
+                :site-id="activeSiteId"
+                :site-state="siteState"
+                @go="handleHomeGo"
+              />
+            </template>
+          </Tab5OverviewPanel>
 
           <Tab5FourTabComparePanel
             v-else-if="activeMenu === 'compare'"

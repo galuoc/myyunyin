@@ -7,7 +7,7 @@ import { SERIES_COLORS } from './giftCharts/chartUtils'
 
 /**
  * 运营数据分析 · 充值分层与留存：每日充值金额分层人数（含 / 扣除当天首充）、每日活跃会员数对比（4 组，带 7 日均线）、
- * 四种留存（D+1 ~ D+7）
+ * 四种留存（D+1 ~ D+15）
  */
 
 type RetentionKind = 'base' | 'newId' | 'lostBack' | 'firstDeposit'
@@ -46,7 +46,7 @@ const props = defineProps<{
 const report = computed(() => (props.data && Array.isArray(props.data.days) ? props.data : null))
 
 // ===== 分层勾选（存本机）；颜色按分层固定，不随勾选变 =====
-const TIER_KEY = 'tab6RechargeTiers'
+const TIER_KEY = 'tab6RechargeTiersV2'
 function loadTiers(): string[] | null {
   try {
     const v = JSON.parse(localStorage.getItem(TIER_KEY) || 'null')
@@ -55,13 +55,39 @@ function loadTiers(): string[] | null {
     return null
   }
 }
-/** 默认不看「1万以下」 */
+/**
+ * 各站展示哪些档（数据端分档的 key，多个 key 合成一档）：201 从 1万起、100万以上合并；106 从 5万起、细到 500万。
+ * 数据端旧版本没有的 key 自动跳过，单 key 的名字用数据端返回的
+ */
+type TierGroup = { keys: string[]; label?: string }
+const DEFAULT_TIER_GROUPS: TierGroup[] = [
+  { keys: ['1w'] },
+  { keys: ['3w'] },
+  { keys: ['5w'] },
+  { keys: ['10w'] },
+  { keys: ['30w'] },
+  { keys: ['50w'] },
+  { keys: ['100w', '300w', '500w'], label: '100万以上' },
+]
+const SITE_TIER_GROUPS: Record<string, TierGroup[]> = {
+  '201': DEFAULT_TIER_GROUPS,
+  '106': [{ keys: ['5w'] }, { keys: ['10w'] }, { keys: ['30w'] }, { keys: ['50w'] }, { keys: ['100w'] }, { keys: ['300w'] }, { keys: ['500w'] }],
+}
 const selectedTiers = ref<string[] | null>(loadTiers())
 const activeTiers = computed(() => {
   const all = report.value?.tiers ?? []
-  const sel = selectedTiers.value ?? all.filter((t) => t.key !== 'lt1w').map((t) => t.key)
-  return all.map((t, i) => ({ ...t, i, on: sel.includes(t.key), color: SERIES_COLORS[i % SERIES_COLORS.length] }))
+  const shown = (SITE_TIER_GROUPS[props.siteId] ?? DEFAULT_TIER_GROUPS)
+    .map((g) => {
+      const idx = g.keys.map((k) => all.findIndex((t) => t.key === k)).filter((i) => i >= 0)
+      if (!idx.length) return null
+      return { key: g.keys.join('+'), label: g.label ?? all[idx[0]].label, idx }
+    })
+    .filter((t): t is { key: string; label: string; idx: number[] } => !!t)
+    .map((t, k) => ({ ...t, color: SERIES_COLORS[k % SERIES_COLORS.length] }))
+  const sel = selectedTiers.value ?? shown.map((t) => t.key)
+  return shown.map((t) => ({ ...t, on: sel.includes(t.key) }))
 })
+const tierValue = (row: number[] | undefined, idx: number[]) => idx.reduce((a, i) => a + (row?.[i] ?? 0), 0)
 function toggleTier(key: string) {
   const cur = activeTiers.value.filter((t) => t.on).map((t) => t.key)
   selectedTiers.value = cur.includes(key) ? cur.filter((k) => k !== key) : [...cur, key]
@@ -77,7 +103,7 @@ const categories = computed(() => (report.value?.days ?? []).map(shortDate))
 const seriesOf = (counts: number[][] | undefined) =>
   activeTiers.value
     .filter((t) => t.on)
-    .map((t) => ({ name: t.label, color: t.color, values: (counts ?? []).map((row) => row[t.i] ?? 0) }))
+    .map((t) => ({ name: t.label, color: t.color, values: (counts ?? []).map((row) => tierValue(row, t.idx)) }))
 const tierSeries = computed(() => seriesOf(report.value?.tierCounts))
 const tierSeriesExFirst = computed(() => seriesOf(report.value?.tierCountsExFirst))
 const fmtCount = (v: number) => `${formatNumberWithCommas(v)} 人`
@@ -113,7 +139,7 @@ const RETENTION_TABS: { id: RetentionKind; label: string; baseLabel: string; des
     id: 'lostBack',
     label: '🟠 隔天流失回流',
     baseLabel: '隔天流失',
-    desc: '基准 = 当天有充值、次日（D+1）没充值的会员（隔天流失）；D+2 ~ D+7 = 这批人哪天回来充值了。D+1 按定义固定为 0。占比 = 回流人数 ÷ 隔天流失人数。',
+    desc: '基准 = 当天有充值、次日（D+1）没充值的会员（隔天流失）；D+2 ~ D+15 = 这批人哪天回来充值了。D+1 按定义固定为 0。占比 = 回流人数 ÷ 隔天流失人数。',
   },
   {
     id: 'firstDeposit',
@@ -126,12 +152,14 @@ const retentionTab = ref<RetentionKind>('base')
 const retentionMeta = computed(() => RETENTION_TABS.find((t) => t.id === retentionTab.value) ?? RETENTION_TABS[0])
 const retentionRows = computed(() => report.value?.retention?.[retentionTab.value] ?? [])
 const showPct = ref(true)
+/** 留存看几天（数据端旧版本是 7 天） */
+const retDays = computed(() => Math.max(0, ...(report.value?.retention?.base ?? []).map((r) => r.days.length)) || 15)
 
 const ratio = (n: number | null, base: number) => (n === null || base <= 0 ? null : n / base)
 /** 平均行：每个 D+N 只算已经到了的日期，按人数加权 */
 const retentionAvg = computed(() => {
   const rows = retentionRows.value
-  return Array.from({ length: 7 }, (_, k) => {
+  return Array.from({ length: retDays.value }, (_, k) => {
     let n = 0
     let base = 0
     for (const r of rows) {
@@ -152,13 +180,17 @@ function heatStyle(p: number | null) {
   return { background: HEAT[idx], color: idx >= 4 ? '#ffffff' : '#0f172a' }
 }
 const pctText = (p: number | null) => (p === null ? '' : `${(p * 100).toFixed(1)}%`)
-/** 留存折线：横轴日期，D+1 ~ D+7 各一条线，跟着上面的分类和占比 / 人数切换；还没到的天断开。
- *  隔天流失回流的 D+1 按定义都是 0，不画 */
+/** 留存折线：横轴日期，D+1 ~ D+15 各一条线，跟着上面的分类和占比 / 人数切换；还没到的天断开。
+ *  隔天流失回流的 D+1 按定义都是 0，不画。线太多，默认只显示几条关键的，点图例可开；
+ *  颜色只有 8 个，D+9 起用虚线区分 */
+const RET_KEY_DAYS = [1, 3, 7, 15]
+const retHiddenNames = computed(() => Array.from({ length: retDays.value }, (_, k) => k + 1).filter((d) => !RET_KEY_DAYS.includes(d)).map((d) => `D+${d}`))
 const retentionCategories = computed(() => retentionRows.value.map((r) => shortDate(r.date)))
 const retentionSeries = computed(() =>
-  Array.from({ length: 7 }, (_, k) => ({
+  Array.from({ length: retDays.value }, (_, k) => ({
     name: `D+${k + 1}`,
-    color: SERIES_COLORS[k % SERIES_COLORS.length],
+    color: SERIES_COLORS[(k < SERIES_COLORS.length ? k : k - SERIES_COLORS.length + 1) % SERIES_COLORS.length],
+    dashed: k >= SERIES_COLORS.length,
     values: retentionRows.value.map((r) => {
       const n = r.days[k]
       if (n === null || n === undefined) return null
@@ -183,19 +215,30 @@ function stamp() {
   const pad = (n: number) => String(n).padStart(2, '0')
   return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}`
 }
+/** Excel 列名：1 → A，27 → AA */
+function colName(n: number): string {
+  let out = ''
+  for (; n > 0; n = Math.floor((n - 1) / 26)) out = String.fromCharCode(65 + ((n - 1) % 26)) + out
+  return out
+}
 function exportExcel() {
   const r = report.value
   if (!r) return
   const range = `${props.startDate} ~ ${props.endDate}`
   const tierSheet = (title: string, counts: number[][]) => {
-    const head: ExcelCellItem[] = ['日期', ...r.tiers.map((t) => t.label), '合计'].map((h) => ({ value: h, isHeader: true }))
-    const rows = r.days.map((d, i) => [d, ...counts[i], counts[i].reduce((a, b) => a + b, 0)])
-    const widths = [12, ...r.tiers.map(() => 12), 10]
-    const last = String.fromCharCode(64 + widths.length)
+    const tiers = activeTiers.value
+    const head: ExcelCellItem[] = ['日期', ...tiers.map((t) => t.label), '合计'].map((h) => ({ value: h, isHeader: true }))
+    const rows = r.days.map((d, i) => {
+      const vals = tiers.map((t) => tierValue(counts[i], t.idx))
+      return [d, ...vals, vals.reduce((a, b) => a + b, 0)]
+    })
+    const widths = [12, ...tiers.map(() => 12), 10]
+    const last = colName(widths.length)
     return buildWorksheetXml([[{ value: `${title}（${props.siteId}）　｜　${range}`, isHeader: true }], head, ...rows], widths, 1, [`A1:${last}1`], 22, 2)
   }
   const retentionSheet = (t: (typeof RETENTION_TABS)[number]) => {
-    const head: ExcelCellItem[] = ['日期', t.baseLabel, ...Array.from({ length: 7 }, (_, k) => `D+${k + 1}`), ...Array.from({ length: 7 }, (_, k) => `D+${k + 1} 占比`)].map(
+    const n = retDays.value
+    const head: ExcelCellItem[] = ['日期', t.baseLabel, ...Array.from({ length: n }, (_, k) => `D+${k + 1}`), ...Array.from({ length: n }, (_, k) => `D+${k + 1} 占比`)].map(
       (h) => ({ value: h, isHeader: true })
     )
     const rows = r.retention[t.id].map((row) => [
@@ -204,8 +247,8 @@ function exportExcel() {
       ...row.days.map((n) => (n === null ? '-' : n)),
       ...row.days.map((n) => pctText(ratio(n, row.base)) || '-'),
     ])
-    const widths = [12, 10, ...Array.from({ length: 14 }, () => 10)]
-    const last = String.fromCharCode(64 + widths.length)
+    const widths = [12, 10, ...Array.from({ length: n * 2 }, () => 10)]
+    const last = colName(widths.length)
     return buildWorksheetXml(
       [[{ value: `${t.label.slice(2).trim()}（${props.siteId}）　｜　${range}　｜　${t.desc}`, isHeader: true }], head, ...rows],
       widths,
@@ -219,7 +262,7 @@ function exportExcel() {
     const head: ExcelCellItem[] = ['日期', ...groups.flatMap((g) => [g.label, `${g.label.slice(0, 1)} 7日均线`])].map((h) => ({ value: h, isHeader: true }))
     const rows = r.days.map((d, i) => [d, ...groups.flatMap((g) => [g.values[i], g.ma7[i]])])
     const widths = [12, ...groups.flatMap(() => [24, 12])]
-    const last = String.fromCharCode(64 + widths.length)
+    const last = colName(widths.length)
     const notes = groups.map((g) => [g.label, g.desc])
     return buildWorksheetXml(
       [[{ value: `每日活跃会员数对比（${props.siteId}）　｜　${range}　｜　有投注 = 当天有打码返水记录`, isHeader: true }], head, ...rows, [], ...notes],
@@ -306,7 +349,7 @@ function exportExcel() {
 
     <div class="panel-card">
       <div class="panel-header">
-        <span>📅 留存统计 · D+1 ~ D+7 再充值</span>
+        <span>📅 留存统计 · D+1 ~ D+{{ retDays }} 再充值</span>
         <div class="header-tools">
           <div class="seg">
             <button :class="{ active: showPct }" @click="showPct = true">占比</button>
@@ -321,11 +364,13 @@ function exportExcel() {
       </div>
       <div class="ret-desc">{{ retentionMeta.desc }}</div>
       <div v-if="retentionRows.length > 0" class="chart-block">
-        <div class="chart-title">{{ retentionMeta.label.slice(2).trim() }} · D+1 ~ D+7 每日{{ showPct ? '留存率' : '再充值人数' }}</div>
+        <div class="chart-title">{{ retentionMeta.label.slice(2).trim() }} · D+1 ~ D+{{ retDays }} 每日{{ showPct ? '留存率' : '再充值人数' }}</div>
         <div class="chart-sub">横轴是基准日期，每条线是这批人第 N 天的{{ showPct ? '再充值占比' : '再充值人数' }}；还没到的天不画<template v-if="retentionTab === 'lostBack'">；D+1 按定义都是 0，不画</template>。</div>
         <GiftLineChart
           :categories="retentionCategories"
+          :key="retDays"
           :series="retentionSeries"
+          :initial-hidden="retHiddenNames"
           :format="fmtRetention"
           :axis-format="axisRetention"
           :height="300"
@@ -337,12 +382,12 @@ function exportExcel() {
             <tr>
               <th>日期</th>
               <th class="text-right">{{ retentionMeta.baseLabel }}</th>
-              <th v-for="k in 7" :key="k" class="text-center">D+{{ k }}</th>
+              <th v-for="k in retDays" :key="k" class="text-center">D+{{ k }}</th>
             </tr>
           </thead>
           <tbody>
             <tr v-if="retentionRows.length === 0">
-              <td colspan="9" class="empty-cell">{{ loading ? '查询中...' : '没有数据' }}</td>
+              <td :colspan="retDays + 2" class="empty-cell">{{ loading ? '查询中...' : '没有数据' }}</td>
             </tr>
             <tr v-for="row in retentionRows" :key="row.date">
               <td class="mono">{{ row.date }}</td>

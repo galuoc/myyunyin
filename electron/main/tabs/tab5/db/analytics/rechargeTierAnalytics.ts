@@ -3,7 +3,7 @@ import type { DatabaseSync } from 'node:sqlite'
 /**
  * 运营数据分析 · 充值分层与留存
  * - 每日充值金额分层：每个会员当天成功充值合计落在哪一档，每档多少人；另出一份扣除当天首充会员的
- * - 留存：基准留存 / 新增ID留存 / 隔天流失回流 / 首充留存，D+1 ~ D+7 再充值人数
+ * - 留存：基准留存 / 新增ID留存 / 隔天流失回流 / 首充留存，D+1 ~ D+15 再充值人数
  * - 每日活跃会员数：有充值 / 有充值排除首充 / 有充值或提现或投注 / 同上排除首充，带 7 日均线。
  *   没有投注明细，「有投注」按当天有「打码返水」记录（task_type=8，跟着投注实时生成）算
  * 首充日期取会员列表的首充时间（users.first_recharge_time），测试号不算
@@ -23,8 +23,11 @@ export const RECHARGE_TIERS: RechargeTier[] = [
   { key: '3w', label: '3万-5万', min: 3e4, max: 5e4 },
   { key: '5w', label: '5万-10万', min: 5e4, max: 1e5 },
   { key: '10w', label: '10万-30万', min: 1e5, max: 3e5 },
-  { key: '30w', label: '30万-100万', min: 3e5, max: 1e6 },
-  { key: '100w', label: '100万以上', min: 1e6, max: null },
+  { key: '30w', label: '30万-50万', min: 3e5, max: 5e5 },
+  { key: '50w', label: '50万-100万', min: 5e5, max: 1e6 },
+  { key: '100w', label: '100万-300万', min: 1e6, max: 3e6 },
+  { key: '300w', label: '300万-500万', min: 3e6, max: 5e6 },
+  { key: '500w', label: '500万以上', min: 5e6, max: null },
 ]
 
 export type RetentionKind = 'base' | 'newId' | 'lostBack' | 'firstDeposit'
@@ -32,11 +35,11 @@ export type RetentionKind = 'base' | 'newId' | 'lostBack' | 'firstDeposit'
 export interface RetentionRow {
   date: string
   base: number
-  /** D+1 ~ D+7 的人数；那天还没到为 null */
+  /** D+1 ~ D+15 的人数；那天还没到为 null */
   days: (number | null)[]
 }
 
-const RETENTION_DAYS = 7
+const RETENTION_DAYS = 15
 const MA_DAYS = 7
 
 const ACTIVE_GROUPS = [
@@ -66,7 +69,7 @@ export class RechargeTierAnalytics {
 
   public getRechargeTierReport(startDate: string, endDate: string) {
     const today = utc7Today()
-    // 新增ID 要看前一天、活跃 7 日均线要看前 6 天，留存要看后 7 天
+    // 新增ID 要看前一天、活跃 7 日均线要看前 6 天，留存要看后 15 天
     const activeStart = addDays(startDate, -(MA_DAYS - 1))
     const loadStart = activeStart
     const loadEnd = addDays(endDate, RETENTION_DAYS) < today ? addDays(endDate, RETENTION_DAYS) : today

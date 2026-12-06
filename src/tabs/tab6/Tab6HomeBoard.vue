@@ -5,27 +5,16 @@ import { formatNumberWithCommas, getUtc7DateByOffset } from '../tab3/utils/forma
 import GiftLineChart from './giftCharts/GiftLineChart.vue'
 
 /**
- * 窗口 6 首页看板（放在「原始数据纵览」上面）：
- * - 快捷入口：常用菜单 / 子菜单一键跳转，Alt+数字 切换左边菜单
+ * 窗口 6 首页看板（插在「原始数据纵览」的 KPI 卡片下面）：
  * - 需要注意：同步异常、昨天充提差为负、充值 / 首充 / 注册比近 7 日明显下滑、优惠占比偏高、成功率下降等
- * - 关键数据：今天（截至现在）、昨天、昨天比前天、昨天比近 7 日日均、上周同日
+ * - 关键数据：今天到现在 vs 昨天 / 上周同日的同一时段（sameTime）；昨天全天 vs 前天 / 前 7 日日均 / 上周同日
  * - 近 14 天趋势
  * 数据按天来自 daily（和 Tab5「每日趋势」同一个查询），远程数据端旧版本不支持时只显示快捷入口和同步状态
  */
 
-export interface HomeShortcut {
-  menu: string
-  sub?: string
-  icon: string
-  label: string
-  desc: string
-  key?: string
-}
-
 const props = defineProps<{
   siteId: string
   siteState: Tab5WarehouseState
-  shortcuts: HomeShortcut[]
 }>()
 const emit = defineEmits<{ (e: 'go', menu: string, sub?: string): void }>()
 
@@ -50,16 +39,22 @@ const DAYS = 15
 const days = ref<DayRow[]>([])
 const loading = ref(false)
 const loadError = ref('')
+/** 同时段对比：今天 0 点到现在，昨天 / 上周同日 0 点到同一时刻；数据端旧版本没有 = null */
+const sameTime = ref<{ cutoff: string; today: DayRow; yesterday: DayRow; lastWeek: DayRow } | null>(null)
 
 async function load() {
   loading.value = true
   loadError.value = ''
   try {
-    const res: any = await window.browserAPI.tab6.queryAnalytics({
-      menu: 'daily',
-      startDate: getUtc7DateByOffset(-(DAYS - 1)),
-      endDate: getUtc7DateByOffset(0),
-    })
+    const [res, st]: any[] = await Promise.all([
+      window.browserAPI.tab6.queryAnalytics({
+        menu: 'daily',
+        startDate: getUtc7DateByOffset(-(DAYS - 1)),
+        endDate: getUtc7DateByOffset(0),
+      }),
+      window.browserAPI.tab6.queryAnalytics({ menu: 'sameTime' }).catch(() => null),
+    ])
+    sameTime.value = st?.ok && st.data?.today ? st.data : null
     if (!res?.ok) throw new Error(res?.error || '查询失败')
     if (!Array.isArray(res.data)) throw new Error('数据格式不对')
     days.value = res.data
@@ -161,9 +156,15 @@ function change(m: Metric, cur: number, base: number): { text: string; tone: 'go
 const metricRows = computed(() =>
   METRICS.map((m) => {
     const y = m.get(yesterday.value)
+    const st = sameTime.value
+    const nowV = m.get(st?.today ?? today.value)
     return {
       m,
-      today: m.get(today.value),
+      today: nowV,
+      stYesterday: st ? m.get(st.yesterday) : null,
+      stVsYesterday: st ? change(m, nowV, m.get(st.yesterday)) : null,
+      stLastWeek: st ? m.get(st.lastWeek) : null,
+      stVsLastWeek: st ? change(m, nowV, m.get(st.lastWeek)) : null,
       yesterday: y,
       vsBefore: change(m, y, m.get(dayBefore.value)),
       vsAvg: change(m, y, m.key === 'firstRate' ? (avg7.value.newUsers > 0 ? avg7.value.firstDepositUsers / avg7.value.newUsers : 0) : m.get(avg7.value)),
@@ -216,6 +217,16 @@ const alerts = computed<Alert[]>(() => {
   if (t.withdrawAmount > t.rechargeAmount && t.rechargeAmount > 0)
     out.push({ level: 'warning', text: `今天到现在提现 ${formatNumberWithCommas(Math.round(t.withdrawAmount))} 已经超过充值 ${formatNumberWithCommas(Math.round(t.rechargeAmount))}`, go: { menu: 'orders', label: '查提现明细' } })
   const drop = (cur: number, base: number) => (base > 0 ? (cur - base) / base : 0)
+  // 今天到现在和昨天同一时段比（过了 3 点再提醒，太早样本太少）
+  const st = sameTime.value
+  if (st && st.cutoff >= '03:00') {
+    const tr = drop(st.today.rechargeAmount, st.yesterday.rechargeAmount)
+    if (tr <= -0.2) out.push({ level: 'warning', text: `今天到 ${st.cutoff} 充值金额比昨天同一时段少 ${pctText(tr)}` })
+    const tw = drop(st.today.withdrawAmount, st.yesterday.withdrawAmount)
+    if (tw >= 0.5) out.push({ level: 'warning', text: `今天到 ${st.cutoff} 提现金额比昨天同一时段多 ${pctText(tw)}`, go: { menu: 'ops', sub: 'abuse', label: '看疑似刷子' } })
+    const tf = drop(st.today.firstDepositUsers, st.yesterday.firstDepositUsers)
+    if (tf <= -0.3 && st.yesterday.firstDepositUsers >= 10) out.push({ level: 'warning', text: `今天到 ${st.cutoff} 首充 ${st.today.firstDepositUsers} 人，比昨天同一时段少 ${pctText(tf)}`, go: { menu: 'channels', label: '看渠道' } })
+  }
   const r = drop(y.rechargeAmount, a.rechargeAmount)
   if (r <= -0.2) out.push({ level: 'warning', text: `昨天充值金额比前 7 天日均少 ${pctText(r)}`, go: { menu: 'ops', sub: 'rechargeTier', label: '看充值分层' } })
   else if (r >= 0.3) out.push({ level: 'info', text: `昨天充值金额比前 7 天日均多 ${pctText(r)}` })
@@ -258,23 +269,6 @@ const fmtCount = (v: number) => `${formatNumberWithCommas(Math.round(v))} 人`
   <div class="home-board">
     <div class="panel-card">
       <div class="panel-header">
-        <span>🚀 快捷入口</span>
-        <span class="home-hint">左边菜单也可以按 Alt + 数字 切换</span>
-      </div>
-      <div class="home-shortcuts">
-        <button v-for="s in shortcuts" :key="`${s.menu}-${s.sub || ''}`" class="home-shortcut" @click="emit('go', s.menu, s.sub)">
-          <span class="home-sc-icon">{{ s.icon }}</span>
-          <span class="home-sc-text">
-            <b>{{ s.label }}</b>
-            <em>{{ s.desc }}</em>
-          </span>
-          <kbd v-if="s.key" class="home-kbd">{{ s.key }}</kbd>
-        </button>
-      </div>
-    </div>
-
-    <div class="panel-card">
-      <div class="panel-header">
         <span>🔔 需要注意</span>
         <button class="btn-mini" :disabled="loading" @click="load">{{ loading ? '刷新中...' : '刷新' }}</button>
       </div>
@@ -294,15 +288,26 @@ const fmtCount = (v: number) => `${formatNumberWithCommas(Math.round(v))} 人`
     <div v-if="hasData" class="panel-card">
       <div class="panel-header">
         <span>📌 关键数据</span>
-        <span class="home-hint">今天还没过完，只到现在；箭头颜色：绿 = 变好，红 = 变差</span>
+        <span class="home-hint">今天只和昨天 / 上周同日的同一时段比；箭头颜色：绿 = 变好，红 = 变差</span>
       </div>
+      <div v-if="!sameTime" class="home-note text-muted">数据端程序是旧版本，没有同时段对比，今天这列是到现在的数，不要和整天比；更新数据端后会显示同时段对比。</div>
       <div class="table-wrap">
         <table class="data-table home-table">
           <thead>
             <tr>
-              <th>指标</th>
-              <th class="text-right">今天（到现在）</th>
-              <th class="text-right">昨天 {{ yesterday.date.slice(5) }}</th>
+              <th rowspan="2">指标</th>
+              <th :colspan="sameTime ? 5 : 1" class="text-center group-th">今天 0 点 ~ {{ sameTime ? sameTime.cutoff : '现在' }}</th>
+              <th colspan="5" class="text-center group-th">昨天全天 {{ yesterday.date.slice(5) }}</th>
+            </tr>
+            <tr>
+              <th class="text-right">今天</th>
+              <template v-if="sameTime">
+                <th class="text-right">昨天同时段</th>
+                <th class="text-right">比昨天</th>
+                <th class="text-right">上周同日同时段</th>
+                <th class="text-right">比上周</th>
+              </template>
+              <th class="text-right group-start">昨天</th>
               <th class="text-right">比前天</th>
               <th class="text-right">比前 7 天日均</th>
               <th class="text-right">上周同日 {{ lastWeek.date.slice(5) }}</th>
@@ -312,8 +317,14 @@ const fmtCount = (v: number) => `${formatNumberWithCommas(Math.round(v))} 人`
           <tbody>
             <tr v-for="row in metricRows" :key="row.m.key">
               <td>{{ row.m.label }}</td>
-              <td class="text-right mono">{{ fmt(row.today, row.m.kind) }}</td>
-              <td class="text-right mono font-bold" :class="{ 'text-red': row.m.key === 'netDiff' && row.yesterday < 0 }">{{ fmt(row.yesterday, row.m.kind) }}</td>
+              <td class="text-right mono font-bold">{{ fmt(row.today, row.m.kind) }}</td>
+              <template v-if="sameTime">
+                <td class="text-right mono">{{ fmt(row.stYesterday ?? 0, row.m.kind) }}</td>
+                <td class="text-right mono" :class="`tone-${row.stVsYesterday?.tone}`">{{ row.stVsYesterday?.text }}</td>
+                <td class="text-right mono">{{ fmt(row.stLastWeek ?? 0, row.m.kind) }}</td>
+                <td class="text-right mono" :class="`tone-${row.stVsLastWeek?.tone}`">{{ row.stVsLastWeek?.text }}</td>
+              </template>
+              <td class="text-right mono font-bold group-start" :class="{ 'text-red': row.m.key === 'netDiff' && row.yesterday < 0 }">{{ fmt(row.yesterday, row.m.kind) }}</td>
               <td class="text-right mono" :class="`tone-${row.vsBefore.tone}`">{{ row.vsBefore.text }}</td>
               <td class="text-right mono" :class="`tone-${row.vsAvg.tone}`">{{ row.vsAvg.text }}</td>
               <td class="text-right mono">{{ fmt(row.lastWeek, row.m.kind) }}</td>
@@ -344,7 +355,7 @@ const fmtCount = (v: number) => `${formatNumberWithCommas(Math.round(v))} 人`
   display: flex;
   flex-direction: column;
   gap: 14px;
-  margin-bottom: 14px;
+  margin: 14px 0;
 }
 
 .home-hint {
@@ -356,69 +367,6 @@ const fmtCount = (v: number) => `${formatNumberWithCommas(Math.round(v))} 人`
 .home-note {
   padding: 6px 16px 10px;
   font-size: 12px;
-}
-
-.home-shortcuts {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
-  gap: 10px;
-  padding: 12px 16px;
-}
-
-.home-shortcut {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 10px 12px;
-  border: 1px solid #e2e8f0;
-  border-radius: 8px;
-  background: #ffffff;
-  color: #0f172a;
-  text-align: left;
-  cursor: pointer;
-  transition: border-color 0.15s, background 0.15s;
-}
-
-.home-shortcut:hover {
-  border-color: #93c5fd;
-  background: #eff6ff;
-}
-
-.home-sc-icon {
-  font-size: 20px;
-}
-
-.home-sc-text {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-  flex: 1;
-}
-
-.home-sc-text b {
-  font-size: 13px;
-}
-
-.home-sc-text em {
-  font-style: normal;
-  font-size: 11.5px;
-  color: #64748b;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.home-kbd {
-  padding: 1px 6px;
-  border: 1px solid #cbd5e1;
-  border-bottom-width: 2px;
-  border-radius: 4px;
-  background: #f8fafc;
-  color: #475569;
-  font-size: 11px;
-  font-family: ui-monospace, monospace;
-  white-space: nowrap;
 }
 
 .home-alerts {
@@ -480,6 +428,15 @@ const fmtCount = (v: number) => `${formatNumberWithCommas(Math.round(v))} 人`
 .home-table td,
 .home-table th {
   white-space: nowrap;
+}
+
+.group-th {
+  background: #f1f5f9;
+  color: #334155;
+}
+
+.home-table .group-start {
+  border-left: 2px solid #e2e8f0;
 }
 
 .tone-good {

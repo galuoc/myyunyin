@@ -16,6 +16,8 @@ const props = withDefaults(
     axisFormat?: (v: number) => string
     /** 纵轴最大值（比例图固定 100% 用），不填按数据 */
     max?: number
+    /** 一开始就隐藏的线（系列名），线多时只先显示几条关键的 */
+    initialHidden?: string[]
   }>(),
   { height: 240 }
 )
@@ -25,7 +27,7 @@ const PAD = { top: 16, right: 76, bottom: 34, left: 52 }
 const hover = ref<number | null>(null)
 
 /** 点图例隐藏的线（按系列名）；颜色仍按原来的位置取，隐藏别的线不会变色 */
-const hidden = ref<Set<string>>(new Set())
+const hidden = ref<Set<string>>(new Set(props.initialHidden ?? []))
 function toggleSeries(name: string) {
   const next = new Set(hidden.value)
   if (next.has(name)) next.delete(name)
