@@ -636,6 +636,7 @@ export type Tab5AnalyticsMenu =
   | 'abuse'
   | 'rechargeTier'
   | 'sourceMembers'
+  | 'depositSeq'
   | 'sql'
   | 'ai'
   | 'local'

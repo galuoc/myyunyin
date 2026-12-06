@@ -3851,7 +3851,7 @@ export class Tab5Controller {
   }
 
   public async queryAnalytics(input: {
-    menu: 'overview' | 'daily' | 'sameTime' | 'channels' | 'rewards' | 'users' | 'orders' | 'compare' | 'recall' | 'abuse' | 'rechargeTier' | 'sourceMembers' | 'sql' | 'ai' | 'local' | 'telegram'
+    menu: 'overview' | 'daily' | 'sameTime' | 'channels' | 'rewards' | 'users' | 'orders' | 'compare' | 'recall' | 'abuse' | 'rechargeTier' | 'sourceMembers' | 'depositSeq' | 'sql' | 'ai' | 'local' | 'telegram'
     startDate?: string
     endDate?: string
     sortBy?: 'recharge' | 'withdraw' | 'net' | 'reward'
@@ -3893,6 +3893,9 @@ export class Tab5Controller {
         break
       case 'channels':
         data = this.db.channels.getChannelAnalysis(startDate, endDate, getUtc7DateString(0))
+        break
+      case 'depositSeq':
+        data = this.db.channels.getDepositSequence(startDate, endDate)
         break
       case 'sourceMembers':
         data = this.db.channels.getSourceMembers(startDate, endDate, {

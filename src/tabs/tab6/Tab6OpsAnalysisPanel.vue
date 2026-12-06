@@ -4,6 +4,7 @@ import { formatNumberWithCommas } from '../tab3/utils/formatters'
 import { buildWorksheetXml, triggerMultiSheetXlsxDownload, type ExcelCellItem } from '../tab3/utils/excelExport'
 import { useVirtualRows } from '../../composables/useVirtualRows'
 import Tab6RechargeTierReport from './Tab6RechargeTierReport.vue'
+import Tab6DepositSeqReport from './Tab6DepositSeqReport.vue'
 
 /**
  * 运营数据分析：顶部子菜单「疑似刷子」「充值分层与留存」，子菜单由 Tab6View 记着，切换时按子菜单重新查询。
@@ -43,7 +44,7 @@ interface AbuseCandidate {
   avgBetMultiple?: number | null
 }
 
-export type OpsSubTab = 'abuse' | 'rechargeTier'
+export type OpsSubTab = 'abuse' | 'rechargeTier' | 'depositSeq'
 
 const props = defineProps<{
   /** 当前子菜单查到的数据（结构跟着子菜单） */
@@ -59,6 +60,7 @@ const emit = defineEmits<{ 'update:subTab': [OpsSubTab] }>()
 const SUB_TABS: { id: OpsSubTab; label: string }[] = [
   { id: 'abuse', label: '🕵️ 疑似刷子' },
   { id: 'rechargeTier', label: '💰 充值分层与留存' },
+  { id: 'depositSeq', label: '🔁 首存 / 2存 / 3存' },
 ]
 /** 疑似刷子的数据；切到别的子菜单、数据还没换过来时为 null */
 const abuseData = computed<{ rows: AbuseCandidate[]; hasFlows: boolean } | null>(() =>
@@ -579,6 +581,15 @@ function exportExcel() {
 
     <Tab6RechargeTierReport
       v-else-if="subTab === 'rechargeTier'"
+      :data="data"
+      :loading="loading"
+      :site-id="siteId"
+      :start-date="startDate"
+      :end-date="endDate"
+    />
+
+    <Tab6DepositSeqReport
+      v-else-if="subTab === 'depositSeq'"
       :data="data"
       :loading="loading"
       :site-id="siteId"

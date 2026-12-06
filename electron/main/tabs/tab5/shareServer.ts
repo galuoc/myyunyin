@@ -22,7 +22,7 @@ import { ALLOWED_SITE_IDS, isSiteAllowed, type Tab1SiteId } from '../tab1/config
 export const TAB5_SHARE_DEFAULT_PORT = 18765
 
 /** 远程可查询的菜单（与 Tab6 的 4 个页面一一对应） */
-export const TAB5_SHARE_MENUS = ['overview', 'daily', 'sameTime', 'orders', 'compare', 'channels', 'rewards', 'recall', 'abuse', 'rechargeTier', 'sourceMembers'] as const
+export const TAB5_SHARE_MENUS = ['overview', 'daily', 'sameTime', 'orders', 'compare', 'channels', 'rewards', 'recall', 'abuse', 'rechargeTier', 'sourceMembers', 'depositSeq'] as const
 export type Tab5ShareMenu = (typeof TAB5_SHARE_MENUS)[number]
 
 const MAX_BODY_BYTES = 256 * 1024

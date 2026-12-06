@@ -177,6 +177,43 @@ export class ChannelAnalytics {
     return { sourceOptions, members, duplicates, total: seen.size, inactiveDays, nowMs }
   }
 
+  /**
+   * 首存 / 2存 / 3存：首充日期在范围内的会员（按首充那天算一批），每人带注册渠道、注册来源、成功充值笔数
+   * - 当天笔数 = 首充那天的成功充值笔数；累计笔数 = 首充那天起到现在的
+   * - 另带范围内每天各渠道 + 来源的注册人数（算首充率用）
+   * - 按渠道 / 来源筛选和汇总放在页面上做，改筛选不用重新查
+   */
+  public getDepositSequence(startDate: string, endDate: string) {
+    const CH = `COALESCE(NULLIF(TRIM(u.register_channel), ''), '自然/未知')`
+    const SRC = `COALESCE(NULLIF(u.channel_source, ''), '自然/未知')`
+    const members = (
+      this.db
+        .prepare(
+          `SELECT substr(u.first_recharge_time, 1, 10) AS d, ${CH} AS ch, ${SRC} AS src,
+                  (SELECT COUNT(*) FROM recharges r WHERE r.user_id = u.user_id AND r.is_success = 1 AND r.event_date = substr(u.first_recharge_time, 1, 10)) AS same,
+                  (SELECT COUNT(*) FROM recharges r WHERE r.user_id = u.user_id AND r.is_success = 1 AND r.event_date >= substr(u.first_recharge_time, 1, 10)) AS total
+           FROM users u
+           WHERE u.is_test = 0 AND u.first_recharge_time <> ''
+             AND substr(u.first_recharge_time, 1, 10) >= ? AND substr(u.first_recharge_time, 1, 10) <= ?`
+        )
+        .all(startDate, endDate) as any[]
+    ).map((r) => {
+      // 首充那笔本地没同步到时至少算 1 笔
+      const same = Math.max(1, Number(r.same) || 0)
+      return { d: String(r.d), ch: String(r.ch), src: String(r.src), same, total: Math.max(same, Number(r.total) || 0) }
+    })
+    const registers = (
+      this.db
+        .prepare(
+          `SELECT u.register_date AS d, ${CH} AS ch, ${SRC} AS src, COUNT(*) AS n FROM users u
+           WHERE u.is_test = 0 AND u.register_date >= ? AND u.register_date <= ?
+           GROUP BY 1, 2, 3`
+        )
+        .all(startDate, endDate) as any[]
+    ).map((r) => ({ d: String(r.d), ch: String(r.ch), src: String(r.src), n: Number(r.n) || 0 }))
+    return { startDate, endDate, members, registers }
+  }
+
   public getChannelRetention(startDate: string, endDate: string, todayDate: string) {
     const BUCKETS = [
       { key: 'd0', label: '今日(当日复充)', shortLabel: '今日', offsetDays: 0 },

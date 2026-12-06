@@ -45,6 +45,24 @@ const props = defineProps<{
   query: (input: { menu: 'sourceMembers'; startDate: string; endDate: string; filters: Record<string, any> }) => Promise<any>
 }>()
 
+/** 注册日期：默认跟页面上的日期范围，可单独改（UTC+7） */
+const regStart = ref(props.startDate)
+const regEnd = ref(props.endDate)
+const isDate = (d: string) => /^\d{4}-\d{2}-\d{2}$/.test(d)
+const utc7Date = (offsetDays: number) => new Date(Date.now() + 7 * 3600_000 + offsetDays * 86400000).toISOString().slice(0, 10)
+const DATE_PRESETS = [
+  { label: '今天', days: 0 },
+  { label: '近7天', days: 6 },
+  { label: '近30天', days: 29 },
+  { label: '近90天', days: 89 },
+  { label: '近180天', days: 179 },
+]
+function applyPreset(days: number) {
+  regStart.value = utc7Date(-days)
+  regEnd.value = utc7Date(0)
+}
+const dateInvalid = computed(() => !isDate(regStart.value) || !isDate(regEnd.value) || regStart.value > regEnd.value)
+
 const options = ref<{ source: string; count: number }[]>([])
 const optionsError = ref('')
 const selected = ref<string[]>([])
@@ -71,6 +89,10 @@ const shownOptions = computed(() => {
   const kw = sourceKeyword.value.trim().toLowerCase()
   return kw ? options.value.filter((o) => o.source.toLowerCase().includes(kw)) : options.value
 })
+/** 全选：有搜索词时只把搜到的加进来（已选的保留） */
+function selectAllShown() {
+  selected.value = [...new Set([...selected.value, ...shownOptions.value.map((o) => o.source)])]
+}
 function toggleSource(s: string) {
   selected.value = selected.value.includes(s) ? selected.value.filter((x) => x !== s) : [...selected.value, s]
 }
@@ -78,7 +100,7 @@ function toggleSource(s: string) {
 async function loadOptions() {
   optionsError.value = ''
   try {
-    const res = await props.query({ menu: 'sourceMembers', startDate: props.startDate, endDate: props.endDate, filters: { optionsOnly: true } })
+    const res = await props.query({ menu: 'sourceMembers', startDate: regStart.value, endDate: regEnd.value, filters: { optionsOnly: true } })
     if (!res?.ok) {
       optionsError.value = res?.error || '查询失败'
       return
@@ -93,12 +115,18 @@ async function loadOptions() {
   }
 }
 
+/** 来源太多时只列前几个，全选了就写「全部来源」 */
+function sourceDesc() {
+  const sel = selected.value
+  if (!sel.length || options.value.every((o) => sel.includes(o.source))) return `全部来源（${options.value.length} 个）`
+  return sel.length <= 5 ? `来源：${sel.join('、')}` : `来源：${sel.slice(0, 5).join('、')} 等 ${sel.length} 个`
+}
 async function runQuery() {
   loading.value = true
   error.value = ''
   try {
     const filters = { sources: [...selected.value], deposit: deposit.value, inactiveDays: inactiveDays.value }
-    const res = await props.query({ menu: 'sourceMembers', startDate: props.startDate, endDate: props.endDate, filters })
+    const res = await props.query({ menu: 'sourceMembers', startDate: regStart.value, endDate: regEnd.value, filters })
     if (!res?.ok) {
       error.value = res?.error || '查询失败'
       return
@@ -110,8 +138,8 @@ async function runQuery() {
     result.value = res.data
     scrollToTop()
     resultDesc.value = [
-      `注册 ${props.startDate} ~ ${props.endDate}`,
-      selected.value.length ? `来源：${selected.value.join('、')}` : '全部来源',
+      `注册 ${regStart.value} ~ ${regEnd.value}`,
+      sourceDesc(),
       { all: '充没充值都要', yes: '只看首充过的', no: '只看没充过值的' }[deposit.value],
       inactiveDays.value > 0 ? `最近 ${inactiveDays.value} 天没充提` : '不限活跃',
     ].join('　｜　')
@@ -123,9 +151,19 @@ async function runQuery() {
 }
 
 // 换日期：来源人数要重算，旧结果作废
+// 页面上的日期变了，这里跟着变；也可以单独改
 watch(
-  () => [props.startDate, props.endDate, props.siteId],
+  () => [props.startDate, props.endDate],
   () => {
+    regStart.value = props.startDate
+    regEnd.value = props.endDate
+  }
+)
+// 换日期 / 站点：来源人数要重算，旧结果作废
+watch(
+  () => [regStart.value, regEnd.value, props.siteId],
+  () => {
+    if (!isDate(regStart.value) || !isDate(regEnd.value) || regStart.value > regEnd.value) return
     result.value = null
     void loadOptions()
   },
@@ -219,9 +257,19 @@ function exportExcel() {
 
     <div class="sm-filters">
       <div class="sm-row">
+        <span class="sm-label">注册日期</span>
+        <input v-model="regStart" type="date" class="sm-input" />
+        <span class="sm-hint">~</span>
+        <input v-model="regEnd" type="date" class="sm-input" />
+        <button v-for="p in DATE_PRESETS" :key="p.label" class="sm-chip" @click="applyPreset(p.days)">{{ p.label }}</button>
+        <span v-if="dateInvalid" class="sm-hint sm-bad">开始日期不能晚于结束日期</span>
+        <span v-else class="sm-hint">默认跟页面上的日期，可单独改；改了来源人数会重新算</span>
+      </div>
+      <div class="sm-row">
         <span class="sm-label">注册来源</span>
         <input v-model="sourceKeyword" class="sm-input" placeholder="搜索来源" />
         <span class="sm-hint">{{ selected.length ? `已选 ${selected.length} 个` : '不选 = 全部来源' }}</span>
+        <button class="btn-mini" :disabled="!shownOptions.length" @click="selectAllShown">{{ sourceKeyword.trim() ? '全选搜到的' : '全选' }}</button>
         <button v-if="selected.length" class="btn-mini" @click="selected = []">清空</button>
       </div>
       <div v-if="optionsError" class="sm-error">{{ optionsError }}</div>
@@ -256,7 +304,7 @@ function exportExcel() {
         </button>
         <input v-model.number="inactiveDays" type="number" min="0" class="sm-input sm-days" title="自定义天数，0 = 不限" />
         <span class="sm-hint">= 最近 N 天没有成功充值也没有成功提现</span>
-        <button class="btn-mini sm-go" :disabled="loading" @click="runQuery">{{ loading ? '查询中...' : '🔍 查询' }}</button>
+        <button class="btn-mini sm-go" :disabled="loading || dateInvalid" @click="runQuery">{{ loading ? '查询中...' : '🔍 查询' }}</button>
       </div>
       <div class="sm-row">
         <span class="sm-label">盈余率</span>
@@ -351,6 +399,9 @@ function exportExcel() {
 .sm-hint {
   font-size: 11.5px;
   color: #64748b;
+}
+.sm-bad {
+  color: #dc2626;
 }
 .sm-input {
   height: 28px;
