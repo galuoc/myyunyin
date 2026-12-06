@@ -41,6 +41,8 @@ interface RecallRow {
   recentRechargeCount: number
   /** 最近一段时间每天的成功充值（UTC+7，日期:金额，逗号分隔；更旧的版本只有日期）；旧版本没有 */
   rechargeDates?: string
+  /** 同期每天的成功提现（日期:金额）；旧版本没有 */
+  withdrawDates?: string
 }
 
 type Basis = 'recharge' | 'net' | 'surplus' | 'days' | 'avgRecharge'
@@ -340,6 +342,14 @@ async function query() {
     ) {
       error.value = '查数据的程序还是旧版本，没有每天的充值金额，按充值总额百分比算出来都是 0。本机请完全退出程序再打开；连远程的请对方更新程序并重启'
     }
+    // 旧版本没有每天的提现：按日期算的充提差 / 盈余率会把提现当 0
+    else if (
+      res.data.rows.length > 0 &&
+      res.data.rows[0].withdrawDates === undefined &&
+      p.tiers.some((t) => (t.basis === 'net' || t.basis === 'surplus') && t.dayRules.some(isDatedRule))
+    ) {
+      error.value = '查数据的程序还是旧版本，没有每天的提现，按日期算的充提差 / 盈余率会把提现当成 0。本机请完全退出程序再打开；连远程的请对方更新程序并重启'
+    }
     // 旧版本不认识「按日历算」，天数还是满 24 小时算的
     else if (p.dayMode === 'calendar' && res.data.dayMode !== 'calendar') {
       error.value = '查数据的程序还是旧版本，不支持「按日历算」天数，现在显示的还是满 24 小时算的。本机请完全退出程序再打开；连远程的请对方更新程序并重启'
@@ -523,15 +533,26 @@ function rechargedBetween(r: RecallRow, start: string, end: string): boolean {
     return (!start || d >= start) && (!end || d <= end)
   })
 }
-/** 会员在 start~end（含首尾）的成功充值总额；更旧的版本没有金额返回 0 */
-function rechargeSumBetween(r: RecallRow, start: string, end: string): number {
-  if (!r.rechargeDates) return 0
+/** 「日期:金额,日期:金额」里 start~end（含首尾）的金额合计 */
+function sumBetween(list: string | undefined, start: string, end: string): number {
+  if (!list) return 0
   let sum = 0
-  for (const x of r.rechargeDates.split(',')) {
+  for (const x of list.split(',')) {
     const d = x.slice(0, 10)
     if ((!start || d >= start) && (!end || d <= end)) sum += Number(x.slice(11)) || 0
   }
   return sum
+}
+/** 会员在 start~end（含首尾）的成功充值总额；更旧的版本没有金额返回 0 */
+const rechargeSumBetween = (r: RecallRow, start: string, end: string) => sumBetween(r.rechargeDates, start, end)
+/** 填了日期的细分行（充值日期 / 首充日期）：档位的累计充值、累计提现、充提差、盈余率都只算这几天 */
+const isDatedRule = (d: DayRule) => (d.kind === 'date' || d.kind === 'firstDeposit') && (!!d.dateStart || !!d.dateEnd)
+function scopedRow<T extends RecallRow>(r: T, d: DayRule | null): T {
+  if (!d || !isDatedRule(d)) return r
+  const totalRecharge = Number(rechargeSumBetween(r, d.dateStart, d.dateEnd).toFixed(2))
+  const totalWithdraw = Number(sumBetween(r.withdrawDates, d.dateStart, d.dateEnd).toFixed(2))
+  const netDiff = Number((totalRecharge - totalWithdraw).toFixed(2))
+  return { ...r, totalRecharge, totalWithdraw, netDiff, surplusRate: totalRecharge > 0 ? netDiff / totalRecharge : 0 }
 }
 /** 会员的首充日期在 start~end（含首尾，空 = 不限） */
 function firstDepositBetween(r: RecallRow, start: string, end: string): boolean {
@@ -567,13 +588,17 @@ function resolveTier(r: RecallRow): Resolved | null {
   const days = userDays(r)
   for (let i = 0; i < plan.value.tiers.length; i++) {
     const t = plan.value.tiers[i]
-    const v = basisValue(r, t.basis)
-    if (Number.isNaN(v) || !inRange(v, t.min, t.max)) continue
+    const basisOk = (row: RecallRow) => {
+      const v = basisValue(row, t.basis)
+      return !Number.isNaN(v) && inRange(v, t.min, t.max)
+    }
     if (t.dayRules.length > 0) {
-      const j = t.dayRules.findIndex((d) => dayRuleHit(r, d, days) && dayRuleAmount(r, d) !== null)
+      // 有日期的细分行：累计充值 / 充提差按这一行的日期算，再看在不在档位范围里
+      const j = t.dayRules.findIndex((d) => dayRuleHit(r, d, days) && basisOk(scopedRow(r, d)) && dayRuleAmount(r, d) !== null)
       if (j < 0) continue
       return { tierIdx: i, dayIdx: j, amount: dayRuleAmount(r, t.dayRules[j]) }
     }
+    if (!basisOk(r)) continue
     const amount = amountRange(t.amountMin, t.amountMax)
     if (amount !== null || toNum(t.percent) !== null || toNum(t.floor) !== null) {
       return { tierIdx: i, dayIdx: -1, amount }
@@ -633,6 +658,8 @@ type MatchedRow = RecallRow & {
   amount: [number, number] | null
   /** 命中的是充值日期 / 首充日期行（按 %）时：算百分比的基数（那几天充值总额 / 首充金额），其他 = null */
   rangeSum: number | null
+  /** 命中有日期的细分行时，累计充值 / 累计提现 / 充提差 / 盈余率只算这段日期（如 12-04~12-04），否则空 */
+  scopeText: string
 }
 
 /** 命中档位后的全部会员（抽次数、抽金额前） */
@@ -641,7 +668,8 @@ const matchedRows = computed<MatchedRow[]>(() =>
     const res = resolveTier(r)
     const d = res && res.dayIdx >= 0 ? plan.value.tiers[res.tierIdx].dayRules[res.dayIdx] : null
     return {
-      ...r,
+      ...scopedRow(r, d),
+      scopeText: d && isDatedRule(d) ? `${d.dateStart.slice(5) || '不限'}~${d.dateEnd.slice(5) || '不限'}` : '',
       tierIdx: res?.tierIdx ?? -1,
       dayIdx: res?.dayIdx ?? -1,
       amount: res?.amount ?? null,
@@ -906,6 +934,8 @@ const tierText = (idx: number, dayIdx = -1, ruleId = '') => {
 }
 
 const fmtRate = (r: number) => `${(r * 100).toFixed(2)}%`
+const SCOPE_TH = '命中有日期的细分行（充值日期 / 首充日期）的会员只算那几天，斜体加虚线显示；其他是历史累计'
+const scopeTitle = (r: MatchedRow) => (r.scopeText ? `只算 ${r.scopeText} 这几天（命中的细分行的日期）` : '历史累计（会员列表）')
 /** 各阶占比，如 6.00% / 11.00% / 9.00% / 8.00% */
 const ratiosText = (list: number[] | null) => (list ? list.map(fmtRate).join(' / ') : '')
 const fmtDays = (d: number | null) => (d === null ? '-' : `${d} 天`)
@@ -1202,7 +1232,7 @@ function exportExcel() {
             <div class="form-section-title">
               细分条件
               <span class="text-muted text-xs">
-                （每行选按{{ daysLabel }}或按充值日期。天数：下限 ≤ 天数 ≤ 上限，两头都算，如 1~1 = 正好 1 天；充值日期：这几天（含首尾，UTC+7）有成功充值就算，如 12-01~12-02 充过的都送，只看最近 120 天<template v-if="mode === 'recharge'">；充值日期行送这几天充值总额的百分比，首充日期行（这几天含首尾首充的会员，看会员的首充时间）送首充金额的百分比；百分比填范围如 4~5 = 在 4%~5% 之间随机，只填一个就是固定，再按取整单位往下取整</template>。从上往下命中第一行，没命中任何一行的会员这一档不送）
+                （天数含两头；日期含首尾、UTC+7，只看近 120 天，上面的累计充值 / 充提差也只算这几天<template v-if="mode === 'recharge'">；% 可填范围随机，如 4~5</template>。从上往下命中第一行）
               </span>
             </div>
             <table class="data-table day-table">
@@ -1334,10 +1364,10 @@ function exportExcel() {
               <th>账号</th>
               <th>注册渠道</th>
               <th class="text-right">VIP</th>
-              <th class="text-right">累计充值</th>
-              <th class="text-right">累计提现</th>
-              <th class="text-right">充提差</th>
-              <th class="text-right">盈余率</th>
+              <th class="text-right" :title="SCOPE_TH">累计充值</th>
+              <th class="text-right" :title="SCOPE_TH">累计提现</th>
+              <th class="text-right" :title="SCOPE_TH">充提差</th>
+              <th class="text-right" :title="SCOPE_TH">盈余率</th>
               <th class="text-right">余额</th>
               <th class="text-right">近两天均充</th>
               <th>最后充值</th>
@@ -1371,12 +1401,12 @@ function exportExcel() {
                 <td>{{ r.account }}</td>
                 <td>{{ r.registerChannel || '-' }}</td>
                 <td class="text-right mono">{{ r.vipLevel }}</td>
-                <td class="text-right mono">{{ formatNumberWithCommas(r.totalRecharge) }}</td>
-                <td class="text-right mono">{{ formatNumberWithCommas(r.totalWithdraw) }}</td>
-                <td class="text-right mono" :class="r.netDiff >= 0 ? 'text-emerald' : 'text-red'">
+                <td class="text-right mono" :class="{ 'range-scoped': r.scopeText }" :title="scopeTitle(r)">{{ formatNumberWithCommas(r.totalRecharge) }}</td>
+                <td class="text-right mono" :class="{ 'range-scoped': r.scopeText }" :title="scopeTitle(r)">{{ formatNumberWithCommas(r.totalWithdraw) }}</td>
+                <td class="text-right mono" :class="[r.netDiff >= 0 ? 'text-emerald' : 'text-red', { 'range-scoped': r.scopeText }]" :title="scopeTitle(r)">
                   {{ formatNumberWithCommas(r.netDiff) }}
                 </td>
-                <td class="text-right mono">{{ fmtRate(r.surplusRate) }}</td>
+                <td class="text-right mono" :class="{ 'range-scoped': r.scopeText }" :title="scopeTitle(r)">{{ fmtRate(r.surplusRate) }}</td>
                 <td class="text-right mono">{{ formatNumberWithCommas(r.balance) }}</td>
                 <td
                   class="text-right mono"
@@ -1732,5 +1762,10 @@ function exportExcel() {
   position: sticky;
   top: 0;
   z-index: 1;
+}
+
+.range-scoped {
+  font-style: italic;
+  text-decoration: underline dotted #94a3b8;
 }
 </style>

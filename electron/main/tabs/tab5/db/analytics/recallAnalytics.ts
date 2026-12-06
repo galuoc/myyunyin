@@ -106,6 +106,17 @@ export class RecallAnalytics {
         )
         GROUP BY user_id
       ),
+      wd AS (
+        SELECT user_id, GROUP_CONCAT(d || ':' || amt) AS dates
+        FROM (
+          SELECT user_id, event_date AS d, ROUND(SUM(order_money), 2) AS amt
+          FROM withdraws
+          WHERE is_success = 1 AND event_date >= ?
+          GROUP BY user_id, event_date
+          ORDER BY user_id, d
+        )
+        GROUP BY user_id
+      ),
       lr AS (
         SELECT user_id,
                MAX(COALESCE(NULLIF(complete_ts, 0), create_ts)) AS ts,
@@ -138,12 +149,14 @@ export class RecallAnalytics {
           ra.amt AS recent_amt, ra.cnt AS recent_cnt,
           COALESCE(rr.amt, 0) AS range_amt, COALESCE(rr.cnt, 0) AS range_cnt,
           COALESCE(rd.dates, '') AS recharge_dates,
+          COALESCE(wd.dates, '') AS withdraw_dates,
           COALESCE(lr.ts, NULLIF(u.first_recharge_ts, 0)) AS last_recharge_ts
         FROM users u
         LEFT JOIN lr ON lr.user_id = u.user_id
         LEFT JOIN ra ON ra.user_id = u.user_id
         LEFT JOIN rr ON rr.user_id = u.user_id
         LEFT JOIN rd ON rd.user_id = u.user_id
+        LEFT JOIN wd ON wd.user_id = u.user_id
         WHERE u.is_test = 0 AND u.first_recharge_amount > 0
       )
       SELECT *,
@@ -154,7 +167,7 @@ export class RecallAnalytics {
       ORDER BY (total_recharge - total_withdraw) DESC
       LIMIT ${MAX_ROWS + 1}`
 
-    const raw: any[] = this.db.prepare(sql).all(...rangeParams, datesFrom, nowMs, nowMs, ...params)
+    const raw: any[] = this.db.prepare(sql).all(...rangeParams, datesFrom, datesFrom, nowMs, nowMs, ...params)
     const truncated = raw.length > MAX_ROWS
     const fmtTs = (ts: number | null) => {
       if (!ts) return ''
@@ -196,6 +209,8 @@ export class RecallAnalytics {
         rangeRechargeAmount: Number(Number(r.range_amt ?? 0).toFixed(2)),
         /** 最近 RECHARGE_DATES_DAYS 天每天的成功充值：日期:金额，逗号分隔、从早到晚 */
         rechargeDates: String(r.recharge_dates ?? ''),
+        /** 同期每天的成功提现：日期:金额（档位按时间段算充提差用） */
+        withdrawDates: String(r.withdraw_dates ?? ''),
       }
     })
     return {
