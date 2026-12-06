@@ -115,6 +115,11 @@ export interface RecallClaimRow {
   postRechargeCount?: number
   postRechargeAmount?: number
   firstRechargeHours?: number | null
+  /** 报表趋势用（旧版本数据端没有）：配送后每笔充值 / 超级加倍奖励 [时间戳, 金额]，配送后提现 */
+  postRecharges?: [number, number][]
+  superDoubleEvents?: [number, number][]
+  postWithdrawCount?: number
+  postWithdrawAmount?: number
 }
 
 /** 召回领取：配送记录对上数据来源库的优惠明细 / 充值 */

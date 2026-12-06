@@ -27,8 +27,13 @@ export interface RecallDistributeSettings {
 const pad = (n: number) => String(n).padStart(2, '0')
 export const dateText = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
 
-function defaults(): RecallDistributeSettings {
+/** 判断「送过」的默认时间范围：近 7 日（含今天） */
+export function last7DaysRange(): { rangeStart: string; rangeEnd: string } {
   const today = new Date()
+  return { rangeStart: dateText(new Date(today.getTime() - 6 * 86_400_000)), rangeEnd: dateText(today) }
+}
+
+function defaults(): RecallDistributeSettings {
   return {
     activityId: '246',
     playCodeMul: '3',
@@ -37,8 +42,7 @@ function defaults(): RecallDistributeSettings {
     backendRemark: '',
     includeNoRule: false,
     tag: '',
-    rangeStart: dateText(new Date(today.getTime() - 6 * 86_400_000)),
-    rangeEnd: dateText(today),
+    ...last7DaysRange(),
     onlyThisTag: true,
     repeatMode: 'skipSent',
     maxTimes: '1',

@@ -15,8 +15,13 @@ export interface ChartSeries {
   dashed?: boolean
 }
 
+/** 折线图的系列：值可以是 null（那天没有数据，线断开） */
+export interface LineSeries extends Omit<ChartSeries, 'values'> {
+  values: (number | null)[]
+}
+
 /** 系列颜色：有固定颜色用固定的，否则按位置取 */
-export const seriesColor = (s: ChartSeries, k: number) => s.color ?? SERIES_COLORS[k % SERIES_COLORS.length]
+export const seriesColor = (s: { color?: string }, k: number) => s.color ?? SERIES_COLORS[k % SERIES_COLORS.length]
 
 /** 容器宽度（随窗口变化） */
 export function useWidth() {

@@ -86,8 +86,10 @@ interface DayRule {
   daysMax: string
   amountMin: string
   amountMax: string
-  /** 按充值日期菜单的充值日期行：送这几天充值总额的百分之几（代替赠送金额范围） */
+  /** 按充值日期菜单的充值日期 / 首充日期行：送基数的百分之几（代替赠送金额范围），和 rechargePctMax 组成范围 */
   rechargePct: string
+  /** 百分比上限；只填一个就是固定百分比（旧方案没有这个字段） */
+  rechargePctMax?: string
 }
 interface SuperDoubleRule {
   id: number
@@ -138,7 +140,7 @@ const emptyTier = (): Tier => ({
   min: '', max: '', amountMin: '', amountMax: '', percent: '', cap: '', floor: '', randMin: '', randMax: '',
   ratioMin: '', ratioMax: '', timesMin: '', timesMax: '', dayRules: [], seed: newSeed(),
 })
-const emptyDayRule = (): DayRule => ({ kind: 'days', dateStart: '', dateEnd: '', daysMin: '', daysMax: '', amountMin: '', amountMax: '', rechargePct: '' })
+const emptyDayRule = (): DayRule => ({ kind: 'days', dateStart: '', dateEnd: '', daysMin: '', daysMax: '', amountMin: '', amountMax: '', rechargePct: '', rechargePctMax: '' })
 const defaultPlan = (): Plan => ({
   inactiveType: 'recharge',
   dayMode: 'hours',
@@ -334,7 +336,7 @@ async function query() {
       // 看数据本身：有充值日期的会员里没有一条带金额（日期:金额）才算旧版本
       !res.data.rows.some((r: RecallRow) => (r.rechargeDates ?? '').includes(':')) &&
       res.data.rows.some((r: RecallRow) => !!r.rechargeDates) &&
-      p.tiers.some((t) => t.dayRules.some((d) => d.kind === 'date' && toNum(d.rechargePct) !== null))
+      p.tiers.some((t) => t.dayRules.some((d) => d.kind === 'date' && amountRange(d.rechargePct, d.rechargePctMax ?? '') !== null))
     ) {
       error.value = '查数据的程序还是旧版本，没有每天的充值金额，按充值总额百分比算出来都是 0。本机请完全退出程序再打开；连远程的请对方更新程序并重启'
     }
@@ -541,15 +543,24 @@ function dayRuleHit(r: RecallRow, d: DayRule, days: number | null): boolean {
   if (d.kind === 'firstDeposit') return (!!d.dateStart || !!d.dateEnd) && firstDepositBetween(r, d.dateStart, d.dateEnd)
   return days !== null && inDayRange(days, d.daysMin, d.daysMax)
 }
-/** 按充值日期菜单的充值日期行：赠送金额 = 这几天充值总额 × 百分比，不按金额范围 */
-const usesRechargePct = (d: DayRule) => mode.value === 'recharge' && d.kind === 'date'
-/** 细分行的赠送金额：充值日期行按充值总额百分比算成固定金额，其他按金额范围；没填 = null */
+/** 按充值日期菜单的充值日期 / 首充日期行：赠送金额 = 基数 × 百分比，不按金额范围 */
+const usesRechargePct = (d: DayRule) => mode.value === 'recharge' && (d.kind === 'date' || d.kind === 'firstDeposit')
+/** 百分比的基数：充值日期行 = 这几天充值总额，首充日期行 = 首充金额 */
+function pctBase(r: RecallRow, d: DayRule): number {
+  return d.kind === 'firstDeposit' ? Number(r.firstRechargeAmount) || 0 : rechargeSumBetween(r, d.dateStart, d.dateEnd)
+}
+/** 细分行的赠送金额：充值日期 / 首充日期行按百分比算成固定金额，其他按金额范围；没填 = null */
 function dayRuleAmount(r: RecallRow, d: DayRule): [number, number] | null {
   if (!usesRechargePct(d)) return amountRange(d.amountMin, d.amountMax)
-  const pct = toNum(d.rechargePct)
-  if (pct === null) return null
-  const v = (rechargeSumBetween(r, d.dateStart, d.dateEnd) * Math.max(0, pct)) / 100
-  return [v, v]
+  const pct = amountRange(d.rechargePct, d.rechargePctMax ?? '')
+  if (!pct) return null
+  const base = pctBase(r, d)
+  return [(base * pct[0]) / 100, (base * pct[1]) / 100]
+}
+function pctRangeText(d: DayRule): string {
+  const r = amountRange(d.rechargePct, d.rechargePctMax ?? '')
+  if (!r) return ''
+  return r[0] === r[1] ? `${r[0]}%` : `${r[0]}~${r[1]}%`
 }
 
 function resolveTier(r: RecallRow): Resolved | null {
@@ -620,7 +631,7 @@ type MatchedRow = RecallRow & {
   tierIdx: number
   dayIdx: number
   amount: [number, number] | null
-  /** 命中的是充值日期行（按充值总额 %）时：那几天的充值总额，其他 = null */
+  /** 命中的是充值日期 / 首充日期行（按 %）时：算百分比的基数（那几天充值总额 / 首充金额），其他 = null */
   rangeSum: number | null
 }
 
@@ -634,7 +645,7 @@ const matchedRows = computed<MatchedRow[]>(() =>
       tierIdx: res?.tierIdx ?? -1,
       dayIdx: res?.dayIdx ?? -1,
       amount: res?.amount ?? null,
-      rangeSum: d && usesRechargePct(d) ? Number(rechargeSumBetween(r, d.dateStart, d.dateEnd).toFixed(2)) : null,
+      rangeSum: d && usesRechargePct(d) ? Number(pctBase(r, d).toFixed(2)) : null,
     }
   })
 )
@@ -829,7 +840,7 @@ function saveTier() {
   const t: Tier = JSON.parse(JSON.stringify(draft.value))
   t.dayRules = t.dayRules.filter((d) =>
     d.kind === 'date' || d.kind === 'firstDeposit'
-      ? d.dateStart || d.dateEnd || d.amountMin || d.amountMax || d.rechargePct
+      ? d.dateStart || d.dateEnd || d.amountMin || d.amountMax || d.rechargePct || d.rechargePctMax
       : d.daysMin || d.daysMax || d.amountMin || d.amountMax
   )
   // 保存后这一档的会员赠送次数重新抽
@@ -865,7 +876,7 @@ const amountRangeText = (min: string, max: string) => {
   return r[0] === r[1] ? formatNumberWithCommas(r[0]) : `${formatNumberWithCommas(r[0])} ~ ${formatNumberWithCommas(r[1])}`
 }
 const dayRuleAmountText = (d: DayRule) =>
-  usesRechargePct(d) ? (toNum(d.rechargePct) !== null ? `充值总额 × ${toNum(d.rechargePct)}%` : '-') : amountRangeText(d.amountMin, d.amountMax)
+  usesRechargePct(d) ? (pctRangeText(d) ? `${d.kind === 'firstDeposit' ? '首充金额' : '充值总额'} × ${pctRangeText(d)}` : '-') : amountRangeText(d.amountMin, d.amountMax)
 const ratioRangeText = (t: Tier) => {
   const a = toNum(t.ratioMin)
   const b = toNum(t.ratioMax)
@@ -910,7 +921,7 @@ function exportExcel() {
   const withRange = mode.value === 'recharge'
   const headers = [
     '会员ID', '账号', '注册渠道', 'VIP', '注册时间', '首充时间', '首充金额', '累计充值', '累计提现', '充提差', '盈余率',
-    '余额', '充值笔数', '近两天平均充值', '最后充值时间', '未充值天数', '最后登录时间', '未登录天数', '命中档位', '档次ID', '档次名称', '档次占比', '第几次', ...(withRange ? ['区间充值'] : []), '赠送金额',
+    '余额', '充值笔数', '近两天平均充值', '最后充值时间', '未充值天数', '最后登录时间', '未登录天数', '命中档位', '档次ID', '档次名称', '档次占比', '第几次', ...(withRange ? ['区间充值 / 首充'] : []), '赠送金额',
   ]
   const title: ExcelCellItem[] = [
     {
@@ -1191,14 +1202,14 @@ function exportExcel() {
             <div class="form-section-title">
               细分条件
               <span class="text-muted text-xs">
-                （每行选按{{ daysLabel }}或按充值日期。天数：下限 ≤ 天数 ≤ 上限，两头都算，如 1~1 = 正好 1 天；充值日期：这几天（含首尾，UTC+7）有成功充值就算，如 12-01~12-02 充过的都送，只看最近 120 天<template v-if="mode === 'recharge'">；充值日期行送这几天充值总额的百分比，如填 1 = 送 1%，再按取整单位往下取整；首充日期：这几天（含首尾）首充的会员（看会员的首充时间），按赠送金额范围送</template>。从上往下命中第一行，没命中任何一行的会员这一档不送）
+                （每行选按{{ daysLabel }}或按充值日期。天数：下限 ≤ 天数 ≤ 上限，两头都算，如 1~1 = 正好 1 天；充值日期：这几天（含首尾，UTC+7）有成功充值就算，如 12-01~12-02 充过的都送，只看最近 120 天<template v-if="mode === 'recharge'">；充值日期行送这几天充值总额的百分比，首充日期行（这几天含首尾首充的会员，看会员的首充时间）送首充金额的百分比；百分比填范围如 4~5 = 在 4%~5% 之间随机，只填一个就是固定，再按取整单位往下取整</template>。从上往下命中第一行，没命中任何一行的会员这一档不送）
               </span>
             </div>
             <table class="data-table day-table">
               <thead>
                 <tr>
                   <th>条件</th>
-                  <th>{{ mode === 'recharge' ? '赠送金额（充值日期行按充值总额 %）' : '赠送金额范围' }}</th>
+                  <th>{{ mode === 'recharge' ? '赠送金额（充值日期行按充值总额 %，首充日期行按首充金额 %）' : '赠送金额范围' }}</th>
                   <th></th>
                 </tr>
               </thead>
@@ -1223,8 +1234,10 @@ function exportExcel() {
                     </template>
                   </td>
                   <td v-if="usesRechargePct(d)" class="times-cell">
-                    <span class="cond-unit">这几天充值总额 ×</span>
-                    <input v-model="d.rechargePct" class="num-input short" placeholder="如 1" />
+                    <span class="cond-unit">{{ d.kind === 'firstDeposit' ? '首充金额' : '这几天充值总额' }} ×</span>
+                    <input v-model="d.rechargePct" class="num-input short" placeholder="最少" />
+                    <span class="cond-sep">~</span>
+                    <input v-model="d.rechargePctMax" class="num-input short" placeholder="最多" />
                     <span class="cond-unit">%</span>
                   </td>
                   <td v-else class="times-cell">
@@ -1336,7 +1349,7 @@ function exportExcel() {
               <th>档次ID</th>
               <th>档次名称</th>
               <th class="text-right">档次占比</th>
-              <th v-if="mode === 'recharge'" class="text-right" title="命中的充值日期行那几天的成功充值总额，赠送金额按它的百分比算">区间充值</th>
+              <th v-if="mode === 'recharge'" class="text-right" title="命中充值日期行 = 那几天的成功充值总额；命中首充日期行 = 首充金额。赠送金额按它的百分比算">区间充值 / 首充</th>
               <th class="text-right">赠送金额</th>
               <th class="text-right" :title="sentHeadTitle">已送</th>
             </tr>

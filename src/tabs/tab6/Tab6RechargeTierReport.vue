@@ -152,6 +152,22 @@ function heatStyle(p: number | null) {
   return { background: HEAT[idx], color: idx >= 4 ? '#ffffff' : '#0f172a' }
 }
 const pctText = (p: number | null) => (p === null ? '' : `${(p * 100).toFixed(1)}%`)
+/** 留存折线：横轴日期，D+1 ~ D+7 各一条线，跟着上面的分类和占比 / 人数切换；还没到的天断开。
+ *  隔天流失回流的 D+1 按定义都是 0，不画 */
+const retentionCategories = computed(() => retentionRows.value.map((r) => shortDate(r.date)))
+const retentionSeries = computed(() =>
+  Array.from({ length: 7 }, (_, k) => ({
+    name: `D+${k + 1}`,
+    color: SERIES_COLORS[k % SERIES_COLORS.length],
+    values: retentionRows.value.map((r) => {
+      const n = r.days[k]
+      if (n === null || n === undefined) return null
+      return showPct.value ? ratio(n, r.base) : n
+    }),
+  })).filter((_, k) => !(retentionTab.value === 'lostBack' && k === 0))
+)
+const fmtRetention = (v: number) => (showPct.value ? pctText(v) : `${formatNumberWithCommas(v)} 人`)
+const axisRetention = (v: number) => (showPct.value ? `${Number((v * 100).toFixed(1))}%` : formatNumberWithCommas(v))
 function cellText(n: number | null, base: number) {
   if (n === null) return '-'
   return showPct.value ? pctText(ratio(n, base)) : formatNumberWithCommas(n)
@@ -304,6 +320,17 @@ function exportExcel() {
         </button>
       </div>
       <div class="ret-desc">{{ retentionMeta.desc }}</div>
+      <div v-if="retentionRows.length > 0" class="chart-block">
+        <div class="chart-title">{{ retentionMeta.label.slice(2).trim() }} · D+1 ~ D+7 每日{{ showPct ? '留存率' : '再充值人数' }}</div>
+        <div class="chart-sub">横轴是基准日期，每条线是这批人第 N 天的{{ showPct ? '再充值占比' : '再充值人数' }}；还没到的天不画<template v-if="retentionTab === 'lostBack'">；D+1 按定义都是 0，不画</template>。</div>
+        <GiftLineChart
+          :categories="retentionCategories"
+          :series="retentionSeries"
+          :format="fmtRetention"
+          :axis-format="axisRetention"
+          :height="300"
+        />
+      </div>
       <div class="table-wrap">
         <table class="data-table ret-table">
           <thead>

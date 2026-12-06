@@ -63,6 +63,13 @@ export interface RecallClaimRow {
   postRechargeAmount: number
   /** 配送后第一笔成功充值离配送几小时；窗口内没充值 = null */
   firstRechargeHours: number | null
+  /** 配送后 windowDays 天内的每笔成功充值 [时间戳, 金额]，报表按自然日 / 配送后第几天画趋势 */
+  postRecharges: [number, number][]
+  /** 配送后 windowDays 天内的成功提现 */
+  postWithdrawCount: number
+  postWithdrawAmount: number
+  /** 归到这次配送的每笔超级加倍奖励 [时间戳, 金额] */
+  superDoubleEvents: [number, number][]
 }
 
 /** 后台时间是 UTC+7 */
@@ -285,6 +292,10 @@ export class RecallDistributionRepository {
         postRechargeCount: 0,
         postRechargeAmount: 0,
         firstRechargeHours: null,
+        postRecharges: [],
+        postWithdrawCount: 0,
+        postWithdrawAmount: 0,
+        superDoubleEvents: [],
       })
     }
 
@@ -346,6 +357,7 @@ export class RecallDistributionRepository {
       if (!hit) continue
       hit.row.superDoubleCount++
       hit.row.superDoubleAmount += prize
+      hit.row.superDoubleEvents.push([Number(rw.event_ts) || parseBackendTime(rwTime), prize])
     }
 
     // 配送后的成功充值
@@ -371,6 +383,7 @@ export class RecallDistributionRepository {
         } else if (ts >= dts && ts <= dts + windowMs) {
           row.postRechargeCount++
           row.postRechargeAmount += money
+          row.postRecharges.push([ts, money])
           const h = (ts - dts) / 3_600_000
           if (row.firstRechargeHours === null || h < row.firstRechargeHours) row.firstRechargeHours = Number(h.toFixed(2))
         }
@@ -383,12 +396,35 @@ export class RecallDistributionRepository {
       row.rechargeAmount += Number(rc.actual_money) || 0
     }
 
+    // 配送后 windowDays 天内的成功提现（看送了之后是不是充一点就提走）
+    const withdraws: any[] = this.db
+      .prepare(
+        `SELECT user_account, actual_money, order_money, COALESCE(NULLIF(complete_ts, 0), create_ts) AS ts
+         FROM withdraws
+         WHERE is_success = 1 AND COALESCE(NULLIF(complete_ts, 0), create_ts) >= ?`
+      )
+      .all(minTs)
+    for (const w of withdraws) {
+      const acc = String(w.user_account)
+      if (!accounts.has(acc)) continue
+      const ts = Number(w.ts)
+      const money = Number(w.order_money) || Number(w.actual_money) || 0
+      for (const d of byAccount.get(acc) || []) {
+        const dts = Number(d.distribute_ts)
+        if (ts < dts || ts > dts + windowMs) continue
+        const row = result.get(Number(d.id))!
+        row.postWithdrawCount++
+        row.postWithdrawAmount += money
+      }
+    }
+
     const rows = dists.map((d) => {
       const r = result.get(Number(d.id))!
       r.superDoubleAmount = Number(r.superDoubleAmount.toFixed(2))
       r.rechargeAmount = Number(r.rechargeAmount.toFixed(2))
       r.preRechargeAmount = Number(r.preRechargeAmount.toFixed(2))
       r.postRechargeAmount = Number(r.postRechargeAmount.toFixed(2))
+      r.postWithdrawAmount = Number(r.postWithdrawAmount.toFixed(2))
       return r
     })
     return { rows, rewardsLatest }

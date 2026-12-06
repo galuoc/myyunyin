@@ -2,7 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { formatNumberWithCommas } from '../tab3/utils/formatters'
 import { useVirtualRows } from '../../composables/useVirtualRows'
-import { useRecallDistributeSettings } from './recallDistributeSettings'
+import { last7DaysRange, useRecallDistributeSettings } from './recallDistributeSettings'
 import { saveRecallRecords } from './recallRecords'
 
 /**
@@ -137,6 +137,8 @@ watch(
     if (!busy.value) void props.reloadStats()
   }
 )
+// 每次打开弹窗「送过」的时间范围都重置成近 7 日（放在上面的 watch 之后，范围变了会重新读配送记录）
+Object.assign(settings.value, last7DaysRange())
 
 const pendingBatches = computed(() => batches.value.filter((b) => b.status === 'pending'))
 const totalPeople = computed(() => pendingBatches.value.reduce((s, b) => s + b.users.length, 0))
