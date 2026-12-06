@@ -82,7 +82,7 @@ export class ChannelAnalytics {
   /**
    * 按注册来源查会员名单：注册日期在范围内、来源在 sources 里（不选 = 全部）
    * - 会员ID 重复只留第一次出现的（按注册时间最早）
-   * - 活跃按成功充值 / 提现算：inactiveDays > 0 时只留最近 N 天没充提的（从没充提的也算没活跃）
+   * - 活跃按成功充值 / 提现算（活跃天数 = 有充提的日期数）：inactiveDays > 0 时只留最近 N 天没充提的（从没充提的也算没活跃）
    * - deposit：all 全部 / yes 首充过的 / no 没充过值的
    * - 另返回范围内各来源人数，给多选用
    */
@@ -120,6 +120,21 @@ export class ChannelAnalytics {
       )
       .all(startDate, endDate, ...sources)
 
+    // 活跃天数 = 有成功充值或成功提现的日期数（UTC+7 自然日）
+    const activeDayMap = new Map<string, number>()
+    if (rows.length) {
+      for (const r of this.db
+        .prepare(
+          `SELECT user_id, COUNT(DISTINCT d) AS n FROM (
+             SELECT user_id, event_date AS d FROM recharges WHERE is_success = 1 AND user_id <> ''
+             UNION ALL
+             SELECT user_id, event_date AS d FROM withdraws WHERE is_success = 1 AND user_id <> ''
+           ) GROUP BY user_id`
+        )
+        .all() as any[])
+        activeDayMap.set(String(r.user_id), Number(r.n) || 0)
+    }
+
     const seen = new Set<string>()
     let duplicates = 0
     const members: any[] = []
@@ -155,6 +170,7 @@ export class ChannelAnalytics {
         lastWithdrawTs: lastWithdraw,
         lastActiveTs: lastActive,
         /** 距今几天没充提；从没充提为 null */
+        activeDays: activeDayMap.get(String(r.user_id)) ?? 0,
         inactiveDays: lastActive ? Math.floor((nowMs - lastActive) / 86400000) : null,
       })
     }

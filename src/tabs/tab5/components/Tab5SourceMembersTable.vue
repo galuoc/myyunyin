@@ -25,6 +25,10 @@ interface SourceMember {
   lastWithdrawTs: number
   lastActiveTs: number
   inactiveDays: number | null
+  rechargeCount: number
+  withdrawCount: number
+  /** 有成功充值或提现的天数；数据端旧版本没有 */
+  activeDays?: number
 }
 interface SourceMembersResult {
   sourceOptions: { source: string; count: number }[]
@@ -181,6 +185,9 @@ const COLUMNS: { label: string; width: number; right?: boolean; value: (m: Sourc
   { label: '累计提现', right: true, width: 14, value: (m) => m.totalWithdraw },
   { label: '充提差', right: true, width: 14, value: (m) => m.netDiff },
   { label: '盈余率', right: true, width: 10, value: (m) => rateText(surplusRate(m)) },
+  { label: '充值次数', right: true, width: 10, value: (m) => m.rechargeCount },
+  { label: '提现次数', right: true, width: 10, value: (m) => m.withdrawCount },
+  { label: '活跃天数', right: true, width: 10, value: (m) => m.activeDays ?? '-' },
   { label: '最后充值', width: 18, value: (m) => tsText(m.lastRechargeTs) },
   { label: '最后提现', width: 18, value: (m) => tsText(m.lastWithdrawTs) },
   { label: '没活跃', right: true, width: 10, value: (m) => inactiveText(m) },
@@ -297,6 +304,9 @@ function exportExcel() {
               <td class="text-right mono highlight-amber">{{ formatNumberWithCommas(m.totalWithdraw) }}</td>
               <td class="text-right mono font-bold" :class="m.netDiff >= 0 ? 'text-emerald' : 'text-red'">{{ formatNumberWithCommas(m.netDiff) }}</td>
               <td class="text-right mono">{{ rateText(surplusRate(m)) }}</td>
+              <td class="text-right mono">{{ formatNumberWithCommas(m.rechargeCount) }}</td>
+              <td class="text-right mono">{{ formatNumberWithCommas(m.withdrawCount) }}</td>
+              <td class="text-right mono" title="有成功充值或提现的天数">{{ m.activeDays ?? '-' }}</td>
               <td class="mono">{{ tsText(m.lastRechargeTs) || '-' }}</td>
               <td class="mono">{{ tsText(m.lastWithdrawTs) || '-' }}</td>
               <td class="text-right mono" :class="{ 'text-muted': m.inactiveDays === null }">{{ inactiveText(m) }}</td>
