@@ -314,7 +314,7 @@ export class Tab5Controller {
   private dailyOpLastSyncDate = ''
   private dailyOpLastSyncText = '尚未同步'
   private isSyncingDailyOp = false
-  private statusText = '待启动（点击「启动定时拉取」每 1 分钟自动同步）'
+  private statusText = `待启动（点击「启动定时拉取」每 ${TAB5_SYNC_INTERVAL_MS / 60_000} 分钟自动同步）`
   private lastSyncTimeText = '尚未同步'
   private logs: Tab5SyncLogItem[] = []
   private activeSourceStatus = new Map<Tab5SyncSource, string>()
@@ -769,9 +769,9 @@ export class Tab5Controller {
 
     if (this.isAutoSyncEnabled) {
       this.shouldStopCurrentCycle = false
-      this.statusText = '定时拉取已启动（每 1 分钟同步一次），正在发起首轮拉取...'
+      this.statusText = `定时拉取已启动（每 ${TAB5_SYNC_INTERVAL_MS / 60_000} 分钟同步一次），正在发起首轮拉取...`
       this.nextSyncAt = Date.now() + TAB5_SYNC_INTERVAL_MS
-      this.pushLog(true, '已启动每 1 分钟定时同步（保留近 3 个月数据）')
+      this.pushLog(true, `已启动每 ${TAB5_SYNC_INTERVAL_MS / 60_000} 分钟定时同步（保留近 3 个月数据）`)
       this.broadcastState()
 
       void this.runSyncCycle('auto_start')
@@ -1587,8 +1587,14 @@ export class Tab5Controller {
     extraTaskType?: number | '',
     extraIsGet?: number | '',
     sortByGetTimeDesc = false,
-    rewardTimeType: 1 | 2 = 1
+    /**
+     * 时间口径。优惠明细 timeType：1 创建时间（默认）/ 2 领取时间；
+     * 充值、提现 timeSearchType：1 下单时间 / 2 完成时间（默认）
+     */
+    timeType?: 1 | 2
   ): Promise<{ total: number; rows: any[] }> {
+    const rewardTimeType = timeType ?? 1
+    const orderTimeSearchType = String(timeType ?? 2)
     const step = offsetStep && offsetStep > 0 ? offsetStep : pageSize
     const offset = (pageNumber - 1) * step
 
@@ -1636,7 +1642,7 @@ export class Tab5Controller {
             orderStatus: '',
             startTime: rangeStartText(startDate),
             endTime: rangeEndText(endDate),
-            timeSearchType: '2',
+            timeSearchType: orderTimeSearchType,
             tripartiteId: null,
             orderIndex: '',
             rechargeOrderMoney: '',
@@ -1659,7 +1665,7 @@ export class Tab5Controller {
           rangeStartText(startDate)
         )}&endTime=${encodeURIComponent(
           rangeEndText(endDate)
-        )}&timeSearchType=2&tripartiteId=&financeAuditWithdrawType=&withdrawOrderMoney=&testTierFilter=2&pageNumber=${pageNumber}&pageSize=${pageSize}&_=${Date.now()}`
+        )}&timeSearchType=${orderTimeSearchType}&tripartiteId=&financeAuditWithdrawType=&withdrawOrderMoney=&testTierFilter=2&pageNumber=${pageNumber}&pageSize=${pageSize}&_=${Date.now()}`
         const resp = await this.requestTab1Json({
           pathnameAndSearch: qs,
           method: 'GET',
@@ -3003,16 +3009,37 @@ export class Tab5Controller {
 
     // 已完成回溯：增量追平——当前页最后 20 条有本地没有的记录才翻下一页，都已入库即停止
     // （未完成订单的状态变化由 recheckStalePendingOrders 单独复查）
-    let tailNew = page1TailNew
-    let catchupPage = 2
-    while (tailNew && catchupPage <= totalPages && !this.shouldStopCurrentCycle) {
-      this.updateSourceStatus(source, `[${label}] 增量追平第${catchupPage}页`)
-      const pageRes = await this.fetchSourcePage(source, catchupPage, pageSize, startDate, endDate)
-      if (pageRes.rows.length === 0) break
-      tailNew = this.tailHasNewRows(source, pageRes.rows)
-      this.mapAndUpsert(source, pageRes.rows)
-      catchupPage++
+    const catchup = async (timeType: 1 | 2 | undefined, firstTailNew: boolean, pages: number, tag: string) => {
+      let tailNew = firstTailNew
+      let page = 2
+      while (tailNew && page <= pages && !this.shouldStopCurrentCycle) {
+        this.updateSourceStatus(source, `[${label}] ${tag}增量追平第${page}页`)
+        const pageRes = await this.fetchSourcePage(
+          source, page, pageSize, startDate, endDate, undefined, undefined, undefined, false, timeType
+        )
+        if (pageRes.rows.length === 0) break
+        tailNew = this.tailHasNewRows(source, pageRes.rows)
+        this.mapAndUpsert(source, pageRes.rows)
+        page++
+      }
+      return page - 1
     }
+    // 充值 / 提现：上面第 1 页是按完成时间（timeSearchType=2）查的，列表却按订单号倒序排，
+    // 下单后过很久才出结果的单（如 30 分钟才超时）出现时已被压到第 2、3 页，只看第 1 页会漏。
+    // 所以再按下单时间（timeSearchType=1）查一遍：新下的单（含支付中）一定排在最前面
+    const pagesByComplete = await catchup(undefined, page1TailNew, totalPages, '')
+    let pagesByCreate = 0
+    if ((source === 'recharges' || source === 'withdraws') && !this.shouldStopCurrentCycle) {
+      this.updateSourceStatus(source, `[${label}] 按下单时间第1页增量`)
+      const createP1 = await this.fetchSourcePage(
+        source, 1, pageSize, startDate, endDate, undefined, undefined, undefined, false, 1
+      )
+      const createTailNew = this.tailHasNewRows(source, createP1.rows)
+      this.mapAndUpsert(source, createP1.rows)
+      const createPages = Math.max(1, Math.ceil(createP1.total / actualStep))
+      pagesByCreate = await catchup(1, createTailNew, createPages, '按下单时间')
+    }
+    const catchupPage = Math.max(pagesByComplete, pagesByCreate) + 1
 
     const afterCount = this.db.maintenance.getCounts()[source]
     this.db.syncState.update(source, {
@@ -3225,6 +3252,8 @@ export class Tab5Controller {
 
     const summaryParts: string[] = new Array(TAB5_SYNC_SOURCES.length).fill('')
     let hasError = false
+    const cycleStartedAt = Date.now()
+    const secs = (ms: number) => `${(ms / 1000).toFixed(1)}s`
     this.activeSourceStatus.clear()
 
     try {
@@ -3237,6 +3266,7 @@ export class Tab5Controller {
           if (idx >= TAB5_SYNC_SOURCES.length) break
           const cfg = TAB5_SYNC_SOURCES[idx]
           this.updateSourceStatus(cfg.source, `[${cfg.label}] 启动中...`)
+          const sourceStartedAt = Date.now()
           try {
             const res = await this.syncSingleSource(
               cfg.source,
@@ -3246,7 +3276,7 @@ export class Tab5Controller {
               endDate
             )
             summaryParts[idx] =
-              `${cfg.label} 新增+${res.netAdded}/共${res.localTotal}(${res.progressText})`
+              `${cfg.label} 新增+${res.netAdded}/共${res.localTotal}(${res.progressText}, ${secs(Date.now() - sourceStartedAt)})`
           } catch (err: any) {
             hasError = true
             const msg = err?.message || '请求失败'
@@ -3254,7 +3284,7 @@ export class Tab5Controller {
               lastSyncAt: Date.now(),
               lastError: msg,
             })
-            summaryParts[idx] = `${cfg.label}:失败(${msg})`
+            summaryParts[idx] = `${cfg.label}:失败(${msg}, ${secs(Date.now() - sourceStartedAt)})`
           } finally {
             this.updateSourceStatus(cfg.source, '')
           }
@@ -3262,6 +3292,7 @@ export class Tab5Controller {
       }
 
       await Promise.all(Array.from({ length: workerCount }, () => runWorker()))
+      const incrementalMs = Date.now() - cycleStartedAt
 
       // 复查超过 60 分钟仍为「支付中」的充值与提现单，按订单号查最新状态并同步更新会员数据
       let recheckNote = ''
@@ -3293,14 +3324,14 @@ export class Tab5Controller {
 
       this.lastSyncTimeText = formatNowTimeText()
       const validParts = summaryParts.filter(Boolean)
-      const summary = `[${triggerLabel}·并发${workerCount}] ${validParts.join(' | ')}${recheckNote}${flowNote}${pruneNote}${channelNote}`
+      const summary = `[${triggerLabel}·并发${workerCount}] ${validParts.join(' | ')}${recheckNote}${flowNote}${pruneNote}${channelNote} · 耗时 ${secs(Date.now() - cycleStartedAt)}(各表增量 ${secs(incrementalMs)})`
       this.statusText = this.isAutoSyncEnabled
-        ? `${summary}（1 分钟后继续）`
+        ? `${summary}（${TAB5_SYNC_INTERVAL_MS / 60_000} 分钟后继续）`
         : `${summary}（定时已停止）`
       this.pushLog(!hasError, summary)
     } catch (err: any) {
       const msg = err?.message || '同步异常'
-      this.statusText = `[${triggerLabel}] 异常: ${msg}`
+      this.statusText = `[${triggerLabel}] 异常: ${msg} · 耗时 ${secs(Date.now() - cycleStartedAt)}`
       this.pushLog(false, this.statusText)
     } finally {
       this.isSyncing = false

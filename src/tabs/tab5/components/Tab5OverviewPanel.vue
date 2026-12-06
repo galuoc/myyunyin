@@ -384,7 +384,7 @@ const rebateSummary = computed(() => {
       <div class="sync-modal-body">
         <div class="panel-card">
           <div class="panel-header">
-            <span>🔄 6 张核心表同步进度（从最后一页往前拉取，完成后每分钟增量同步；渠道统计按天同步）</span>
+            <span>🔄 6 张核心表同步进度（从最后一页往前拉取，完成后每 3 分钟增量同步；渠道统计按天同步）</span>
             <span class="mono panel-note">{{ warehouseState.dbPath }}</span>
           </div>
           <div class="table-wrap">
