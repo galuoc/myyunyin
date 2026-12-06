@@ -1,0 +1,379 @@
+<script setup lang="ts">
+/**
+ * 按注册来源查会员名单（放在「会员注册来源转化」下面）
+ * - 注册日期跟页面上的日期范围；注册来源可多选，不选 = 全部来源
+ * - 会员ID 重复只认第一个（注册最早的），后面的不要
+ * - 活跃按成功充值 / 提现算，可筛最近 N 天没充提的（从没充提的也算没活跃）
+ */
+import { computed, ref, watch } from 'vue'
+import { formatNumberWithCommas } from '../../tab3/utils/formatters'
+import { buildWorksheetXml, getExcelColName, triggerMultiSheetXlsxDownload, type ExcelCellItem } from '../../tab3/utils/excelExport'
+import { useVirtualRows } from '../../../composables/useVirtualRows'
+
+interface SourceMember {
+  userId: string
+  account: string
+  source: string
+  registerChannel: string
+  registerTime: string
+  firstRechargeTime: string
+  firstRechargeAmount: number
+  totalRecharge: number
+  totalWithdraw: number
+  netDiff: number
+  lastRechargeTs: number
+  lastWithdrawTs: number
+  lastActiveTs: number
+  inactiveDays: number | null
+}
+interface SourceMembersResult {
+  sourceOptions: { source: string; count: number }[]
+  members: SourceMember[]
+  duplicates: number
+  total: number
+}
+
+const props = defineProps<{
+  startDate: string
+  endDate: string
+  siteId?: string
+  /** 查数据：Tab5 本机 / Tab6 远程各自传进来 */
+  query: (input: { menu: 'sourceMembers'; startDate: string; endDate: string; filters: Record<string, any> }) => Promise<any>
+}>()
+
+const options = ref<{ source: string; count: number }[]>([])
+const optionsError = ref('')
+const selected = ref<string[]>([])
+const sourceKeyword = ref('')
+const deposit = ref<'all' | 'yes' | 'no'>('yes')
+const INACTIVE_PRESETS = [0, 3, 7, 15, 30, 60]
+const inactiveDays = ref(7)
+
+const loading = ref(false)
+const error = ref('')
+const result = ref<SourceMembersResult | null>(null)
+/** 结果对应的查询条件（显示在表头，避免改了筛选没点查询看错） */
+const resultDesc = ref('')
+
+const shownOptions = computed(() => {
+  const kw = sourceKeyword.value.trim().toLowerCase()
+  return kw ? options.value.filter((o) => o.source.toLowerCase().includes(kw)) : options.value
+})
+function toggleSource(s: string) {
+  selected.value = selected.value.includes(s) ? selected.value.filter((x) => x !== s) : [...selected.value, s]
+}
+
+async function loadOptions() {
+  optionsError.value = ''
+  try {
+    const res = await props.query({ menu: 'sourceMembers', startDate: props.startDate, endDate: props.endDate, filters: { optionsOnly: true } })
+    if (!res?.ok) {
+      optionsError.value = res?.error || '查询失败'
+      return
+    }
+    if (!Array.isArray(res.data?.sourceOptions)) {
+      optionsError.value = '数据端版本太旧，没有这个查询，请先更新数据端'
+      return
+    }
+    options.value = res.data.sourceOptions
+  } catch (e: any) {
+    optionsError.value = String(e?.message || e)
+  }
+}
+
+async function runQuery() {
+  loading.value = true
+  error.value = ''
+  try {
+    const filters = { sources: [...selected.value], deposit: deposit.value, inactiveDays: inactiveDays.value }
+    const res = await props.query({ menu: 'sourceMembers', startDate: props.startDate, endDate: props.endDate, filters })
+    if (!res?.ok) {
+      error.value = res?.error || '查询失败'
+      return
+    }
+    if (!Array.isArray(res.data?.members)) {
+      error.value = '数据端版本太旧，没有这个查询，请先更新数据端'
+      return
+    }
+    result.value = res.data
+    scrollToTop()
+    resultDesc.value = [
+      `注册 ${props.startDate} ~ ${props.endDate}`,
+      selected.value.length ? `来源：${selected.value.join('、')}` : '全部来源',
+      { all: '充没充值都要', yes: '只看首充过的', no: '只看没充过值的' }[deposit.value],
+      inactiveDays.value > 0 ? `最近 ${inactiveDays.value} 天没充提` : '不限活跃',
+    ].join('　｜　')
+  } catch (e: any) {
+    error.value = String(e?.message || e)
+  } finally {
+    loading.value = false
+  }
+}
+
+// 换日期：来源人数要重算，旧结果作废
+watch(
+  () => [props.startDate, props.endDate, props.siteId],
+  () => {
+    result.value = null
+    void loadOptions()
+  },
+  { immediate: true }
+)
+
+const members = computed(() => result.value?.members ?? [])
+const ROW_HEIGHT = 32
+const { containerRef, onScroll, visibleRows, padTop, padBottom, scrollToTop } = useVirtualRows(members, ROW_HEIGHT)
+
+const summary = computed(() => {
+  const list = members.value
+  return {
+    count: list.length,
+    never: list.filter((m) => !m.lastActiveTs).length,
+    recharge: list.reduce((s, m) => s + m.totalRecharge, 0),
+    withdraw: list.reduce((s, m) => s + m.totalWithdraw, 0),
+  }
+})
+
+/** 时间戳按 UTC+7 显示 */
+function tsText(ts: number) {
+  if (!ts) return ''
+  return new Date(ts + 7 * 3600_000).toISOString().slice(0, 16).replace('T', ' ')
+}
+const inactiveText = (m: SourceMember) => (m.inactiveDays === null ? '从没充提' : `${m.inactiveDays} 天`)
+
+function copyIds() {
+  void navigator.clipboard.writeText(members.value.map((m) => m.userId).join('\n'))
+}
+
+const COLUMNS: { label: string; width: number; right?: boolean; value: (m: SourceMember) => string | number }[] = [
+  { label: '会员ID', width: 14, value: (m) => m.userId },
+  { label: '账号', width: 16, value: (m) => m.account },
+  { label: '注册来源', width: 18, value: (m) => m.source },
+  { label: '注册渠道', width: 14, value: (m) => m.registerChannel },
+  { label: '注册时间', width: 20, value: (m) => m.registerTime },
+  { label: '首充时间', width: 20, value: (m) => m.firstRechargeTime },
+  { label: '首充金额', right: true, width: 12, value: (m) => m.firstRechargeAmount },
+  { label: '累计充值', right: true, width: 14, value: (m) => m.totalRecharge },
+  { label: '累计提现', right: true, width: 14, value: (m) => m.totalWithdraw },
+  { label: '充提差', right: true, width: 14, value: (m) => m.netDiff },
+  { label: '最后充值', width: 18, value: (m) => tsText(m.lastRechargeTs) },
+  { label: '最后提现', width: 18, value: (m) => tsText(m.lastWithdrawTs) },
+  { label: '没活跃', right: true, width: 10, value: (m) => inactiveText(m) },
+]
+function exportExcel() {
+  if (!members.value.length) return
+  const head: ExcelCellItem[] = COLUMNS.map((c) => ({ value: c.label, isHeader: true }))
+  const rows = members.value.map((m) => COLUMNS.map((c) => c.value(m)))
+  const widths = COLUMNS.map((c) => c.width)
+  const last = getExcelColName(widths.length - 1)
+  const title = `注册来源会员名单${props.siteId ? `（${props.siteId}）` : ''}　｜　${resultDesc.value}`
+  const now = new Date(Date.now() + 7 * 3600_000).toISOString().slice(0, 16).replace(/[-:T]/g, '')
+  triggerMultiSheetXlsxDownload(
+    [{ name: '会员名单', xml: buildWorksheetXml([[{ value: title, isHeader: true }], head, ...rows], widths, 1, [`A1:${last}1`], 22, 2) }],
+    `注册来源会员名单_${props.siteId || ''}_${now}.xlsx`
+  )
+}
+</script>
+
+<template>
+  <div class="panel-card">
+    <div class="panel-header">
+      <span>👥 按注册来源查会员 · 会员ID 重复只认第一个，活跃按充值 / 提现算</span>
+      <div class="sm-tools">
+        <button class="btn-mini" :disabled="!members.length" @click="copyIds">📋 复制会员ID</button>
+        <button class="btn-mini" :disabled="!members.length" @click="exportExcel">📥 导出</button>
+      </div>
+    </div>
+
+    <div class="sm-filters">
+      <div class="sm-row">
+        <span class="sm-label">注册来源</span>
+        <input v-model="sourceKeyword" class="sm-input" placeholder="搜索来源" />
+        <span class="sm-hint">{{ selected.length ? `已选 ${selected.length} 个` : '不选 = 全部来源' }}</span>
+        <button v-if="selected.length" class="btn-mini" @click="selected = []">清空</button>
+      </div>
+      <div v-if="optionsError" class="sm-error">{{ optionsError }}</div>
+      <div v-else class="sm-chips">
+        <button
+          v-for="o in shownOptions"
+          :key="o.source"
+          class="sm-chip"
+          :class="{ on: selected.includes(o.source) }"
+          @click="toggleSource(o.source)"
+        >
+          {{ o.source }} <em>{{ formatNumberWithCommas(o.count) }}</em>
+        </button>
+        <span v-if="!shownOptions.length" class="sm-hint">这个日期范围没有注册的会员</span>
+      </div>
+      <div class="sm-row">
+        <span class="sm-label">充值</span>
+        <select v-model="deposit" class="select-input">
+          <option value="yes">只看首充过的</option>
+          <option value="no">只看没充过值的</option>
+          <option value="all">充没充值都要</option>
+        </select>
+        <span class="sm-label">没活跃</span>
+        <button
+          v-for="d in INACTIVE_PRESETS"
+          :key="d"
+          class="sm-chip"
+          :class="{ on: inactiveDays === d }"
+          @click="inactiveDays = d"
+        >
+          {{ d === 0 ? '不限' : `${d} 天` }}
+        </button>
+        <input v-model.number="inactiveDays" type="number" min="0" class="sm-input sm-days" title="自定义天数，0 = 不限" />
+        <span class="sm-hint">= 最近 N 天没有成功充值也没有成功提现</span>
+        <button class="btn-mini sm-go" :disabled="loading" @click="runQuery">{{ loading ? '查询中...' : '🔍 查询' }}</button>
+      </div>
+    </div>
+
+    <div v-if="error" class="sm-error">{{ error }}</div>
+    <template v-if="result">
+      <div class="sm-summary">
+        <span class="sm-desc">{{ resultDesc }}</span>
+        <span>共 <b>{{ formatNumberWithCommas(summary.count) }}</b> 人</span>
+        <span v-if="summary.never">其中从没充提 {{ formatNumberWithCommas(summary.never) }}</span>
+        <span>累计充值 {{ formatNumberWithCommas(Math.round(summary.recharge)) }}</span>
+        <span>累计提现 {{ formatNumberWithCommas(Math.round(summary.withdraw)) }}</span>
+        <span v-if="result.duplicates">去掉重复会员ID {{ formatNumberWithCommas(result.duplicates) }} 个</span>
+      </div>
+      <div ref="containerRef" class="table-wrap sm-list" @scroll="onScroll">
+        <table class="data-table sm-table">
+          <thead>
+            <tr>
+              <th>#</th>
+              <th v-for="c in COLUMNS" :key="c.label" :class="{ 'text-right': c.right }">{{ c.label }}</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="!members.length">
+              <td :colspan="COLUMNS.length + 1" class="empty-cell">没有符合条件的会员</td>
+            </tr>
+            <tr v-if="padTop > 0" :style="{ height: `${padTop}px` }"><td :colspan="COLUMNS.length + 1"></td></tr>
+            <tr v-for="{ row: m, index: i } in visibleRows" :key="m.userId" :style="{ height: `${ROW_HEIGHT}px` }">
+              <td class="text-muted mono">{{ i + 1 }}</td>
+              <td class="mono font-bold">{{ m.userId }}</td>
+              <td>{{ m.account }}</td>
+              <td>{{ m.source }}</td>
+              <td>{{ m.registerChannel || '-' }}</td>
+              <td class="mono">{{ m.registerTime }}</td>
+              <td class="mono">{{ m.firstRechargeTime || '-' }}</td>
+              <td class="text-right mono">{{ formatNumberWithCommas(m.firstRechargeAmount) }}</td>
+              <td class="text-right mono highlight-blue">{{ formatNumberWithCommas(m.totalRecharge) }}</td>
+              <td class="text-right mono highlight-amber">{{ formatNumberWithCommas(m.totalWithdraw) }}</td>
+              <td class="text-right mono font-bold" :class="m.netDiff >= 0 ? 'text-emerald' : 'text-red'">{{ formatNumberWithCommas(m.netDiff) }}</td>
+              <td class="mono">{{ tsText(m.lastRechargeTs) || '-' }}</td>
+              <td class="mono">{{ tsText(m.lastWithdrawTs) || '-' }}</td>
+              <td class="text-right mono" :class="{ 'text-muted': m.inactiveDays === null }">{{ inactiveText(m) }}</td>
+            </tr>
+            <tr v-if="padBottom > 0" :style="{ height: `${padBottom}px` }"><td :colspan="COLUMNS.length + 1"></td></tr>
+          </tbody>
+        </table>
+      </div>
+    </template>
+    <div v-else-if="!error" class="panel-note">选好来源和条件后点「查询」。</div>
+  </div>
+</template>
+
+<style scoped src="../styles/tab5Shared.css"></style>
+<style scoped>
+.sm-tools {
+  display: flex;
+  gap: 6px;
+}
+.sm-filters {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid #e2e8f0;
+}
+.sm-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.sm-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: #334155;
+  margin-right: 2px;
+}
+.sm-label:not(:first-child) {
+  margin-left: 10px;
+}
+.sm-hint {
+  font-size: 11.5px;
+  color: #64748b;
+}
+.sm-input {
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  background: #ffffff;
+  color: #0f172a;
+  font-size: 12px;
+}
+.sm-days {
+  width: 64px;
+}
+.sm-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 96px;
+  overflow-y: auto;
+}
+.sm-chip {
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #334155;
+  font-size: 12px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+.sm-chip em {
+  font-style: normal;
+  color: #94a3b8;
+  margin-left: 2px;
+}
+.sm-chip.on {
+  border-color: #2563eb;
+  background: #eff6ff;
+  color: #1d4ed8;
+  font-weight: 600;
+}
+.sm-go {
+  margin-left: auto;
+}
+.sm-error {
+  margin: 8px 14px;
+  font-size: 12px;
+  color: #dc2626;
+}
+.sm-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+  padding: 8px 14px;
+  font-size: 12px;
+  color: #334155;
+}
+.sm-desc {
+  color: #64748b;
+  flex-basis: 100%;
+}
+.sm-list {
+  max-height: 520px;
+  overflow: auto;
+}
+.sm-table td,
+.sm-table th {
+  white-space: nowrap;
+}
+</style>

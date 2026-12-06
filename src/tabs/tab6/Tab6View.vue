@@ -307,6 +307,10 @@ function applyQuickRange(range: 'today' | '7d' | '30d' | '90d') {
   void loadAnalytics()
 }
 
+/** 「按注册来源查会员」表自己查 */
+const querySourceMembers = (input: { menu: 'sourceMembers'; startDate: string; endDate: string; filters: Record<string, any> }) =>
+  window.browserAPI.tab6.queryAnalytics(input)
+
 async function loadAnalytics() {
   if (!isConnected.value) return
   // 召回赠送不按日期查，由面板自己按筛选条件查询
@@ -712,7 +716,14 @@ onMounted(async () => {
             :end-date="endDate"
           />
 
-          <Tab5ChannelsPanel v-else-if="activeMenu === 'channels'" :data="analyticsData" />
+          <Tab5ChannelsPanel
+            v-else-if="activeMenu === 'channels'"
+            :data="analyticsData"
+            :start-date="startDate"
+            :end-date="endDate"
+            :site-id="activeSiteId"
+            :query="querySourceMembers"
+          />
 
           <Tab5RewardsPanel v-else-if="activeMenu === 'rewards'" :data="analyticsData" />
 

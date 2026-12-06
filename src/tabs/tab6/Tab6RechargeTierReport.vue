@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { formatNumberWithCommas } from '../tab3/utils/formatters'
-import { buildWorksheetXml, triggerMultiSheetXlsxDownload, type ExcelCellItem } from '../tab3/utils/excelExport'
+import { buildWorksheetXml, getExcelColName, triggerMultiSheetXlsxDownload, type ExcelCellItem } from '../tab3/utils/excelExport'
 import GiftLineChart from './giftCharts/GiftLineChart.vue'
 import { SERIES_COLORS } from './giftCharts/chartUtils'
 
@@ -215,12 +215,6 @@ function stamp() {
   const pad = (n: number) => String(n).padStart(2, '0')
   return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}`
 }
-/** Excel 列名：1 → A，27 → AA */
-function colName(n: number): string {
-  let out = ''
-  for (; n > 0; n = Math.floor((n - 1) / 26)) out = String.fromCharCode(65 + ((n - 1) % 26)) + out
-  return out
-}
 function exportExcel() {
   const r = report.value
   if (!r) return
@@ -233,7 +227,7 @@ function exportExcel() {
       return [d, ...vals, vals.reduce((a, b) => a + b, 0)]
     })
     const widths = [12, ...tiers.map(() => 12), 10]
-    const last = colName(widths.length)
+    const last = getExcelColName(widths.length - 1)
     return buildWorksheetXml([[{ value: `${title}（${props.siteId}）　｜　${range}`, isHeader: true }], head, ...rows], widths, 1, [`A1:${last}1`], 22, 2)
   }
   const retentionSheet = (t: (typeof RETENTION_TABS)[number]) => {
@@ -248,7 +242,7 @@ function exportExcel() {
       ...row.days.map((n) => pctText(ratio(n, row.base)) || '-'),
     ])
     const widths = [12, 10, ...Array.from({ length: n * 2 }, () => 10)]
-    const last = colName(widths.length)
+    const last = getExcelColName(widths.length - 1)
     return buildWorksheetXml(
       [[{ value: `${t.label.slice(2).trim()}（${props.siteId}）　｜　${range}　｜　${t.desc}`, isHeader: true }], head, ...rows],
       widths,
@@ -262,7 +256,7 @@ function exportExcel() {
     const head: ExcelCellItem[] = ['日期', ...groups.flatMap((g) => [g.label, `${g.label.slice(0, 1)} 7日均线`])].map((h) => ({ value: h, isHeader: true }))
     const rows = r.days.map((d, i) => [d, ...groups.flatMap((g) => [g.values[i], g.ma7[i]])])
     const widths = [12, ...groups.flatMap(() => [24, 12])]
-    const last = colName(widths.length)
+    const last = getExcelColName(widths.length - 1)
     const notes = groups.map((g) => [g.label, g.desc])
     return buildWorksheetXml(
       [[{ value: `每日活跃会员数对比（${props.siteId}）　｜　${range}　｜　有投注 = 当天有打码返水记录`, isHeader: true }], head, ...rows, [], ...notes],

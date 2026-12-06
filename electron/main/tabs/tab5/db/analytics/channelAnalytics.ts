@@ -79,6 +79,88 @@ export class ChannelAnalytics {
     return { paymentChannels, registerChannels, channelRetention, channelDaily }
   }
 
+  /**
+   * 按注册来源查会员名单：注册日期在范围内、来源在 sources 里（不选 = 全部）
+   * - 会员ID 重复只留第一次出现的（按注册时间最早）
+   * - 活跃按成功充值 / 提现算：inactiveDays > 0 时只留最近 N 天没充提的（从没充提的也算没活跃）
+   * - deposit：all 全部 / yes 首充过的 / no 没充过值的
+   * - 另返回范围内各来源人数，给多选用
+   */
+  public getSourceMembers(startDate: string, endDate: string, opts: { sources?: string[]; inactiveDays?: number; deposit?: 'all' | 'yes' | 'no'; optionsOnly?: boolean; nowMs?: number } = {}) {
+    const SRC = `COALESCE(NULLIF(channel_source, ''), '自然/未知')`
+    const sourceOptions = (
+      this.db
+        .prepare(
+          `SELECT ${SRC} AS source, COUNT(*) AS n FROM users
+           WHERE is_test = 0 AND register_date >= ? AND register_date <= ?
+           GROUP BY ${SRC} ORDER BY n DESC`
+        )
+        .all(startDate, endDate) as any[]
+    ).map((r) => ({ source: String(r.source), count: Number(r.n) || 0 }))
+    if (opts.optionsOnly) return { sourceOptions, members: [], duplicates: 0, total: 0, inactiveDays: 0, nowMs: Date.now() }
+
+    const sources = (opts.sources ?? []).map((s) => String(s)).filter(Boolean)
+    const inactiveDays = Math.max(0, Math.floor(Number(opts.inactiveDays) || 0))
+    const nowMs = Number(opts.nowMs) || Date.now()
+    const cutoff = inactiveDays > 0 ? nowMs - inactiveDays * 86400000 : 0
+
+    const rows: any[] = this.db
+      .prepare(
+        `SELECT u.user_id, u.account, ${SRC} AS source, u.register_channel, u.register_time, u.register_ts,
+                u.first_recharge_time, u.first_recharge_amount, u.total_recharge, u.total_withdraw,
+                u.recharge_count, u.withdraw_count, u.balance,
+                (SELECT MAX(r.event_ts) FROM recharges r WHERE r.user_id = u.user_id AND r.is_success = 1) AS last_recharge_ts,
+                (SELECT MAX(w.event_ts) FROM withdraws w WHERE w.user_id = u.user_id AND w.is_success = 1) AS last_withdraw_ts
+         FROM users u
+         WHERE u.is_test = 0 AND u.register_date >= ? AND u.register_date <= ?
+           ${opts.deposit === 'yes' ? 'AND (u.first_recharge_amount > 0 OR u.total_recharge > 0)' : ''}
+           ${opts.deposit === 'no' ? 'AND u.first_recharge_amount <= 0 AND u.total_recharge <= 0' : ''}
+           ${sources.length ? `AND ${SRC} IN (${sources.map(() => '?').join(',')})` : ''}
+         ORDER BY u.register_ts ASC, u.rowid ASC`
+      )
+      .all(startDate, endDate, ...sources)
+
+    const seen = new Set<string>()
+    let duplicates = 0
+    const members: any[] = []
+    for (const r of rows) {
+      const id = String(r.user_id || r.account || '').trim()
+      if (!id) continue
+      if (seen.has(id)) {
+        duplicates++
+        continue
+      }
+      seen.add(id)
+      const lastRecharge = Number(r.last_recharge_ts) || 0
+      const lastWithdraw = Number(r.last_withdraw_ts) || 0
+      const lastActive = Math.max(lastRecharge, lastWithdraw)
+      if (cutoff && lastActive >= cutoff) continue
+      const totalRecharge = Number(r.total_recharge) || 0
+      const totalWithdraw = Number(r.total_withdraw) || 0
+      members.push({
+        userId: id,
+        account: String(r.account || ''),
+        source: String(r.source),
+        registerChannel: String(r.register_channel || ''),
+        registerTime: String(r.register_time || ''),
+        firstRechargeTime: String(r.first_recharge_time || ''),
+        firstRechargeAmount: Number(r.first_recharge_amount) || 0,
+        totalRecharge,
+        totalWithdraw,
+        netDiff: Number((totalRecharge - totalWithdraw).toFixed(2)),
+        rechargeCount: Number(r.recharge_count) || 0,
+        withdrawCount: Number(r.withdraw_count) || 0,
+        balance: Number(r.balance) || 0,
+        lastRechargeTs: lastRecharge,
+        lastWithdrawTs: lastWithdraw,
+        lastActiveTs: lastActive,
+        /** 距今几天没充提；从没充提为 null */
+        inactiveDays: lastActive ? Math.floor((nowMs - lastActive) / 86400000) : null,
+      })
+    }
+    return { sourceOptions, members, duplicates, total: seen.size, inactiveDays, nowMs }
+  }
+
   public getChannelRetention(startDate: string, endDate: string, todayDate: string) {
     const BUCKETS = [
       { key: 'd0', label: '今日(当日复充)', shortLabel: '今日', offsetDays: 0 },

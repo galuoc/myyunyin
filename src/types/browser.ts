@@ -635,6 +635,7 @@ export type Tab5AnalyticsMenu =
   | 'recall'
   | 'abuse'
   | 'rechargeTier'
+  | 'sourceMembers'
   | 'sql'
   | 'ai'
   | 'local'

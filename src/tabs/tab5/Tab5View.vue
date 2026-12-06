@@ -132,6 +132,10 @@ function applyQuickRange(range: 'today' | '7d' | '30d' | '90d') {
   void loadAnalytics()
 }
 
+/** 「按注册来源查会员」表自己查 */
+const querySourceMembers = (input: { menu: 'sourceMembers'; startDate: string; endDate: string; filters: Record<string, any> }) =>
+  window.browserAPI.tab5.queryAnalytics(input)
+
 async function loadAnalytics() {
   if (!window.browserAPI?.tab5) return
   isQuerying.value = true
@@ -571,6 +575,9 @@ onUnmounted(() => {
         <Tab5ChannelsPanel
           v-else-if="activeMenu === 'channels'"
           :data="analyticsData"
+          :start-date="startDate"
+          :end-date="endDate"
+          :query="querySourceMembers"
         />
 
         <Tab5RewardsPanel

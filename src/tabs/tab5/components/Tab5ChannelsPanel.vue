@@ -3,6 +3,7 @@ import { ref } from 'vue'
 import { formatNumberWithCommas, formatRatioValue } from '../../tab3/utils/formatters'
 import Tab5ChannelRetentionPanel from './Tab5ChannelRetentionPanel.vue'
 import Tab5ChannelDailyReportPanel from './Tab5ChannelDailyReportPanel.vue'
+import Tab5SourceMembersTable from './Tab5SourceMembersTable.vue'
 
 defineProps<{
   data: {
@@ -11,6 +12,11 @@ defineProps<{
     channelRetention?: any
     channelDaily?: any
   } | null
+  /** 传了才显示「按注册来源查会员」表 */
+  startDate?: string
+  endDate?: string
+  siteId?: string
+  query?: (input: { menu: 'sourceMembers'; startDate: string; endDate: string; filters: Record<string, any> }) => Promise<any>
 }>()
 
 const activeSubTab = ref<'overview' | 'retention' | 'daily'>('overview')
@@ -128,6 +134,14 @@ const activeSubTab = ref<'overview' | 'retention' | 'daily'>('overview')
         </table>
       </div>
     </div>
+
+    <Tab5SourceMembersTable
+      v-if="query && startDate && endDate"
+      :start-date="startDate"
+      :end-date="endDate"
+      :site-id="siteId"
+      :query="query"
+    />
   </template>
 
   <Tab5ChannelDailyReportPanel
