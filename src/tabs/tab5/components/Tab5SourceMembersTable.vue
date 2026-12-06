@@ -48,6 +48,14 @@ const sourceKeyword = ref('')
 const deposit = ref<'all' | 'yes' | 'no'>('yes')
 const INACTIVE_PRESETS = [0, 3, 7, 15, 30, 60]
 const inactiveDays = ref(7)
+/** 盈余率 = 充提差 ÷ 累计充值，单位 %；空 = 不限。查出来后在页面上即时筛，不用重新查询 */
+const surplusMin = ref<number | ''>('')
+const surplusMax = ref<number | ''>('')
+const surplusOn = computed(() => surplusMin.value !== '' || surplusMax.value !== '')
+const surplusRate = (m: SourceMember) => (m.totalRecharge > 0 ? m.netDiff / m.totalRecharge : null)
+const surplusDesc = computed(() =>
+  surplusOn.value ? `盈余率 ${surplusMin.value === '' ? '不限' : `${surplusMin.value}%`} ~ ${surplusMax.value === '' ? '不限' : `${surplusMax.value}%`}` : ''
+)
 
 const loading = ref(false)
 const error = ref('')
@@ -120,7 +128,22 @@ watch(
   { immediate: true }
 )
 
-const members = computed(() => result.value?.members ?? [])
+/** 按没活跃天数从少到多（同天数按最后充提时间从近到远），从没充提的放最后；表格、复制、导出都按这个顺序 */
+const members = computed(() =>
+  (result.value?.members ?? [])
+    .filter((m) => {
+      if (!surplusOn.value) return true
+      const r = surplusRate(m)
+      if (r === null) return false
+      if (surplusMin.value !== '' && r * 100 < surplusMin.value) return false
+      if (surplusMax.value !== '' && r * 100 > surplusMax.value) return false
+      return true
+    })
+    .sort((a, b) => {
+    if (a.inactiveDays === null || b.inactiveDays === null) return (a.inactiveDays === null ? 1 : 0) - (b.inactiveDays === null ? 1 : 0)
+    return a.inactiveDays - b.inactiveDays || b.lastActiveTs - a.lastActiveTs
+  })
+)
 const ROW_HEIGHT = 32
 const { containerRef, onScroll, visibleRows, padTop, padBottom, scrollToTop } = useVirtualRows(members, ROW_HEIGHT)
 
@@ -139,6 +162,7 @@ function tsText(ts: number) {
   if (!ts) return ''
   return new Date(ts + 7 * 3600_000).toISOString().slice(0, 16).replace('T', ' ')
 }
+const rateText = (r: number | null) => (r === null ? '-' : `${(r * 100).toFixed(1)}%`)
 const inactiveText = (m: SourceMember) => (m.inactiveDays === null ? '从没充提' : `${m.inactiveDays} 天`)
 
 function copyIds() {
@@ -156,6 +180,7 @@ const COLUMNS: { label: string; width: number; right?: boolean; value: (m: Sourc
   { label: '累计充值', right: true, width: 14, value: (m) => m.totalRecharge },
   { label: '累计提现', right: true, width: 14, value: (m) => m.totalWithdraw },
   { label: '充提差', right: true, width: 14, value: (m) => m.netDiff },
+  { label: '盈余率', right: true, width: 10, value: (m) => rateText(surplusRate(m)) },
   { label: '最后充值', width: 18, value: (m) => tsText(m.lastRechargeTs) },
   { label: '最后提现', width: 18, value: (m) => tsText(m.lastWithdrawTs) },
   { label: '没活跃', right: true, width: 10, value: (m) => inactiveText(m) },
@@ -166,7 +191,7 @@ function exportExcel() {
   const rows = members.value.map((m) => COLUMNS.map((c) => c.value(m)))
   const widths = COLUMNS.map((c) => c.width)
   const last = getExcelColName(widths.length - 1)
-  const title = `注册来源会员名单${props.siteId ? `（${props.siteId}）` : ''}　｜　${resultDesc.value}`
+  const title = `注册来源会员名单${props.siteId ? `（${props.siteId}）` : ''}　｜　${resultDesc.value}${surplusOn.value ? `　｜　${surplusDesc.value}` : ''}`
   const now = new Date(Date.now() + 7 * 3600_000).toISOString().slice(0, 16).replace(/[-:T]/g, '')
   triggerMultiSheetXlsxDownload(
     [{ name: '会员名单', xml: buildWorksheetXml([[{ value: title, isHeader: true }], head, ...rows], widths, 1, [`A1:${last}1`], 22, 2) }],
@@ -226,12 +251,20 @@ function exportExcel() {
         <span class="sm-hint">= 最近 N 天没有成功充值也没有成功提现</span>
         <button class="btn-mini sm-go" :disabled="loading" @click="runQuery">{{ loading ? '查询中...' : '🔍 查询' }}</button>
       </div>
+      <div class="sm-row">
+        <span class="sm-label">盈余率</span>
+        <input v-model.number="surplusMin" type="number" class="sm-input sm-days" placeholder="不限" />
+        <span class="sm-hint">% ~</span>
+        <input v-model.number="surplusMax" type="number" class="sm-input sm-days" placeholder="不限" />
+        <span class="sm-hint">%　= 充提差 ÷ 累计充值，可填负数（如 -100 ~ 0 = 提得比充得多）；改了马上筛，不用重新查询；没充过值的不参与</span>
+        <button v-if="surplusOn" class="btn-mini" @click="(surplusMin = ''), (surplusMax = '')">清空</button>
+      </div>
     </div>
 
     <div v-if="error" class="sm-error">{{ error }}</div>
     <template v-if="result">
       <div class="sm-summary">
-        <span class="sm-desc">{{ resultDesc }}</span>
+        <span class="sm-desc">{{ resultDesc }}<template v-if="surplusOn">　｜　{{ surplusDesc }}</template></span>
         <span>共 <b>{{ formatNumberWithCommas(summary.count) }}</b> 人</span>
         <span v-if="summary.never">其中从没充提 {{ formatNumberWithCommas(summary.never) }}</span>
         <span>累计充值 {{ formatNumberWithCommas(Math.round(summary.recharge)) }}</span>
@@ -243,7 +276,7 @@ function exportExcel() {
           <thead>
             <tr>
               <th>#</th>
-              <th v-for="c in COLUMNS" :key="c.label" :class="{ 'text-right': c.right }">{{ c.label }}</th>
+              <th v-for="c in COLUMNS" :key="c.label" :class="{ 'text-right': c.right }">{{ c.label }}{{ c.label === '没活跃' ? ' ↑' : '' }}</th>
             </tr>
           </thead>
           <tbody>
@@ -263,6 +296,7 @@ function exportExcel() {
               <td class="text-right mono highlight-blue">{{ formatNumberWithCommas(m.totalRecharge) }}</td>
               <td class="text-right mono highlight-amber">{{ formatNumberWithCommas(m.totalWithdraw) }}</td>
               <td class="text-right mono font-bold" :class="m.netDiff >= 0 ? 'text-emerald' : 'text-red'">{{ formatNumberWithCommas(m.netDiff) }}</td>
+              <td class="text-right mono">{{ rateText(surplusRate(m)) }}</td>
               <td class="mono">{{ tsText(m.lastRechargeTs) || '-' }}</td>
               <td class="mono">{{ tsText(m.lastWithdrawTs) || '-' }}</td>
               <td class="text-right mono" :class="{ 'text-muted': m.inactiveDays === null }">{{ inactiveText(m) }}</td>
