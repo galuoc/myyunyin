@@ -113,6 +113,8 @@ const avg7 = computed(() => {
   return out as unknown as DayRow
 })
 const hasData = computed(() => days.value.length > 0)
+/** 新版数据端每天带 patronAmount（优惠金额已含养客）；旧版没有 = 优惠金额只有优惠明细 */
+const rewardHasPatron = computed(() => days.value.some((d: any) => d.patronAmount !== undefined))
 
 // ===== 关键数据表 =====
 type Kind = 'count' | 'money' | 'pct'
@@ -134,7 +136,7 @@ const METRICS: Metric[] = [
   { key: 'withdrawUsers', label: '提现人数', kind: 'count', upGood: false, get: (d) => d.withdrawUsers },
   { key: 'withdrawAmount', label: '提现金额', kind: 'money', upGood: false, get: (d) => d.withdrawAmount },
   { key: 'netDiff', label: '充提差', kind: 'money', upGood: true, get: (d) => d.netDiff },
-  { key: 'rewardAmount', label: '优惠金额', kind: 'money', upGood: false, get: (d) => d.rewardAmount },
+  { key: 'rewardAmount', label: '优惠金额（含养客）', kind: 'money', upGood: false, get: (d) => d.rewardAmount },
   { key: 'rewardRatio', label: '优惠占充值', kind: 'pct', upGood: false, get: (d) => d.rewardRatio },
   { key: 'rechargeSuccessRate', label: '充值成功率', kind: 'pct', upGood: true, get: (d) => d.rechargeSuccessRate },
   { key: 'withdrawSuccessRate', label: '提现成功率', kind: 'pct', upGood: true, get: (d) => d.withdrawSuccessRate },
@@ -290,6 +292,7 @@ const fmtCount = (v: number) => `${formatNumberWithCommas(Math.round(v))} 人`
         <span>📌 关键数据</span>
         <span class="home-hint">今天只和昨天 / 上周同日的同一时段比；箭头颜色：绿 = 变好，红 = 变差</span>
       </div>
+      <div v-if="!rewardHasPatron" class="home-note text-red">数据端程序是旧版本，优惠金额 / 优惠占充值还没算上养客（只有优惠明细），请对方更新数据端并重启。</div>
       <div v-if="!sameTime" class="home-note text-muted">数据端程序是旧版本，没有同时段对比，今天这列是到现在的数，不要和整天比；更新数据端后会显示同时段对比。</div>
       <div class="table-wrap">
         <table class="data-table home-table">

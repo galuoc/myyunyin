@@ -341,9 +341,16 @@ export class OverviewAnalytics {
     const rw: any = this.db
       .prepare(`SELECT COALESCE(SUM(prize_amount), 0) AS amount FROM rewards WHERE event_ts >= ? AND event_ts < ?`)
       .get(startTs, endTs)
+    // 养客：和概览一致，手动开启（op_type=1）的预设养客金额
+    const pt: any = this.db
+      .prepare(`SELECT COALESCE(SUM(preset_amount), 0) AS amount FROM patrons WHERE op_type = 1 AND save_ts >= ? AND save_ts < ?`)
+      .get(startTs, endTs)
     const rechargeAmt = Number(Number(r?.amount ?? 0).toFixed(2))
     const withdrawAmt = Number(Number(w?.amount ?? 0).toFixed(2))
-    const rewardAmt = Number(Number(rw?.amount ?? 0).toFixed(2))
+    const rewardOnlyAmt = Number(Number(rw?.amount ?? 0).toFixed(2))
+    const patronAmt = Number(Number(pt?.amount ?? 0).toFixed(2))
+    // 优惠金额 = 优惠明细 + 养客
+    const rewardAmt = Number((rewardOnlyAmt + patronAmt).toFixed(2))
     const netDiff = Number((rechargeAmt - withdrawAmt).toFixed(2))
     const rOrders = Number(r?.orders ?? 0)
     const wOrders = Number(w?.orders ?? 0)
@@ -363,6 +370,8 @@ export class OverviewAnalytics {
       netDiff,
       surplusRate: rechargeAmt > 0 ? netDiff / rechargeAmt : 0,
       rewardAmount: rewardAmt,
+      rewardOnlyAmount: rewardOnlyAmt,
+      patronAmount: patronAmt,
       rewardRatio: rechargeAmt > 0 ? rewardAmt / rechargeAmt : 0,
     }
   }
@@ -415,16 +424,28 @@ export class OverviewAnalytics {
       )
       .all(startDate, endDate)
 
+    // 养客：和概览一致，手动开启（op_type=1）的预设养客金额
+    const patronDays: any[] = this.db
+      .prepare(
+        `SELECT event_date AS d, COALESCE(SUM(preset_amount), 0) AS amount
+         FROM patrons
+         WHERE op_type = 1 AND event_date >= ? AND event_date <= ?
+         GROUP BY event_date`
+      )
+      .all(startDate, endDate)
+
     const dateSet = new Set<string>()
     for (const r of userDays) if (r.d) dateSet.add(String(r.d))
     for (const r of rechargeDays) if (r.d) dateSet.add(String(r.d))
     for (const r of withdrawDays) if (r.d) dateSet.add(String(r.d))
     for (const r of rewardDays) if (r.d) dateSet.add(String(r.d))
+    for (const r of patronDays) if (r.d) dateSet.add(String(r.d))
 
     const uMap = new Map(userDays.map((r) => [String(r.d), r]))
     const rMap = new Map(rechargeDays.map((r) => [String(r.d), r]))
     const wMap = new Map(withdrawDays.map((r) => [String(r.d), r]))
     const rwMap = new Map(rewardDays.map((r) => [String(r.d), r]))
+    const ptMap = new Map(patronDays.map((r) => [String(r.d), r]))
 
     return Array.from(dateSet)
       .sort((a, b) => b.localeCompare(a))
@@ -433,9 +454,13 @@ export class OverviewAnalytics {
         const r = rMap.get(d)
         const w = wMap.get(d)
         const rw = rwMap.get(d)
+        const pt = ptMap.get(d)
         const rechargeAmt = Number(Number(r?.amount ?? 0).toFixed(2))
         const withdrawAmt = Number(Number(w?.amount ?? 0).toFixed(2))
-        const rewardAmt = Number(Number(rw?.amount ?? 0).toFixed(2))
+        const rewardOnlyAmt = Number(Number(rw?.amount ?? 0).toFixed(2))
+        const patronAmt = Number(Number(pt?.amount ?? 0).toFixed(2))
+        // 优惠总额 = 优惠明细 + 养客
+        const rewardAmt = Number((rewardOnlyAmt + patronAmt).toFixed(2))
         const netDiff = Number((rechargeAmt - withdrawAmt).toFixed(2))
         const rOrders = Number(r?.orders ?? 0)
         const rSucc = Number(r?.successOrders ?? 0)
@@ -458,6 +483,8 @@ export class OverviewAnalytics {
           netDiff,
           surplusRate: rechargeAmt > 0 ? netDiff / rechargeAmt : 0,
           rewardAmount: rewardAmt,
+          rewardOnlyAmount: rewardOnlyAmt,
+          patronAmount: patronAmt,
           rewardRatio: rechargeAmt > 0 ? rewardAmt / rechargeAmt : 0,
         }
       })

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
+import { ref, computed, watch, nextTick, onMounted, onUnmounted, type WritableComputedRef } from 'vue'
 import type {
   Tab1SiteId,
   Tab5SyncSource,
@@ -120,11 +120,8 @@ function overviewToUsd(v: any, rate: number, key = ''): any {
   if (typeof v === 'number' && (/Amount$/.test(key) || OVERVIEW_MONEY_KEYS.has(key))) return Number((v / rate).toFixed(2))
   return v
 }
-const overviewData = computed(() =>
-  activeMenu.value === 'overview' && compareUsdRate.value && analyticsData.value
-    ? overviewToUsd(analyticsData.value, compareUsdRate.value)
-    : analyticsData.value
-)
+const overviewDataOf = (p: OpenPage) =>
+  p.menu === 'overview' && compareUsdRate.value && p.data ? overviewToUsd(p.data, compareUsdRate.value) : p.data
 
 /** 导出 Excel 用的汇率说明 */
 const usdNoteText = computed(() =>
@@ -139,24 +136,9 @@ const usdUpdatedText = computed(() => {
   return `${d.getMonth() + 1}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
 })
 
-// ===== 查询 =====
-const activeMenu = ref<Tab6Menu>('overview')
-/** 运营数据分析的子菜单，决定查哪个数据 */
-const opsSubTab = ref<OpsSubTab>('abuse')
-function handleOpsSubTab(tab: OpsSubTab) {
-  opsSubTab.value = tab
-  analyticsData.value = null
-  void loadAnalytics()
-}
-const startDate = ref(getUtc7DateByOffset(-29))
-const endDate = ref(getUtc7DateByOffset(0))
-const activeQuickRange = ref<'today' | '7d' | '30d' | '90d' | 'custom'>('30d')
-const isQuerying = ref(false)
-const queryError = ref('')
-const lastQueryMs = ref(0)
-const analyticsData = ref<any>(null)
-const remoteTab3 = ref<Tab6ReportHistories | null>(null)
-
+// ===== 打开的页面（上方标签）=====
+// 左边菜单 = 重新打开这个页面（重查数据、回到顶部）；上方标签 = 切回上次的样子（数据、筛选、滚动位置都不变）
+// 每个页面的数据、日期、筛选单独存；隐藏的页面不卸载，里面表格自己查的结果也保留
 const createDefaultRawFilters = (): Tab5RawFilterState => ({
   status: '',
   channel: '',
@@ -173,10 +155,86 @@ const createDefaultRawFilters = (): Tab5RawFilterState => ({
   maxAmount: '',
 })
 
-const rawSource = ref<Tab5SyncSource>('recharges')
-const rawKeyword = ref('')
-const rawFilters = ref<Tab5RawFilterState>(createDefaultRawFilters())
-const rawPage = ref(1)
+interface OpenPage {
+  id: number
+  menu: Tab6Menu
+  /** 换了就整页重建（重新打开 / 换站点） */
+  nonce: number
+  data: any
+  remoteTab3: Tab6ReportHistories | null
+  startDate: string
+  endDate: string
+  quickRange: 'today' | '7d' | '30d' | '90d' | 'custom'
+  /** 运营数据分析的子菜单，决定查哪个数据 */
+  opsSubTab: OpsSubTab
+  rawSource: Tab5SyncSource
+  rawKeyword: string
+  rawFilters: Tab5RawFilterState
+  rawPage: number
+  loading: boolean
+  error: string
+  queryMs: number
+  scrollTop: number
+  /** 换站点 / 重连后没重查过，切过来时再查 */
+  stale: boolean
+}
+let pageSeq = 0
+function newPage(menu: Tab6Menu, from?: OpenPage | null, sub?: OpsSubTab): OpenPage {
+  return {
+    id: ++pageSeq,
+    menu,
+    nonce: 0,
+    data: null,
+    remoteTab3: null,
+    startDate: from?.startDate ?? getUtc7DateByOffset(-29),
+    endDate: from?.endDate ?? getUtc7DateByOffset(0),
+    quickRange: from?.quickRange ?? '30d',
+    opsSubTab: sub ?? 'abuse',
+    rawSource: 'recharges',
+    rawKeyword: '',
+    rawFilters: createDefaultRawFilters(),
+    rawPage: 1,
+    loading: false,
+    error: '',
+    queryMs: 0,
+    scrollTop: 0,
+    stale: false,
+  }
+}
+const pages = ref<OpenPage[]>([newPage('overview')])
+const activePageId = ref(pages.value[0].id)
+const activePage = computed(() => pages.value.find((p) => p.id === activePageId.value) ?? pages.value[0])
+/** 当前页面的字段，读写都落到当前页面上 */
+function pageField<K extends keyof OpenPage>(k: K): WritableComputedRef<OpenPage[K]> {
+  return computed({
+    get: () => activePage.value[k],
+    set: (v) => {
+      activePage.value[k] = v
+    },
+  })
+}
+
+// ===== 查询 =====
+const activeMenu = computed(() => activePage.value.menu)
+const opsSubTab = pageField('opsSubTab')
+function handleOpsSubTab(tab: OpsSubTab) {
+  opsSubTab.value = tab
+  analyticsData.value = null
+  void loadAnalytics()
+}
+const startDate = pageField('startDate')
+const endDate = pageField('endDate')
+const activeQuickRange = pageField('quickRange')
+const isQuerying = pageField('loading')
+const queryError = pageField('error')
+const lastQueryMs = pageField('queryMs')
+const analyticsData = pageField('data')
+const remoteTab3 = pageField('remoteTab3')
+
+const rawSource = pageField('rawSource')
+const rawKeyword = pageField('rawKeyword')
+const rawFilters = pageField('rawFilters')
+const rawPage = pageField('rawPage')
 const rawPageSize = 50
 
 const currentMenuMeta = computed(() => MENU_ITEMS.find((m) => m.id === activeMenu.value) || MENU_ITEMS[0])
@@ -236,11 +294,17 @@ async function handleConnect() {
   }
 }
 
+/** 换数据源（远程 / 本机 / 站点）：所有页面作废，当前页重建，其他页切过去时再重查 */
 function resetViewData() {
-  analyticsData.value = null
-  remoteTab3.value = null
-  queryError.value = ''
-  rawPage.value = 1
+  for (const p of pages.value) {
+    p.data = null
+    p.remoteTab3 = null
+    p.error = ''
+    p.rawPage = 1
+    p.scrollTop = 0
+    p.nonce++
+    p.stale = p.id !== activePageId.value
+  }
 }
 
 async function switchToLocal() {
@@ -267,24 +331,64 @@ async function handleSwitchSite(siteId: Tab1SiteId) {
   if (activeSiteId.value === siteId) return
   activeSiteId.value = siteId
   await window.browserAPI.tab6.saveConfig({ siteId })
-  analyticsData.value = null
-  remoteTab3.value = null
-  rawPage.value = 1
+  resetViewData()
   await loadAnalytics()
 }
 
-function handleSwitchMenu(menu: Tab6Menu) {
-  activeMenu.value = menu
-  analyticsData.value = null
-  rawPage.value = 1
+const mainBodyRef = ref<HTMLElement | null>(null)
+function saveScroll() {
+  if (mainBodyRef.value) activePage.value.scrollTop = mainBodyRef.value.scrollTop
+}
+async function restoreScroll() {
+  await nextTick()
+  if (mainBodyRef.value) mainBodyRef.value.scrollTop = activePage.value.scrollTop
+}
+
+/** 左边菜单：重新打开（已经开着就整页重建、重查、回到顶部，日期跟当前页面走） */
+function handleSwitchMenu(menu: Tab6Menu, sub?: OpsSubTab) {
+  saveScroll()
+  const cur = activePage.value
+  const fresh = newPage(menu, cur, sub)
+  const idx = pages.value.findIndex((p) => p.menu === menu)
+  if (idx >= 0) {
+    fresh.id = pages.value[idx].id
+    fresh.nonce = pages.value[idx].nonce + 1
+    pages.value.splice(idx, 1, fresh)
+  } else {
+    pages.value.push(fresh)
+  }
+  activePageId.value = fresh.id
+  void restoreScroll()
   void loadAnalytics()
 }
+/** 上方标签：切回上次的样子，不重查（换过站点没重查的才查） */
+function activatePage(id: number) {
+  if (id === activePageId.value) return
+  saveScroll()
+  activePageId.value = id
+  void restoreScroll()
+  if (activePage.value.stale) void loadAnalytics()
+}
+function closePage(id: number) {
+  if (pages.value.length <= 1) return
+  const idx = pages.value.findIndex((p) => p.id === id)
+  if (idx < 0) return
+  if (id === activePageId.value) {
+    const next = pages.value[idx + 1] ?? pages.value[idx - 1]
+    pages.value.splice(idx, 1)
+    activePageId.value = next.id
+    void restoreScroll()
+    if (next.stale) void loadAnalytics()
+  } else {
+    pages.value.splice(idx, 1)
+  }
+}
+const menuMeta = (menu: Tab6Menu) => MENU_ITEMS.find((m) => m.id === menu) || MENU_ITEMS[0]
 
 // ===== 首页看板的跳转 / 菜单快捷键（Alt + 数字，按左边菜单顺序） =====
 const menuKey = (i: number) => `Alt+${i + 1}`
 function handleHomeGo(menu: string, sub?: string) {
-  if (menu === 'ops' && sub) opsSubTab.value = sub as OpsSubTab
-  handleSwitchMenu(menu as Tab6Menu)
+  handleSwitchMenu(menu as Tab6Menu, menu === 'ops' && sub ? (sub as OpsSubTab) : undefined)
 }
 function onMenuHotkey(e: KeyboardEvent) {
   if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || !isConnected.value) return
@@ -293,7 +397,10 @@ function onMenuHotkey(e: KeyboardEvent) {
   const item = MENU_ITEMS[Number(m[1]) - 1]
   if (!item) return
   e.preventDefault()
-  if (activeMenu.value !== item.id) handleSwitchMenu(item.id)
+  // 快捷键 = 点上方标签：开着就切回去，没开才打开
+  const open = pages.value.find((p) => p.menu === item.id)
+  if (open) activatePage(open.id)
+  else handleSwitchMenu(item.id)
 }
 
 function applyQuickRange(range: 'today' | '7d' | '30d' | '90d') {
@@ -313,50 +420,53 @@ const querySourceMembers = (input: { menu: 'sourceMembers'; startDate: string; e
 
 async function loadAnalytics() {
   if (!isConnected.value) return
+  // 结果写回发起查询的那个页面，查询中切到别的页面也不会串
+  const page = activePage.value
+  page.stale = false
   // 召回赠送不按日期查，由面板自己按筛选条件查询
-  if (activeMenu.value === 'recall' || activeMenu.value === 'recallClaims') {
+  if (page.menu === 'recall' || page.menu === 'recallClaims') {
     void refreshInfo()
     return
   }
-  isQuerying.value = true
+  page.loading = true
   try {
-    const [res] = await Promise.all([
+    const [res, tab3] = await Promise.all([
       window.browserAPI.tab6.queryAnalytics({
         // 运营数据分析按子菜单查
-        menu: activeMenu.value === 'ops' ? opsSubTab.value : activeMenu.value,
-        startDate: startDate.value,
-        endDate: endDate.value,
-        keyword: rawKeyword.value,
-        source: rawSource.value,
-        page: rawPage.value,
+        menu: page.menu === 'ops' ? page.opsSubTab : page.menu,
+        startDate: page.startDate,
+        endDate: page.endDate,
+        keyword: page.rawKeyword,
+        source: page.rawSource,
+        page: page.rawPage,
         pageSize: rawPageSize,
-        filters: activeMenu.value === 'orders' ? { ...rawFilters.value } : undefined,
+        filters: page.menu === 'orders' ? { ...page.rawFilters } : undefined,
       }),
       // 运营报表统计要用对方电脑 Tab3 里保存的后台报表历史（回退值、人工填写的广告费等）
-      activeMenu.value === 'compare' ? loadRemoteTab3() : Promise.resolve(),
+      page.menu === 'compare' ? loadRemoteTab3() : Promise.resolve(null),
       // 顺便刷新左下角库概况
       refreshInfo(),
     ])
+    if (tab3) page.remoteTab3 = tab3
     if (!res.ok) {
-      queryError.value = res.error
+      page.error = res.error
       return
     }
-    queryError.value = ''
-    analyticsData.value = res.data
-    lastQueryMs.value = res.queryMs
+    page.error = ''
+    page.data = res.data
+    page.queryMs = res.queryMs
   } finally {
-    isQuerying.value = false
+    page.loading = false
   }
 }
 
-async function loadRemoteTab3() {
+async function loadRemoteTab3(): Promise<Tab6ReportHistories | null> {
   const res = await window.browserAPI.tab6.getTab3Reports()
-  if (res.ok) {
-    remoteTab3.value = {
-      dailyOpHistory: res.dailyOpHistory,
-      dataCategoryHistory: res.dataCategoryHistory,
-      rechargeChannelHistory: res.rechargeChannelHistory,
-    }
+  if (!res.ok) return null
+  return {
+    dailyOpHistory: res.dailyOpHistory,
+    dataCategoryHistory: res.dataCategoryHistory,
+    rechargeChannelHistory: res.rechargeChannelHistory,
   }
 }
 
@@ -594,6 +704,20 @@ onMounted(async () => {
 
     <!-- 右侧内容区 -->
     <section class="tab5-main">
+      <div v-if="isConnected" class="page-tabs">
+        <div
+          v-for="p in pages"
+          :key="p.id"
+          class="page-tab"
+          :class="{ active: p.id === activePageId }"
+          :title="p.id === activePageId ? '' : '切回上次的页面（不重新查询）'"
+          @click="activatePage(p.id)"
+        >
+          <span>{{ menuMeta(p.menu).icon }} {{ menuMeta(p.menu).label }}</span>
+          <span v-if="p.loading" class="page-tab-dot" />
+          <button v-if="pages.length > 1" class="page-tab-close" title="关闭" @click.stop="closePage(p.id)">×</button>
+        </div>
+      </div>
       <header class="main-topbar">
         <div class="topbar-left">
           <h2 class="view-title">{{ currentMenuMeta.icon }} {{ currentMenuMeta.label }}</h2>
@@ -660,7 +784,7 @@ onMounted(async () => {
         <span class="status-msg">{{ queryError }}</span>
       </div>
 
-      <div class="main-body">
+      <div ref="mainBodyRef" class="main-body">
         <div v-if="!isConnected && useLocal" class="connect-guide">
           <h3>已断开远程，但本机没有可用的数据</h3>
           <p class="guide-note">本机「数据仓库」（Tab5）未启用或还没有数据。可以在左边重新「连接远程」。</p>
@@ -677,79 +801,82 @@ onMounted(async () => {
         </div>
 
         <template v-else>
-          <Tab5OverviewPanel
-            v-if="activeMenu === 'overview' && siteState"
-            :analytics-data="overviewData"
-            :warehouse-state="siteState"
-            checking-source=""
-            :missing-check-result="null"
-            readonly
-          >
-            <template #after-kpi>
-              <Tab6HomeBoard
-                :key="`home-${activeSiteId}-${useLocal}`"
-                :site-id="activeSiteId"
-                :site-state="siteState"
-                @go="handleHomeGo"
-              />
-            </template>
-          </Tab5OverviewPanel>
+          <!-- 每个打开的页面各自一份，切走的不卸载（挪到可视区上方藏起来，里面的滚动位置也保留） -->
+          <div v-for="p in pages" :key="`${p.id}-${p.nonce}`" class="page-pane" :class="{ 'page-hidden': p.id !== activePageId }">
+            <Tab5OverviewPanel
+              v-if="p.menu === 'overview' && siteState"
+              :analytics-data="overviewDataOf(p)"
+              :warehouse-state="siteState"
+              checking-source=""
+              :missing-check-result="null"
+              readonly
+            >
+              <template #after-kpi>
+                <Tab6HomeBoard
+                  :key="`home-${activeSiteId}-${useLocal}`"
+                  :site-id="activeSiteId"
+                  :site-state="siteState"
+                  @go="handleHomeGo"
+                />
+              </template>
+            </Tab5OverviewPanel>
 
-          <Tab5FourTabComparePanel
-            v-else-if="activeMenu === 'compare'"
-            :local-data="analyticsData"
-            :start-date="startDate"
-            :end-date="endDate"
-            :remote-tab3="remoteTab3"
-            :usd-rate="compareUsdRate"
-            :usd-note="usdNoteText"
-          />
+            <Tab5FourTabComparePanel
+              v-else-if="p.menu === 'compare'"
+              :local-data="p.data"
+              :start-date="p.startDate"
+              :end-date="p.endDate"
+              :remote-tab3="p.remoteTab3"
+              :usd-rate="compareUsdRate"
+              :usd-note="usdNoteText"
+            />
 
-          <Tab6OpsAnalysisPanel
-            v-else-if="activeMenu === 'ops'"
-            :data="analyticsData"
-            :sub-tab="opsSubTab"
-            @update:sub-tab="handleOpsSubTab"
-            :loading="isQuerying"
-            :site-id="activeSiteId"
-            :start-date="startDate"
-            :end-date="endDate"
-          />
+            <Tab6OpsAnalysisPanel
+              v-else-if="p.menu === 'ops'"
+              :data="p.data"
+              :sub-tab="p.opsSubTab"
+              @update:sub-tab="handleOpsSubTab"
+              :loading="p.loading"
+              :site-id="activeSiteId"
+              :start-date="p.startDate"
+              :end-date="p.endDate"
+            />
 
-          <Tab5ChannelsPanel
-            v-else-if="activeMenu === 'channels'"
-            :data="analyticsData"
-            :start-date="startDate"
-            :end-date="endDate"
-            :site-id="activeSiteId"
-            :query="querySourceMembers"
-          />
+            <Tab5ChannelsPanel
+              v-else-if="p.menu === 'channels'"
+              :data="p.data"
+              :start-date="p.startDate"
+              :end-date="p.endDate"
+              :site-id="activeSiteId"
+              :query="querySourceMembers"
+            />
 
-          <Tab5RewardsPanel v-else-if="activeMenu === 'rewards'" :data="analyticsData" />
+            <Tab5RewardsPanel v-else-if="p.menu === 'rewards'" :data="p.data" />
 
-          <Tab6RecallClaimsPanel
-            v-else-if="activeMenu === 'recallClaims'"
-            :key="`claims-${activeSiteId}-${useLocal}`"
-            :site-id="activeSiteId"
-            :local="useLocal"
-          />
-          <Tab6RecallPanel v-else-if="activeMenu === 'recall'" :key="`${activeSiteId}-${useLocal}`" :site-id="activeSiteId" />
+            <Tab6RecallClaimsPanel
+              v-else-if="p.menu === 'recallClaims'"
+              :key="`claims-${activeSiteId}-${useLocal}`"
+              :site-id="activeSiteId"
+              :local="useLocal"
+            />
+            <Tab6RecallPanel v-else-if="p.menu === 'recall'" :key="`${activeSiteId}-${useLocal}`" :site-id="activeSiteId" />
 
-          <Tab5RawOrdersPanel
-            v-else-if="activeMenu === 'orders'"
-            :source="rawSource"
-            :keyword="rawKeyword"
-            :filters="rawFilters"
-            :page="rawPage"
-            :page-size="rawPageSize"
-            :data="analyticsData"
-            @update:source="rawSource = $event"
-            @update:keyword="rawKeyword = $event"
-            @update:filters="rawFilters = $event"
-            @search="rawPage = 1; loadAnalytics()"
-            @reset-filters="handleResetRawFilters"
-            @page-change="handleRawPageChange"
-          />
+            <Tab5RawOrdersPanel
+              v-else-if="p.menu === 'orders'"
+              :source="p.rawSource"
+              :keyword="p.rawKeyword"
+              :filters="p.rawFilters"
+              :page="p.rawPage"
+              :page-size="rawPageSize"
+              :data="p.data"
+              @update:source="rawSource = $event"
+              @update:keyword="rawKeyword = $event"
+              @update:filters="rawFilters = $event"
+              @search="rawPage = 1; loadAnalytics()"
+              @reset-filters="handleResetRawFilters"
+              @page-change="handleRawPageChange"
+            />
+          </div>
         </template>
       </div>
     </section>
@@ -759,6 +886,73 @@ onMounted(async () => {
 <style scoped src="../tab5/styles/tab5Layout.css"></style>
 
 <style scoped>
+.page-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 6px 12px 0;
+  background: #f1f5f9;
+  border-bottom: 1px solid #e2e8f0;
+  overflow-x: auto;
+  flex-shrink: 0;
+}
+.page-tab {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border: 1px solid #e2e8f0;
+  border-bottom: none;
+  border-radius: 8px 8px 0 0;
+  background: #e2e8f0;
+  color: #475569;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.page-tab:hover {
+  background: #f8fafc;
+}
+.page-tab.active {
+  background: #ffffff;
+  color: #0f172a;
+  font-weight: 600;
+}
+.page-tab-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #2563eb;
+}
+.page-tab-close {
+  border: none;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 14px;
+  line-height: 1;
+  padding: 0 2px;
+  cursor: pointer;
+}
+.page-tab-close:hover {
+  color: #dc2626;
+}
+.main-body {
+  position: relative;
+}
+.page-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+/* 藏到可视区上方：不占滚动高度，但还在排版里，里面表格的滚动位置不会丢 */
+.page-hidden {
+  position: absolute;
+  left: 18px;
+  right: 18px;
+  bottom: 100%;
+  visibility: hidden;
+  pointer-events: none;
+}
+
 .conn-label {
   display: block;
   font-size: 12px;

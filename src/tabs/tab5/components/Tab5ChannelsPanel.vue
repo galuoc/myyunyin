@@ -4,6 +4,7 @@ import { formatNumberWithCommas, formatRatioValue } from '../../tab3/utils/forma
 import Tab5ChannelRetentionPanel from './Tab5ChannelRetentionPanel.vue'
 import Tab5ChannelDailyReportPanel from './Tab5ChannelDailyReportPanel.vue'
 import Tab5SourceMembersTable from './Tab5SourceMembersTable.vue'
+import Tab5WinRunawayTable from './Tab5WinRunawayTable.vue'
 
 defineProps<{
   data: {
@@ -136,6 +137,13 @@ const activeSubTab = ref<'overview' | 'retention' | 'daily'>('overview')
     </div>
 
     <Tab5SourceMembersTable
+      v-if="query && startDate && endDate"
+      :start-date="startDate"
+      :end-date="endDate"
+      :site-id="siteId"
+      :query="query"
+    />
+    <Tab5WinRunawayTable
       v-if="query && startDate && endDate"
       :start-date="startDate"
       :end-date="endDate"
