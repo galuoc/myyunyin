@@ -308,6 +308,8 @@ ${schemaText}
 - first_deposit_patron_snapshots：每日首充养客统计快照，payload 为 JSON 文本（可用 json_extract 取字段）。
 - channel_stats：后台「注册渠道统计」，每个 统计日期 report_date + 渠道 channel_id 一行，同时包含后台「渠道留存统计」和「渠道转化统计」两张报表的列。数据按渠道归因，是分析渠道质量、投放效果的首选表。
   - 渠道信息：channel_name 渠道名，channel_type_desc 渠道类型，agent_account 代理账号。
+  - 「官网」「TG」「后台」等是 channel_name 的取值（渠道名），不是访问端：用户问「官网访问量 / 官网注册 / 官网首充」时用 WHERE channel_name = '官网' 过滤，访问量默认取 visit_total；不要把所有渠道的 visit_pc + visit_h5 当成官网访问量。拿不准某个词是渠道名时，先 SELECT DISTINCT channel_name 确认。
+  - users.register_channel 为空的会员，对应后台渠道统计里的「官网」渠道。
   - 留存 / 充值：new_user_count 新增会员，new_agent_count 新增代理，reg_and_pay_user_count 新增且首充人数（当天注册且首充），first_pay_user_count 首充人数，second_pay_user_count / third_pay_user_count 二充 / 三充人数，first_day_second_pay_user_count / first_day_third_pay_user_count 当日首充且二充 / 三充人数，recharge_conversion_rate 充值转换率（百分数数值，如 27.13 表示 27.13%），total_pay_user_count / total_pay_amount 充值人数 / 金额，withdraw_user_count / withdraw_amount 提现人数 / 金额，bet_user_count / bet_amount 投注人数 / 金额，user_net_win_loss 会员输赢（负数表示会员输、平台赢）；*_amount 为对应金额。
   - 转化 / 访问：visit_total / visit_total_new 访问合计 / 新增合计，visit_pc、visit_h5、pwa_visit_android / pwa_visit_ios、app_visit_android / app_visit_ios、fast_app_launch、native_app_launch 为各端访问，带 _new 的为新增；install_app / install_pwa / install_app_fast 为原生 App / PWA / 极速 App 的下载安装点击；op_visit_* / op_click_* / op_install_* / op_register_* 为 OP 落地页访问 / 下载点击 / 安装量 / 注册量（_android 安卓，_ios iOS）；new_user_bet_count 新增且投注人数。
   - 常用转化漏斗：访问(visit_total) → 新增会员(new_user_count) → 新增且首充(reg_and_pay_user_count) → 二充(second_pay_user_count)；汇总多天或多个渠道时先 SUM 再相除，不要对比率字段直接求平均。

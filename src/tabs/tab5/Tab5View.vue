@@ -241,13 +241,15 @@ async function handleResyncSource(payload: {
   startDate?: string
   endDate?: string
   resumePending?: boolean
+  mode?: 'unclaimed'
 }) {
   const updated = await window.browserAPI.tab5.resyncSource(
     payload.source,
     true,
     payload.startDate,
     payload.endDate,
-    payload.resumePending === true
+    payload.resumePending === true,
+    payload.mode
   )
   if (updated) warehouseState.value = updated
   await loadAnalytics()

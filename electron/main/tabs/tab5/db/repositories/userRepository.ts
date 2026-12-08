@@ -62,10 +62,19 @@ export class UserRepository {
         updated_at = excluded.updated_at,
         is_test = excluded.is_test
     `)
+    // 快照里一笔充提都没有的会员：写入后立即用本地订单重算一次
+    const emptySnapshotIds: string[] = []
     withTransaction(this.db, () => {
       for (const r of records) {
-        // 快照水位取「本次接口/报表导出时间 / 最后活跃时间 / 首充时间」三者最大值，确保已计入快照的历史流水绝不重复累加
-        const snapshotTs = Math.max(snapBase, r.lastActiveTs || 0, r.firstRechargeTs || 0)
+        // 快照水位取「本次接口/报表导出时间 / 最后活跃时间 / 首充时间」三者最大值，确保已计入快照的历史流水绝不重复累加。
+        // 例外：快照里充值、提现都是 0（后台还没算进任何充提）时水位记 0，本地所有成功充提都要算。
+        // 后台会员列表的最后活跃时间常比充值统计先更新：刚首充完就被同步到的会员，快照里充值还是 0，
+        // 最后活跃时间却已是首充到账时间，水位落在首充上，这笔首充就既不在快照里、也不会被累加
+        const emptySnapshot =
+          !(r.rechargeCount > 0) && !(r.totalRecharge > 0) && !(r.firstRechargeAmount > 0) &&
+          !(r.withdrawCount > 0) && !(r.totalWithdraw > 0)
+        const snapshotTs = emptySnapshot ? 0 : Math.max(snapBase, r.lastActiveTs || 0, r.firstRechargeTs || 0)
+        if (emptySnapshot && r.userId) emptySnapshotIds.push(r.userId)
         stmt.run(
           r.userId,
           r.account,
@@ -104,6 +113,8 @@ export class UserRepository {
         )
       }
     })
+    // 充值单可能比会员先入库（当时找不到会员没重算），这里补算；本地没有订单的会员不会被改动
+    if (emptySnapshotIds.length > 0) this.recomputeStats([], emptySnapshotIds)
     return { insertedOrUpdated: records.length }
   }
 

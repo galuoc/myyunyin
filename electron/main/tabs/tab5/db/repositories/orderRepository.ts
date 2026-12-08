@@ -226,7 +226,7 @@ export class OrderRepository {
            AND create_ts > 0
            AND create_ts <= ?
            AND updated_at <= ?
-         ORDER BY create_ts DESC
+         ORDER BY updated_at ASC, create_ts DESC
          LIMIT ?`
       )
       .all(createCutoff, recheckCutoff, limit)

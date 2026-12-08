@@ -269,6 +269,14 @@ export class Tab5Controller {
   private onStateChanged?: (siteId: Tab1SiteId) => void
   /** 已经提示过「超过 offset 上限」的桶（天|桶|条数），同一桶不重复提示 */
   private rewardCapWarned = new Set<string>()
+  /** 领取状态对账：整桶重拉后仍对不上的「领取日|大类|远端条数|远端金额」，远端不变就不再重拉 */
+  private rewardClaimNoGain = new Set<string>()
+  /** 充值 / 提现单入库时状态（状态 / 成功标记 / 到账金额）有变化的累计条数，用来算某一步更新了几条状态 */
+  private orderStatusChangedTotal = 0
+  /** 充值 / 提现「完成时间窗口」增量下一轮的起点（毫秒）：上一轮拉到的时间点 − 5 分钟 */
+  private orderWindowFromTs: Partial<Record<'recharges' | 'withdraws', number>> = {}
+  /** 充值 / 提现最近几天自动对账：对完时的远端条数，没变化就不再对 */
+  private orderReconcileCache = new Map<string, number>()
   /** 超过 offset 上限、已经拉过一遍的「天|大类」：自动对账不再重复拉（存在 userData，重启也记得），读的时候才加载 */
   private rewardCapDone: Set<string> | null = null
 
@@ -842,10 +850,15 @@ export class Tab5Controller {
     resetBackfill = true,
     customStartDate?: string,
     customEndDate?: string,
-    resumePending = false
+    resumePending = false,
+    /** 'unclaimed'：优惠明细所选时间段内本地仍未领取的记录，按会员 ID 逐个查一遍刷新领取状态 */
+    mode?: 'unclaimed'
   ): Promise<Tab5StatePayload> {
     const cfg = TAB5_SYNC_SOURCES.find((c) => c.source === source)
     if (!cfg) return this.getPayload()
+    if (mode === 'unclaimed' && source === 'rewards') {
+      return this.resyncUnclaimed(customStartDate, customEndDate)
+    }
     if (this.isSyncing) {
       this.pushLog(false, `当前正在同步中，请稍后再单独重同步 [${cfg.label}]`)
       this.broadcastState()
@@ -926,6 +939,74 @@ export class Tab5Controller {
       this.broadcastState()
     }
 
+    return this.getPayload()
+  }
+
+  /**
+   * 优惠明细「未领取同步」：所选创建日期段内本地仍是「未领取」的记录（所有大类），会员 ID 去重后
+   * 按会员 ID（searchType=1）一个一个查（不并发），按创建时间查整个日期段、不分大类，查到的整页入库刷新领取状态
+   */
+  private async resyncUnclaimed(customStartDate?: string, customEndDate?: string): Promise<Tab5StatePayload> {
+    const label = '未领取同步'
+    if (this.isSyncing) {
+      this.pushLog(false, `当前正在同步中，请稍后再点 [${label}]`)
+      this.broadcastState()
+      return this.getPayload()
+    }
+    const isDate = (d?: string) => Boolean(d && /^\d{4}-\d{2}-\d{2}$/.test(d))
+    const endDate = isDate(customEndDate) ? customEndDate! : getUtc7DateString(0)
+    const startDate = isDate(customStartDate) ? customStartDate! : endDate
+    const t0 = Date.now()
+
+    this.isSyncing = true
+    this.resyncingSource = 'rewards'
+    this.shouldStopCurrentCycle = false
+    this.activeSourceStatus.clear()
+    this.statusText = `正在同步未领取优惠 ${startDate} ~ ${endDate}...`
+    this.broadcastState()
+
+    const pageSize = 100
+    const out = { requests: 0, done: 0, inserted: 0, changed: 0 }
+    try {
+      const { userIds, rows: unclaimedBefore } = this.db.rewards.unclaimedUserIdsByCreateRange(startDate, endDate)
+      for (const uid of userIds) {
+        if (this.shouldStopCurrentCycle) break
+        if (out.done % 10 === 0) {
+          this.updateSourceStatus('rewards', `[${label}] 按会员 ID 查 ${out.done}/${userIds.length}`)
+        }
+        for (let p = 1; !this.shouldStopCurrentCycle; p++) {
+          const res = await this.fetchSourcePage(
+            'rewards', p, pageSize, startDate, endDate, pageSize, '', '', false, 2, uid, 1
+          )
+          out.requests++
+          if (res.rows.length > 0) {
+            const diff = this.db.rewards.upsert(this.mapRewardRecords(res.rows))
+            out.inserted += diff.inserted
+            out.changed += diff.changed
+          }
+          if (res.rows.length < pageSize || p * pageSize >= res.total) break
+        }
+        out.done++
+      }
+      const unclaimedAfter = this.db.rewards.unclaimedUserIdsByCreateRange(startDate, endDate).rows
+      this.lastSyncTimeText = formatNowTimeText()
+      const stoppedNote = this.shouldStopCurrentCycle ? `（已手动停止，查到第 ${out.done}/${userIds.length} 个）` : ''
+      const msg =
+        `[${label} ${startDate}~${endDate}] 未领取 ${unclaimedBefore} 条（${userIds.length} 个会员），` +
+        `按会员 ID 查 ${out.done} 个（${out.requests} 次请求），+${out.inserted}新 ${out.changed}更新，` +
+        `未领取 ${unclaimedBefore}→${unclaimedAfter}，耗时 ${((Date.now() - t0) / 1000).toFixed(1)}s${stoppedNote}`
+      this.statusText = msg
+      this.pushLog(true, msg)
+    } catch (err: any) {
+      const msg = `[${label}] 失败: ${err?.message || '请求失败'}（已查 ${out.done} 个会员）`
+      this.statusText = msg
+      this.pushLog(false, msg)
+    } finally {
+      this.activeSourceStatus.clear()
+      this.resyncingSource = ''
+      this.isSyncing = false
+      this.broadcastState()
+    }
     return this.getPayload()
   }
 
@@ -1586,13 +1667,17 @@ export class Tab5Controller {
     offsetStep?: number,
     extraTaskType?: number | '',
     extraIsGet?: number | '',
-    sortByGetTimeDesc = false,
+    sortByGetTimeDesc: boolean | 'asc' = false,
     /**
      * 时间口径。优惠明细 timeType：1 创建时间（默认）/ 2 领取时间；
      * 充值、提现 timeSearchType：1 下单时间 / 2 完成时间（默认）
      */
-    timeType?: 1 | 2
-  ): Promise<{ total: number; rows: any[] }> {
+    timeType?: 1 | 2,
+    /** 优惠明细按会员筛选的值，空为不筛 */
+    searchValue = '',
+    /** 优惠明细 searchType：1 会员 ID / 2 会员账号（默认） */
+    searchType: 1 | 2 = 2
+  ): Promise<{ total: number; rows: any[]; sumAmount?: number }> {
     const rewardTimeType = timeType ?? 1
     const orderTimeSearchType = String(timeType ?? 2)
     const step = offsetStep && offsetStep > 0 ? offsetStep : pageSize
@@ -1735,13 +1820,15 @@ export class Tab5Controller {
         startDate
       )}&endTime=${encodeURIComponent(
         endDate
-      )}&searchType=2&searchValue=&taskType=${encodeURIComponent(
+      )}&searchType=${searchType}&searchValue=${encodeURIComponent(searchValue)}&taskType=${encodeURIComponent(
         taskTypeParam
       )}&currency=&taskSonType=&isGet=${encodeURIComponent(
         isGetParam
       )}&timeType=${rewardTimeType}&testTierFilter=2${
-        // 默认按记录 id 倒序；按领取时间倒序时新领取的记录（无论哪天创建）总在最前面，用于每分钟增量
-        sortByGetTimeDesc ? '&sortField=getTime&sortDirection=desc' : ''
+        // 默认按记录 id 倒序；按领取时间倒序时新领取的记录（无论哪天创建）总在最前面，用于增量；'asc' 正序用于超过 offset 上限时从另一头补拉
+        sortByGetTimeDesc
+          ? `&sortField=getTime&sortDirection=${sortByGetTimeDesc === 'asc' ? 'asc' : 'desc'}`
+          : ''
         }&_=${Date.now()}`
       const resp = await this.requestTab1Json({
         pathnameAndSearch: qs,
@@ -1750,9 +1837,12 @@ export class Tab5Controller {
       if (!resp || resp.code !== 200) {
         throw new Error(resp?.msg || `/rewardRecord/list 第 ${pageNumber} 页请求失败`)
       }
+      const sumRaw = resp.data?.totalPrizeNumFormat
       return {
         total: Number(resp.data?.total ?? 0),
         rows: Array.isArray(resp.data?.list) ? resp.data.list : [],
+        // 筛选条件下的彩金合计（和后台列表顶部合计一致）；接口没给就是 undefined
+        sumAmount: sumRaw === undefined || sumRaw === null || sumRaw === '' ? undefined : parseMoney(sumRaw),
       }
     } finally {
       // 每次请求完成后统一停顿 100ms (TAB5_PAGE_DELAY_MS)，避免高频刷爆服务器
@@ -1897,6 +1987,7 @@ export class Tab5Controller {
         })
       }
       const res = this.db.orders.upsertRecharges(records)
+      this.orderStatusChangedTotal += res.statusChangedCount
       // 仅对新增成功单、或状态/金额发生变更（含 0→1 待支付转成功 与 1→0 冲正/撤销）的会员触发幂等重算
       if (res.affectedAccounts.length > 0 || res.affectedUserIds.length > 0) {
         this.db.users.recomputeStats(res.affectedAccounts, res.affectedUserIds)
@@ -1965,6 +2056,7 @@ export class Tab5Controller {
         })
       }
       const res = this.db.orders.upsertWithdraws(records)
+      this.orderStatusChangedTotal += res.statusChangedCount
       // 仅对新增成功单、或状态/金额发生变更（含 0→1 审核通过出款 与 1→0 退单/驳回）的会员触发幂等重算
       if (res.affectedAccounts.length > 0 || res.affectedUserIds.length > 0) {
         this.db.users.recomputeStats(res.affectedAccounts, res.affectedUserIds)
@@ -2208,6 +2300,100 @@ export class Tab5Controller {
       this.markRewardCapDone(day, tType, label, remoteTotal)
     }
     return { missingRows: [...missingRows, ...res.missingRows], requests: requests + res.requests }
+  }
+
+  /**
+   * 领取状态对账（按领取日，timeType=1 只含已领取）：最近几天已结束的领取日，远端已领取条数 / 彩金合计和本地对不上时，
+   * 按大类找出对不上的，再按领取时间倒序（不够再正序，两头合计最多 2 万条）整页重拉入库，刷新漏掉的领取状态。
+   * 创建日对账只比条数，领取前后条数不变，发现不了领取状态漏更新，所以单独对一遍。
+   * 某大类整桶拉完仍对不上，记下远端条数 / 金额，没变化就不再重拉。
+   */
+  private async reconcileRewardsClaimedRecent(label: string, endDate: string, days = 3): Promise<void> {
+    const same = (remote: { count: number; amount?: number }, local: { count: number; amount: number }) =>
+      remote.count === local.count &&
+      // 后台合计保留 2 位、本地按 4 位累加，差半块以内算一致（单条返水远大于这个数）
+      (remote.amount === undefined || Math.abs(remote.amount - local.amount) < 0.5)
+    for (let i = 1; i <= days && !this.shouldStopCurrentCycle; i++) {
+      const day = addDaysToDate(endDate, -i)
+      const probe = await this.fetchSourcePage('rewards', 1, 1, day, day, 1, '', '', false, 1)
+      const localByType = this.db.rewards.sumByGetDayTaskType(day)
+      const localAll = { count: 0, amount: 0 }
+      for (const v of localByType.values()) {
+        localAll.count += v.count
+        localAll.amount += v.amount
+      }
+      if (same({ count: probe.total, amount: probe.sumAmount }, localAll)) continue
+      const dayKey = `${day}|*|${probe.total}|${probe.sumAmount ?? ''}`
+      if (this.rewardClaimNoGain.has(dayKey)) continue
+
+      let fixed = 0
+      let stillDiff = false
+      for (const tType of REWARD_SPLIT_TYPES) {
+        if (this.shouldStopCurrentCycle) return
+        this.updateSourceStatus('rewards', `[${label}] 领取对账 ${day} 大类${tType}`)
+        const tProbe = await this.fetchSourcePage('rewards', 1, 1, day, day, 1, tType, '', false, 1)
+        const remote = { count: tProbe.total, amount: tProbe.sumAmount }
+        const localNow = () => this.db.rewards.sumByGetDayTaskType(day).get(tType) || { count: 0, amount: 0 }
+        if (same(remote, localNow())) continue
+        const key = `${day}|${tType}|${remote.count}|${remote.amount ?? ''}`
+        if (this.rewardClaimNoGain.has(key)) {
+          stillDiff = true
+          continue
+        }
+        const before = localNow()
+        const pageSize = 100
+        const capPages = Math.floor(REWARD_OFFSET_CAP / pageSize)
+        // 先倒序（最多 1 万条），追不平再正序：超过 offset 上限的部分从另一头补；同一秒大量领取时顺序不固定，两头都拉更稳
+        const passes: (true | 'asc')[] = [true, 'asc']
+        let caughtUp = false
+        for (const dir of passes) {
+          const pages = Math.min(Math.ceil(remote.count / pageSize), capPages)
+          for (let p = 1; p <= pages && !this.shouldStopCurrentCycle; p++) {
+            this.updateSourceStatus(
+              'rewards',
+              `[${label}] 领取对账 ${day} 大类${tType} ${dir === 'asc' ? '正序' : '倒序'}第${p}/${pages}页`
+            )
+            const res = await this.fetchSourcePage('rewards', p, pageSize, day, day, pageSize, tType, '', dir, 1)
+            if (res.rows.length === 0) break
+            this.mapAndUpsert('rewards', res.rows)
+            if (same(remote, localNow())) {
+              caughtUp = true
+              break
+            }
+          }
+          if (caughtUp || this.shouldStopCurrentCycle) break
+        }
+        const after = localNow()
+        const gained = after.count - before.count
+        if (gained > 0 || Math.abs(after.amount - before.amount) >= 0.01) {
+          fixed += Math.max(gained, 0)
+          this.pushLog(
+            true,
+            `[${label}] 领取对账 ${day} 大类${tType}：远端 ${remote.count} 条${remote.amount !== undefined ? `/${remote.amount.toFixed(2)}` : ''}，本地 ${before.count}→${after.count} 条 ${before.amount.toFixed(2)}→${after.amount.toFixed(2)}`
+          )
+        }
+        if (!caughtUp && !this.shouldStopCurrentCycle) {
+          stillDiff = true
+          this.rewardClaimNoGain.add(key)
+          this.pushLog(
+            false,
+            `[${label}] 领取对账 ${day} 大类${tType} 整桶重拉后仍对不上：远端 ${remote.count} 条${remote.amount !== undefined ? `/${remote.amount.toFixed(2)}` : ''}，本地 ${after.count} 条/${after.amount.toFixed(2)}，远端不变前不再重拉`
+          )
+        }
+      }
+      // 整天还是对不上（某大类拉不平，或差在 REWARD_SPLIT_TYPES 以外的大类）：远端不变前不再逐类探测
+      if (!this.shouldStopCurrentCycle) {
+        const localEnd = { count: 0, amount: 0 }
+        for (const v of this.db.rewards.sumByGetDayTaskType(day).values()) {
+          localEnd.count += v.count
+          localEnd.amount += v.amount
+        }
+        if (stillDiff || !same({ count: probe.total, amount: probe.sumAmount }, localEnd)) {
+          this.rewardClaimNoGain.add(dayKey)
+        }
+      }
+      if (fixed > 0) this.pushLog(true, `[${label}] 领取对账 ${day} 共补上 ${fixed} 条领取状态`)
+    }
   }
 
   /**
@@ -2665,7 +2851,12 @@ export class Tab5Controller {
   private async syncRewardsIncremental(
     label: string,
     endDate: string,
-    timeType: 1 | 2
+    timeType: 1 | 2,
+    /**
+     * 按领取时间增量：至少翻到领取时间早于这个时间点才停（上一轮已入库的最新领取时间 − 5 分钟）。
+     * 只看「末尾 20 条有没有变化」会停早：同一秒大量领取时顺序不固定，且按创建时间那遍刚更新过的记录会被当成「没变化」
+     */
+    stopBeforeGetTs = 0
   ): Promise<{ pages: number; inserted: number; changed: number }> {
     const modeText = timeType === 2 ? '创建时间' : '领取时间'
     const pageSize = 100
@@ -2698,7 +2889,15 @@ export class Tab5Controller {
       const tailChanged = res.rows
         .slice(-INCREMENTAL_TAIL_ROWS)
         .some((r) => diff.changedKeys.has(this.rawRowKey('rewards', r)))
-      if (res.rows.length < pageSize || page * pageSize >= res.total || !tailChanged) {
+      // 本页还没翻过水位线：继续翻（接口没按领取时间倒序返回时退回只看末尾变化）
+      let beforeWatermark = false
+      if (timeType === 1 && stopBeforeGetTs > 0 && res.rows.length > 0) {
+        const firstTs = parseTimestampMs(res.rows[0]?.getTime ?? res.rows[0]?.getTimeFormatter ?? '')
+        const last = res.rows[res.rows.length - 1]
+        const lastTs = parseTimestampMs(last?.getTime ?? last?.getTimeFormatter ?? '')
+        beforeWatermark = lastTs > 0 && firstTs >= lastTs && lastTs >= stopBeforeGetTs
+      }
+      if (res.rows.length < pageSize || page * pageSize >= res.total || (!tailChanged && !beforeWatermark)) {
         hitCap = false
         break
       }
@@ -2732,14 +2931,25 @@ export class Tab5Controller {
     } catch { }
 
     // 2. 每分钟增量（不分大类）：先按创建时间拉（含未领取），再按领取时间查一遍更新领取状态；整页无新增/无状态更新即停
+    // 领取时间水位线要在按创建时间那遍之前取：那遍会把刚领取的记录先更新掉，之后再取会把水位线推过还没更新的记录
+    const lastGetTs = parseTimestampMs(this.db.rewards.maxGetTime())
+    const stopBeforeGetTs = lastGetTs > 0 ? lastGetTs - 5 * 60_000 : 0
     const incCreate = await this.syncRewardsIncremental(label, endDate, 2)
     const incGet = this.shouldStopCurrentCycle
       ? { pages: 0, inserted: 0, changed: 0 }
-      : await this.syncRewardsIncremental(label, endDate, 1)
+      : await this.syncRewardsIncremental(label, endDate, 1, stopBeforeGetTs)
 
     // 3. 自动对账最近 7 天：同步中断/休眠一段时间后自动补齐空窗期（远端总数不变时仅 1 次请求）
     if (!this.shouldStopCurrentCycle) {
       await this.autoReconcileRecent('rewards', endDate)
+    }
+    // 4. 领取状态对账最近 3 个已结束的领取日：条数 + 金额都和后台对上（远端没变化时每天 1 次请求）
+    if (!this.shouldStopCurrentCycle) {
+      try {
+        await this.reconcileRewardsClaimedRecent(label, endDate)
+      } catch (err: any) {
+        this.pushLog(false, `[${label}] 领取状态对账失败: ${err?.message || err}`)
+      }
     }
 
     const afterCount = this.db.maintenance.getCounts().rewards
@@ -3039,6 +3249,16 @@ export class Tab5Controller {
       const createPages = Math.max(1, Math.ceil(createP1.total / actualStep))
       pagesByCreate = await catchup(1, createTailNew, createPages, '按下单时间')
     }
+    // 充值 / 提现：按完成时间窗口（上一轮到现在）整段拉一遍 + 最近 3 天按条数自动对账
+    let windowNote = ''
+    if ((source === 'recharges' || source === 'withdraws') && !this.shouldStopCurrentCycle) {
+      const w = await this.syncOrdersCompletedWindow(source, label, pageSize)
+      if (w.statusChanged > 0) windowNote = ` 窗口${w.rows}条/状态更新${w.statusChanged}`
+      if (!this.shouldStopCurrentCycle) {
+        const added = await this.autoReconcileOrdersRecent(source, label, endDate)
+        if (added > 0) windowNote += ` 对账补${added}`
+      }
+    }
     const catchupPage = Math.max(pagesByComplete, pagesByCreate) + 1
 
     const afterCount = this.db.maintenance.getCounts()[source]
@@ -3054,7 +3274,65 @@ export class Tab5Controller {
     return {
       netAdded: Math.max(0, afterCount - beforeCount),
       localTotal: afterCount,
-      progressText: catchupPage > 2 ? `增量追平(${catchupPage - 1}页)` : '增量正常',
+      progressText: (catchupPage > 2 ? `增量追平(${catchupPage - 1}页)` : '增量正常') + windowNote,
+    }
+  }
+
+  /**
+   * 充值 / 提现「完成时间窗口」增量：按完成时间（timeSearchType=2）把「上一轮拉到的时间点 − 5 分钟 ~ 现在」整段翻完。
+   * 列表按订单号倒序，下单很久后才出结果的单（支付中转成功、支付超时后补单成功、提现审核很久才出款）在普通增量里
+   * 会被压到后面几页翻不到；按完成时间段筛，不管订单号多老，只要这段时间内出了结果就一定在里面。
+   * 首轮（应用刚启动）从 6 小时前开始；停机太久最多往回 48 小时，更早的交给最近 3 天自动对账 / 查缺补漏
+   */
+  private async syncOrdersCompletedWindow(
+    source: 'recharges' | 'withdraws',
+    label: string,
+    pageSize: number
+  ): Promise<{ rows: number; statusChanged: number }> {
+    const now = Date.now()
+    const from = Math.max(this.orderWindowFromTs[source] ?? now - 6 * 3600_000, now - 48 * 3600_000)
+    const s = formatTimeText('', from)
+    const e = formatTimeText('', now + 60_000)
+    const changedBefore = this.orderStatusChangedTotal
+    let rows = 0
+    let total = 0
+    for (let p = 1; p <= 500 && !this.shouldStopCurrentCycle; p++) {
+      this.updateSourceStatus(source, `[${label}] 完成时间窗口 ${s.slice(5)} ~ 现在 第${p}页`)
+      const res = await this.fetchSourcePage(source, p, pageSize, s, e, undefined, undefined, undefined, false, 2)
+      total = res.total
+      if (res.rows.length === 0) break
+      this.mapAndUpsert(source, res.rows)
+      rows += res.rows.length
+      if (res.rows.length < pageSize || p * pageSize >= total) break
+    }
+    if (!this.shouldStopCurrentCycle) this.orderWindowFromTs[source] = now - 5 * 60_000
+    return { rows, statusChanged: this.orderStatusChangedTotal - changedBefore }
+  }
+
+  /**
+   * 充值 / 提现最近 3 个已结束的日子（按完成时间）自动对账：远端条数比本地多就二分定位补齐（reconcileOrdersByTime）；
+   * 对完记下远端条数，没变化就只花 1 次请求。返回补进来的条数
+   */
+  private async autoReconcileOrdersRecent(
+    source: 'recharges' | 'withdraws',
+    label: string,
+    endDate: string
+  ): Promise<number> {
+    const start = addDaysToDate(endDate, -3)
+    const end = addDaysToDate(endDate, -1)
+    const key = `${source}:${start}~${end}`
+    try {
+      const probe = await this.fetchSourcePage(source, 1, 1, start, end, 1)
+      if (this.orderReconcileCache.get(key) === probe.total) return 0
+      const res = await this.reconcileOrdersByTime(source, start, end, true)
+      if (res.missingRows.length > 0) {
+        this.pushLog(true, `[${label}] 自动对账 ${start}~${end} 发现缺漏 ${res.missingRows.length} 条，已补齐`)
+      }
+      if (!this.shouldStopCurrentCycle) this.orderReconcileCache.set(key, probe.total)
+      return res.missingRows.length
+    } catch (err: any) {
+      this.pushLog(false, `[${label}] 自动对账 ${start}~${end} 失败: ${err?.message || err}`)
+      return 0
     }
   }
 
@@ -3344,8 +3622,7 @@ export class Tab5Controller {
    * 不补历史日期（事后补算的二存/三存已不是当时的数字），错过的日期就空着。
    * 放在同步轮次成功结束后执行，保证快照用的是刚同步完的数据；盈利表依赖当天日运营报表，没有就等下一轮。
    * 每轮都按数据库判断昨天是否已有快照，缺了（如之前同步失败、快照被删）就在本轮立即补生成。
-   * 生成前整天重拉一遍昨天的充值/提现单：「支付超时」后被平台补单成功的订单不会被增量同步和超时复查覆盖，
-   * 不重拉的话充值总额会比日运营报表少
+   * 补单成功等晚出结果的订单已由「完成时间窗口」增量实时覆盖，生成前不再整天重拉
    */
   private async generatePatronSnapshots(): Promise<void> {
     if (getUtc7HHMM() < PATRON_SNAPSHOT_TIME) return
@@ -3354,12 +3631,6 @@ export class Tab5Controller {
     if (this.db.patronSnapshots.getDates(yesterday, yesterday).size > 0) return
     if (this.db.dailyOp.getRange(yesterday, yesterday).length === 0) return
     try {
-      for (const cfg of TAB5_SYNC_SOURCES) {
-        if (cfg.source !== 'recharges' && cfg.source !== 'withdraws') continue
-        await this.resyncSourceOneDay(cfg.source, `快照前重拉${cfg.label}`, cfg.pageSize, yesterday)
-        this.updateSourceStatus(cfg.source, '')
-        if (this.shouldStopCurrentCycle) return
-      }
       const created = this.db.report.ensureFirstDepositPatronSnapshots(yesterday, yesterday)
       if (created.length > 0) this.pushLog(true, `已生成首充养客统计快照（${yesterday}）`)
     } catch (err: any) {
@@ -4173,6 +4444,9 @@ export class Tab5Controller {
       return { ok: false, error: msg }
     }
     this.autoReconcileCache.clear()
+    this.orderReconcileCache.clear()
+    this.orderWindowFromTs = {}
+    this.rewardClaimNoGain.clear()
     this.channelStatsBackfillTried.clear()
     this.channelStatsRefreshedDay = ''
     this.lastSyncTimeText = `${formatNowTimeText()}（从远程同步整库）`

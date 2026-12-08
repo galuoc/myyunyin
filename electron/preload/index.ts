@@ -192,7 +192,8 @@ contextBridge.exposeInMainWorld('browserAPI', {
       resetBackfill = true,
       startDate?: string,
       endDate?: string,
-      resumePending = false
+      resumePending = false,
+      mode?: 'unclaimed'
     ) =>
       ipcRenderer.invoke('tab5:resync-source', {
         source,
@@ -200,6 +201,7 @@ contextBridge.exposeInMainWorld('browserAPI', {
         startDate,
         endDate,
         resumePending,
+        mode,
       }),
     stopSync: () => ipcRenderer.invoke('tab5:stop-sync'),
     setRetentionDays: (days: number) => ipcRenderer.invoke('tab5:set-retention-days', days),

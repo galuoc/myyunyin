@@ -114,6 +114,42 @@ export class RewardRepository {
   }
 
   /**
+   * rewards 某个领取日期（含跨天领取）按大类统计本地已领取条数与金额，用于和远端 timeType=1 的条数 / 金额合计对账
+   */
+  public sumByGetDayTaskType(day: string): Map<number, { count: number; amount: number }> {
+    const rows: any[] = this.db
+      .prepare(
+        `SELECT task_type AS t, COUNT(*) AS c, COALESCE(SUM(prize_amount), 0) AS a FROM rewards
+         WHERE is_claimed = 1 AND get_time >= ? AND get_time <= ? GROUP BY task_type`
+      )
+      .all(`${day} 00:00:00`, `${day} 23:59:59`)
+    return new Map(rows.map((r) => [Number(r.t), { count: Number(r.c ?? 0), amount: Number(r.a ?? 0) }]))
+  }
+
+  /** 创建日期段内（所有大类）本地仍是未领取的记录条数，及其会员 ID（去重，按条数从多到少） */
+  public unclaimedUserIdsByCreateRange(startDate: string, endDate: string): { userIds: string[]; rows: number } {
+    const rows: any[] = this.db
+      .prepare(
+        `SELECT user_id AS u, COUNT(*) AS c FROM rewards
+         WHERE event_date >= ? AND event_date <= ? AND is_claimed = 0 AND user_id <> ''
+         GROUP BY user_id ORDER BY c DESC`
+      )
+      .all(startDate, endDate)
+    return {
+      userIds: rows.map((r) => String(r.u)),
+      rows: rows.reduce((s, r) => s + Number(r.c ?? 0), 0),
+    }
+  }
+
+  /** 本地最新的领取时间（'YYYY-MM-DD HH:mm:ss'），没有返回 '' */
+  public maxGetTime(): string {
+    const row: any = this.db
+      .prepare(`SELECT MAX(get_time) AS g FROM rewards WHERE is_claimed = 1 AND get_time <> ''`)
+      .get()
+    return String(row?.g ?? '')
+  }
+
+  /**
    * rewards 按领取日期(get_time)统计本地条数，与远端 timeType=1（按领取时间筛选）口径一致
    */
   public countByGetDay(startDate: string, endDate: string): number {

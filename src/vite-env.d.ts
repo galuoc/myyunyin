@@ -310,7 +310,8 @@ export interface BrowserAPI {
       resetBackfill?: boolean,
       startDate?: string,
       endDate?: string,
-      resumePending?: boolean
+      resumePending?: boolean,
+      mode?: 'unclaimed'
     ) => Promise<Tab5WarehouseState>
     stopSync: () => Promise<Tab5WarehouseState>
     setRetentionDays: (days: number) => Promise<Tab5WarehouseState>

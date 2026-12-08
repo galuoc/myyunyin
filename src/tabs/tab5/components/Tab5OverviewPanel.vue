@@ -28,7 +28,13 @@ const emit = defineEmits<{
   (e: 'check-missing', payload: { source: Tab5SyncSource; startDate: string; endDate: string }): void
   (
     e: 'resync-source',
-    payload: { source: Tab5SyncSource; startDate?: string; endDate?: string; resumePending?: boolean }
+    payload: {
+      source: Tab5SyncSource
+      startDate?: string
+      endDate?: string
+      resumePending?: boolean
+      mode?: 'unclaimed'
+    }
   ): void
   (e: 'stop-sync'): void
   (e: 'clear-table', source: Tab5SyncSource): void
@@ -44,14 +50,15 @@ const channelStats = computed(() => props.warehouseState.channelStats)
 // 左上角「数据处理与同步管理」弹窗开关（默认隐藏）
 const showSyncDrawer = ref(false)
 
-const dateModalMode = ref<'check' | 'resync' | ''>('')
+// unclaimed：优惠明细所选时间段内本地未领取的记录，按会员 ID 一个一个查，刷新领取状态
+const dateModalMode = ref<'check' | 'resync' | 'unclaimed' | ''>('')
 const dateModalSource = ref<Tab5SyncSource | typeof CHANNEL_STATS_SOURCE | ''>('')
 const dateModalLabel = ref('')
 const modalStartDate = ref(getUtc7DateByOffset(0))
 const modalEndDate = ref(getUtc7DateByOffset(0))
 const resyncAllWindow = ref(false)
 
-function openDateModal(mode: 'check' | 'resync', source: Tab5SyncSource | typeof CHANNEL_STATS_SOURCE, label: string) {
+function openDateModal(mode: 'check' | 'resync' | 'unclaimed', source: Tab5SyncSource | typeof CHANNEL_STATS_SOURCE, label: string) {
   dateModalMode.value = mode
   dateModalSource.value = source
   dateModalLabel.value = label
@@ -110,6 +117,8 @@ function submitDateModal() {
   }
   if (mode === 'check') {
     emit('check-missing', { source: s, startDate: start, endDate: end })
+  } else if (mode === 'unclaimed') {
+    emit('resync-source', { source: s, startDate: start, endDate: end, mode: 'unclaimed' })
   } else {
     emit(
       'resync-source',
@@ -482,6 +491,15 @@ const rebateSummary = computed(() => {
                         ↻ 重同步<span v-if="warehouseState.pendingResyncs?.[s.source]" class="highlight-amber">（未完成）</span>
                       </button>
                       <button
+                        v-if="s.source === 'rewards' && !(warehouseState.isSyncing && warehouseState.resyncingSource === s.source)"
+                        class="btn-mini btn-resync"
+                        :disabled="Boolean(checkingSource) || warehouseState.isSyncing"
+                        title="所选时间段内本地仍未领取的优惠（所有大类），按会员 ID 一个一个查，刷新领取状态"
+                        @click="openDateModal('unclaimed', s.source, '优惠明细未领取')"
+                      >
+                        ↻ 未领取同步
+                      </button>
+                      <button
                         class="btn-mini btn-danger"
                         :disabled="Boolean(checkingSource) || warehouseState.isSyncing"
                         :title="`清空「${s.label}」本地全部数据并重置回溯进度`"
@@ -638,7 +656,14 @@ const rebateSummary = computed(() => {
     <div class="modal-card">
       <div class="modal-header">
         <span>
-          {{ dateModalMode === 'check' ? '🔍 查缺漏并补齐' : '↻ 单独重新同步' }} — {{ dateModalLabel }}
+          {{
+            dateModalMode === 'check'
+              ? '🔍 查缺漏并补齐'
+              : dateModalMode === 'unclaimed'
+                ? '↻ 未领取同步'
+                : '↻ 单独重新同步'
+          }}
+          — {{ dateModalLabel }}
         </span>
         <button class="modal-close" @click="closeDateModal">×</button>
       </div>
@@ -670,6 +695,9 @@ const rebateSummary = computed(() => {
           <template v-if="dateModalMode === 'check'">
             仅在所选时间段内二分比对远端与本地主键，发现缺漏自动补齐（核对过程中可随时点击「⏹ 停止核对」中止）。
           </template>
+          <template v-else-if="dateModalMode === 'unclaimed'">
+            所选创建日期段内本地仍是「未领取」的优惠记录（所有大类），按会员 ID 去重后一个一个查（不并发），查到的记录刷新领取状态；会员多时耗时较长，可随时点击「⏹ 停止」。
+          </template>
           <template v-else>
             仅重新拉取并覆盖更新所选时间段内的「{{ dateModalLabel }}」数据，不影响其他表与其他日期（拉取中可随时点击「⏹ 停止」）。
           </template>
@@ -678,7 +706,13 @@ const rebateSummary = computed(() => {
       <div class="modal-footer">
         <button class="btn-mini" @click="closeDateModal">取消</button>
         <button class="btn-mini btn-primary-modal" @click="submitDateModal">
-          {{ dateModalMode === 'check' ? '🔍 确认开始核对' : '↻ 确认开始重同步' }}
+          {{
+            dateModalMode === 'check'
+              ? '🔍 确认开始核对'
+              : dateModalMode === 'unclaimed'
+                ? '↻ 确认开始未领取同步'
+                : '↻ 确认开始重同步'
+          }}
         </button>
       </div>
     </div>
