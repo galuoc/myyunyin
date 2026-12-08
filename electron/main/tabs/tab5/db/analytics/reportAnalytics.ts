@@ -151,19 +151,41 @@ export class ReportAnalytics {
 
     const catByDate = new Map<
       string,
-      Record<number, { prizeAmount: number; claimedCount: number; participantCount: number }>
+      Record<number, { prizeAmount: number; claimedCount: number; participantCount: number; claimedAmount: number }>
     >()
+    const cellOf = (d: string, colKey: number) => {
+      if (!catByDate.has(d)) catByDate.set(d, {})
+      const bucket = catByDate.get(d)!
+      return (bucket[colKey] ??= { prizeAmount: 0, claimedCount: 0, participantCount: 0, claimedAmount: 0 })
+    }
     for (const r of rewardRows) {
       const d = String(r.d || '')
       if (!d) continue
-      if (!catByDate.has(d)) catByDate.set(d, {})
-      const bucket = catByDate.get(d)!
-      const colKey = Number(r.colKey ?? 0)
-      bucket[colKey] = {
-        prizeAmount: Number(Number(r.prizeAmount ?? 0).toFixed(2)),
-        claimedCount: Number(r.claimedCount ?? 0),
-        participantCount: Number(r.participantCount ?? 0),
-      }
+      const cell = cellOf(d, Number(r.colKey ?? 0))
+      cell.prizeAmount = Number(Number(r.prizeAmount ?? 0).toFixed(2))
+      cell.claimedCount = Number(r.claimedCount ?? 0)
+      cell.participantCount = Number(r.participantCount ?? 0)
+    }
+
+    // 领取金额：按领取时间（get_time）算在领取那天，前几天发、这天领的也算这天
+    const claimedRows: any[] = this.db
+      .prepare(
+        `SELECT substr(get_time, 1, 10) AS d,
+                CASE
+                  WHEN task_type = 6 AND task_son_type = 53 THEN 653
+                  WHEN task_type = 6 AND task_son_type = 52 THEN 652
+                  ELSE task_type
+                END AS colKey,
+                COALESCE(SUM(prize_amount), 0) AS claimedAmount
+         FROM rewards
+         WHERE is_claimed = 1 AND get_time != '' AND substr(get_time, 1, 10) >= ? AND substr(get_time, 1, 10) <= ?
+         GROUP BY d, colKey`
+      )
+      .all(startDate, endDate)
+    for (const r of claimedRows) {
+      const d = String(r.d || '')
+      if (!d) continue
+      cellOf(d, Number(r.colKey ?? 0)).claimedAmount = Number(Number(r.claimedAmount ?? 0).toFixed(2))
     }
 
     // 合并本地 patrons 表的当日「手动开启 (op_type=1)」预设养客总额作为 taskType=15「养客」（人数按 userId 去重）
@@ -181,14 +203,15 @@ export class ReportAnalytics {
     for (const pr of patronDayRows) {
       const d = String(pr.d || '')
       if (!d) continue
-      if (!catByDate.has(d)) catByDate.set(d, {})
-      const bucket = catByDate.get(d)!
       const cnt = Number(pr.cnt ?? 0)
-      bucket[15] = {
-        prizeAmount: Number(Number(pr.presetTotal ?? 0).toFixed(2)),
-        claimedCount: cnt,
-        participantCount: cnt,
-      }
+      const cell = cellOf(d, 15)
+      cell.prizeAmount = Number(Number(pr.presetTotal ?? 0).toFixed(2))
+      cell.claimedCount = cnt
+      cell.participantCount = cnt
+    }
+    // 养客的领取金额 = 这天关闭的养客实际使用金额（和首存养客统计表同口径）
+    for (const [d, v] of this.getPatronUsedByCloseDate(startDate, endDate)) {
+      cellOf(d, 15).claimedAmount = Number((v.first + v.second + v.third).toFixed(2))
     }
 
     const dataCategories = Array.from(catByDate.entries())
@@ -199,7 +222,12 @@ export class ReportAnalytics {
             .reduce((s, v) => s + v.prizeAmount, 0)
             .toFixed(2)
         )
-        return { reportDate, totalAmount, tasks }
+        const totalClaimedAmount = Number(
+          Object.values(tasks)
+            .reduce((s, v) => s + v.claimedAmount, 0)
+            .toFixed(2)
+        )
+        return { reportDate, totalAmount, totalClaimedAmount, tasks }
       })
 
     // 3. 充值渠道按日聚合（与 Tab3 报表四对齐，渠道按实际订单动态生成）
@@ -260,6 +288,7 @@ export class ReportAnalytics {
       })
 
     // 首充养客统计直接读每日快照（每天 12:00 后生成昨天的数据，之后不再变动）
+    // 三存养客金额、四存比例只有加这两项之后生成的快照才有，旧快照不重算（页面上显示 -）
     const firstDepositPatron = this.patronSnapshots.getRange(startDate, endDate)
 
     const newUserGiftCohort = this.getNewUserGiftCohort(startDate, endDate)
@@ -480,6 +509,213 @@ export class ReportAnalytics {
   }
 
   /**
+   * 首存养客会员明细（点「首存养客人数」弹窗用，实时查，会员数据是最新的）：
+   * 当天首充、当天进过养客表的会员（和统计表「首存养客人数」同一匹配口径：account3d_id = user_id，任意操作类型都算）
+   * 附养客情况（手动开启次数 / 金额、最后状态）和充值情况（第 2、3 笔充值、最近充提）
+   */
+  public getFirstDepositPatronUsers(day: string) {
+    const users: any[] = this.db
+      .prepare(
+        `SELECT user_id, account, channel_source, register_channel, register_time,
+                first_recharge_time, first_recharge_amount, recharge_count, withdraw_count,
+                total_recharge, total_withdraw, net_diff, balance, last_login_time
+         FROM users
+         WHERE is_test = 0 AND first_recharge_time != '' AND substr(first_recharge_time, 1, 10) = ?
+         ORDER BY first_recharge_ts ASC`
+      )
+      .all(day)
+
+    const used = this.getClosedAmountByOpen(day)
+    const patrons = new Map<
+      string,
+      { type: string; openCount: number; presetAmount: number; usedAmount: number; openNotClosed: number; lastStatus: string; lastTime: string }
+    >()
+    for (const p of this.db
+      .prepare(
+        `SELECT record_key, account3d_id, op_type, op_type_text, patron_type_text, preset_amount, save_time
+         FROM patrons WHERE event_date = ? ORDER BY save_ts ASC, record_key ASC`
+      )
+      .all(day) as any[]) {
+      const uid = String(p.account3d_id || '').trim()
+      if (!uid) continue
+      const it = patrons.get(uid) || { type: '', openCount: 0, presetAmount: 0, usedAmount: 0, openNotClosed: 0, lastStatus: '', lastTime: '' }
+      if (Number(p.op_type) === 1) {
+        it.openCount++
+        it.presetAmount += Number(p.preset_amount ?? 0)
+        const u = used.get(String(p.record_key))
+        if (u === undefined) it.openNotClosed++
+        else it.usedAmount += u
+        it.type = String(p.patron_type_text || it.type)
+      }
+      if (!it.type) it.type = String(p.patron_type_text || '')
+      it.lastStatus = String(p.op_type_text || '')
+      it.lastTime = String(p.save_time || '')
+      patrons.set(uid, it)
+    }
+
+    const matched = users.filter((u) => patrons.has(String(u.user_id || '').trim()))
+    const ids = [...new Set(matched.map((u) => String(u.user_id)))]
+    const recs = new Map<string, { money: number; time: string }[]>()
+    const lastWd = new Map<string, string>()
+    // 分批查，避免 SQL 参数太多
+    for (let i = 0; i < ids.length; i += 500) {
+      const part = ids.slice(i, i + 500)
+      const marks = part.map(() => '?').join(',')
+      for (const r of this.db
+        .prepare(
+          `SELECT user_id, actual_money, complete_time, create_time FROM recharges
+           WHERE is_success = 1 AND user_id IN (${marks}) ORDER BY event_ts ASC`
+        )
+        .all(...part) as any[]) {
+        const uid = String(r.user_id)
+        const arr = recs.get(uid) || []
+        arr.push({ money: Number(r.actual_money ?? 0), time: String(r.complete_time || r.create_time || '') })
+        recs.set(uid, arr)
+      }
+      for (const r of this.db
+        .prepare(
+          `SELECT user_id, MAX(event_ts) AS ts, complete_time, create_time FROM withdraws
+           WHERE is_success = 1 AND user_id IN (${marks}) GROUP BY user_id`
+        )
+        .all(...part) as any[])
+        lastWd.set(String(r.user_id), String(r.complete_time || r.create_time || ''))
+    }
+
+    return matched.map((u) => {
+      const uid = String(u.user_id || '').trim()
+      const p = patrons.get(uid)!
+      const list = recs.get(uid) || []
+      return {
+        userId: uid,
+        account: String(u.account || ''),
+        registerSource: String(u.channel_source || ''),
+        registerChannel: String(u.register_channel || ''),
+        registerTime: String(u.register_time || ''),
+        firstRechargeTime: String(u.first_recharge_time || ''),
+        firstRechargeAmount: Number(u.first_recharge_amount ?? 0),
+        patronType: p.type,
+        patronOpenCount: p.openCount,
+        /** 当天开启的这几次养客关闭时的实际使用金额（还没关闭的不算） */
+        patronOpenAmount: Number(p.usedAmount.toFixed(2)),
+        patronPresetAmount: Number(p.presetAmount.toFixed(2)),
+        patronNotClosedCount: p.openNotClosed,
+        patronLastStatus: p.lastStatus,
+        patronLastTime: p.lastTime,
+        rechargeCount: Number(u.recharge_count ?? 0),
+        withdrawCount: Number(u.withdraw_count ?? 0),
+        totalRecharge: Number(u.total_recharge ?? 0),
+        totalWithdraw: Number(u.total_withdraw ?? 0),
+        netDiff: Number(u.net_diff ?? 0),
+        balance: Number(u.balance ?? 0),
+        secondRechargeTime: list[1]?.time ?? '',
+        secondRechargeAmount: list[1]?.money ?? 0,
+        thirdRechargeTime: list[2]?.time ?? '',
+        thirdRechargeAmount: list[2]?.money ?? 0,
+        lastRechargeTime: list[list.length - 1]?.time ?? '',
+        lastWithdrawTime: lastWd.get(uid) ?? '',
+        lastLoginTime: String(u.last_login_time || ''),
+      }
+    })
+  }
+
+  /**
+   * 手动开启的实际使用金额：每个会员的第 n 次关闭（2 手动关闭 / 3 达成条件关闭 / 4 超时关闭）对应第 n 次手动开启，
+   * 关闭记录的 gift_amount 就是这次养客实际用掉的金额（preset_amount 只是开启时的预设额度）。
+   * 返回 开启记录 record_key → 实际使用金额；只含 fromDate 及以后开启、且已经关闭的（关闭可以在之后任何一天）
+   */
+  private getClosedAmountByOpen(fromDate: string) {
+    const countsBefore = (types: string) =>
+      new Map<string, number>(
+        (
+          this.db
+            .prepare(
+              `SELECT TRIM(account3d_id) AS uid, COUNT(*) AS n FROM patrons
+               WHERE op_type IN (${types}) AND event_date < ? AND TRIM(COALESCE(account3d_id, '')) != ''
+               GROUP BY TRIM(account3d_id)`
+            )
+            .all(fromDate) as any[]
+        ).map((r) => [String(r.uid), Number(r.n) || 0])
+      )
+    const rowsFrom = (types: string) =>
+      this.db
+        .prepare(
+          `SELECT record_key, TRIM(account3d_id) AS uid, gift_amount FROM patrons
+           WHERE op_type IN (${types}) AND event_date >= ? AND TRIM(COALESCE(account3d_id, '')) != ''
+           ORDER BY save_ts ASC, record_key ASC`
+        )
+        .all(fromDate) as any[]
+
+    // 第 k 次开启的 record_key
+    const openSeq = countsBefore('1')
+    const openKey = new Map<string, string>()
+    for (const r of rowsFrom('1')) {
+      const k = (openSeq.get(r.uid) || 0) + 1
+      openSeq.set(r.uid, k)
+      openKey.set(`${r.uid}#${k}`, String(r.record_key))
+    }
+    const closeSeq = countsBefore('2,3,4')
+    const out = new Map<string, number>()
+    for (const r of rowsFrom('2,3,4')) {
+      const k = (closeSeq.get(r.uid) || 0) + 1
+      closeSeq.set(r.uid, k)
+      const key = openKey.get(`${r.uid}#${k}`)
+      if (key) out.set(key, Number(r.gift_amount ?? 0))
+    }
+    return out
+  }
+
+  /**
+   * 养客实际使用金额按「关闭那天」汇总，再按配对的那次开启拆首存 / 二存 / 三存：
+   * - 每个会员的第 n 次关闭（2 手动关闭 / 3 达成条件关闭 / 4 超时关闭）对应第 n 次手动开启，金额 = 关闭记录的 gift_amount
+   * - 开启那天是该会员首充日、且是他第 1 次被开启 → 首存养客；第 3 次及以后 → 三存养客；其余 → 二存养客
+   * 返回 关闭日期 → { first, second, third }。昨天开、今天关的算今天；一直没关的不算
+   * 注：养客记录从同步开始才有，更早被开启过的次数算不到
+   */
+  private getPatronUsedByCloseDate(startDate: string, endDate: string) {
+    const rows: any[] = this.db
+      .prepare(
+        `WITH o AS (
+           SELECT TRIM(account3d_id) AS uid, event_date AS d,
+                  ROW_NUMBER() OVER (PARTITION BY TRIM(account3d_id) ORDER BY save_ts, record_key) AS k
+           FROM patrons WHERE op_type = 1 AND TRIM(COALESCE(account3d_id, '')) != ''
+         ), c AS (
+           SELECT TRIM(account3d_id) AS uid, event_date AS d, gift_amount AS g,
+                  ROW_NUMBER() OVER (PARTITION BY TRIM(account3d_id) ORDER BY save_ts, record_key) AS k
+           FROM patrons WHERE op_type IN (2, 3, 4) AND TRIM(COALESCE(account3d_id, '')) != ''
+         )
+         SELECT c.uid AS uid, c.d AS closeDate, c.g AS amount, o.k AS k, o.d AS openDate
+         FROM c JOIN o ON o.uid = c.uid AND o.k = c.k
+         WHERE c.d >= ? AND c.d <= ?`
+      )
+      .all(startDate, endDate)
+    // 只有第 1 次开启要看开启那天是不是首充日；按主键分批查，避免逐行扫 users
+    const fdDate = new Map<string, string>()
+    const ids = [...new Set(rows.filter((r) => Number(r.k) === 1).map((r) => String(r.uid)))]
+    for (let i = 0; i < ids.length; i += 500) {
+      const part = ids.slice(i, i + 500)
+      for (const u of this.db
+        .prepare(
+          `SELECT user_id, substr(first_recharge_time, 1, 10) AS d FROM users
+           WHERE is_test = 0 AND first_recharge_time != '' AND user_id IN (${part.map(() => '?').join(',')})`
+        )
+        .all(...part) as any[])
+        fdDate.set(String(u.user_id).trim(), String(u.d))
+    }
+    const out = new Map<string, { first: number; second: number; third: number }>()
+    for (const r of rows) {
+      const d = String(r.closeDate)
+      const it = out.get(d) || { first: 0, second: 0, third: 0 }
+      const amt = Number(r.amount ?? 0)
+      const k = Number(r.k)
+      if (k === 1 && fdDate.get(String(r.uid)) === String(r.openDate)) it.first += amt
+      else if (k >= 3) it.third += amt
+      else it.second += amt
+      out.set(d, it)
+    }
+    return out
+  }
+
+  /**
    * 为 [startDate, upToDate] 内还没有快照的日期生成首充养客统计快照，已有快照的日期不重算、不覆盖。
    * 各日期的指标互相独立，按区间一次计算后只取缺失日期写入。返回新写入的日期
    */
@@ -503,7 +739,7 @@ export class ReportAnalytics {
    * 纯本地 SQLite 计算「首充养客统计分析」（与 Tab3 FirstDepositPatronCard 同口径，毫秒级响应，无需远程拉取）：
    * - 首充人数/首充名单：users 表（first_recharge_time 当日，全渠道）
    * - 养客记录：patrons 表（UTC+7 event_date 当日，按 save_ts 排序）；进养客表的人数即养客人数。
-   *   手动开启金额：当日首充会员同 ID 第 1 次计首存养客、第 2+ 次计二存养客；不在当日首充会员里的直接计二存养客
+   *   养客金额：当天关闭的养客实际使用金额，按配对的开启拆首存 / 二存 / 三存（见 getPatronUsedByCloseDate）
    * - 二存后首提明细：recharges + withdraws 本地成功流水直接比对时间
    * - 盈利表：充值来自 recharges、有效投注来自 daily_op_reports、活动彩金来自 rewards（已排除测试层级）
    */
@@ -598,8 +834,12 @@ export class ReportAnalytics {
        LIMIT 1`
     )
 
+    // 养客金额：按关闭那天汇总实际使用金额，按配对的开启拆首存 / 二存 / 三存
+    const sortedDates = Array.from(dateSet).sort()
+    const usedByCloseDate = this.getPatronUsedByCloseDate(startDate, endDate)
+
     const results: any[] = []
-    for (const targetDate of Array.from(dateSet).sort((a, b) => b.localeCompare(a))) {
+    for (const targetDate of sortedDates.reverse()) {
       const dayUsers = usersByDate.get(targetDate) || []
       const dayPatrons = patronsByDate.get(targetDate) || []
       const firstDepositCount = dayUsers.length
@@ -617,23 +857,10 @@ export class ReportAnalytics {
         }
       }
 
-      // 手动开启 (op_type=1) 汇总：当日首充会员同 ID 第 1 次计首存养客，第 2+ 次及非当日首充会员计二存养客
-      let presetGiftAmountTotal = 0
-      let secondDepositPatronAmountTotal = 0
-      const manualOpenCountByUser = new Map<string, number>()
-      for (const p of dayPatrons) {
-        if (Number(p.op_type) !== 1) continue
-        const uid = String(p.account3d_id || '').trim()
-        const preset = Number(p.preset_amount ?? 0)
-        if (!uid || !firstDepositUserIds.has(uid)) {
-          secondDepositPatronAmountTotal += preset
-          continue
-        }
-        const occ = (manualOpenCountByUser.get(uid) || 0) + 1
-        manualOpenCountByUser.set(uid, occ)
-        if (occ === 1) presetGiftAmountTotal += preset
-        else secondDepositPatronAmountTotal += preset
-      }
+      const split = usedByCloseDate.get(targetDate) || { first: 0, second: 0, third: 0 }
+      const presetGiftAmountTotal = Number(split.first.toFixed(2))
+      const secondDepositPatronAmountTotal = Number(split.second.toFixed(2))
+      const thirdDepositPatronAmountTotal = Number(split.third.toFixed(2))
 
       const matchedUsers: { user: any; patron: any }[] = []
       const unmatchedFirstDepositUsers: any[] = []
@@ -671,6 +898,7 @@ export class ReportAnalytics {
       let withdrawRedepositCount = 0
       let deposit2Count = 0
       let deposit3Count = 0
+      let deposit4Count = 0
       const deposit2ThenWithdrawUsers: any[] = []
 
       for (const { user: u, patron } of matchedUsers) {
@@ -680,6 +908,7 @@ export class ReportAnalytics {
         if (wc >= 1 && rc >= 2) withdrawRedepositCount++
         if (rc >= 2) deposit2Count++
         if (rc >= 3) deposit3Count++
+        if (rc >= 4) deposit4Count++
 
         if (rc >= 2 && wc >= 1) {
           const acct = String(u.account || '')
@@ -733,6 +962,9 @@ export class ReportAnalytics {
         deposit3Count,
         deposit3Ratio:
           patronMatchedCount > 0 ? Number((deposit3Count / patronMatchedCount).toFixed(4)) : 0,
+        deposit4Count,
+        deposit4Ratio:
+          patronMatchedCount > 0 ? Number((deposit4Count / patronMatchedCount).toFixed(4)) : 0,
       }
 
       const totalDepositAmount = Number((depMap.get(targetDate) ?? 0).toFixed(2))
@@ -743,7 +975,7 @@ export class ReportAnalytics {
         ? Math.max(0, Number((opRow.giftTotal - Number(opRow.testGiftTotal ?? 0)).toFixed(2)))
         : Number((rwMap.get(targetDate) ?? 0).toFixed(2))
       const patronQuotaAmount = Number(
-        (presetGiftAmountTotal + secondDepositPatronAmountTotal).toFixed(2)
+        (presetGiftAmountTotal + secondDepositPatronAmountTotal + thirdDepositPatronAmountTotal).toFixed(2)
       )
       const turnoverMultiple = totalDepositAmount > 0 ? totalBetAmount / totalDepositAmount : 0
       const gameProfitAmount = Number((totalBetAmount * 0.04).toFixed(2))
@@ -760,6 +992,9 @@ export class ReportAnalytics {
         patronTotalCount: patronUserMap.size,
         presetGiftAmountTotal: Number(presetGiftAmountTotal.toFixed(2)),
         secondDepositPatronAmountTotal: Number(secondDepositPatronAmountTotal.toFixed(2)),
+        thirdDepositPatronAmountTotal: Number(thirdDepositPatronAmountTotal.toFixed(2)),
+        /** 养客金额口径：closeDay = 当天关闭的实际使用金额；旧快照没有这个字段 = 开启时的预设额度 */
+        patronAmountBasis: 'closeDay',
         deposit2ThenFirstWithdrawCount: d2wCount,
         deposit2ThenFirstWithdrawRatio: d2wRatio,
         byRegisterOnly: metrics,
@@ -771,6 +1006,7 @@ export class ReportAnalytics {
           activityPrizeAmount,
           patronQuotaAmount,
           secondPatronQuotaAmount: Number(secondDepositPatronAmountTotal.toFixed(2)),
+          thirdPatronQuotaAmount: Number(thirdDepositPatronAmountTotal.toFixed(2)),
           gameProfitAmount,
           actualProfitAmount,
           profitRate,

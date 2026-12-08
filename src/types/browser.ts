@@ -289,6 +289,7 @@ export interface Tab3ProfitSummary {
   activityPrizeAmount: number // E列: 活动彩金 (dailyOperationReport/list -> giftTotal)
   patronQuotaAmount: number // F列: 养客额度 (首存预设养客金额 amount 总数)
   secondPatronQuotaAmount?: number // 二存养客金额 (手动开启第二次出现同ID的预设养客额度总数)
+  thirdPatronQuotaAmount?: number // 三存养客金额 (Tab5：手动开启第三次及以后出现同ID的预设养客额度总数)
   gameProfitAmount: number // G列: 游戏盈利 (= C * 0.04)
   actualProfitAmount: number // H列: 实际盈利 (= G - E - F - 二存养客金额)
   profitRate: number // I列: 利润点 (= H / B)
@@ -362,6 +363,9 @@ export interface Tab3MetricsGroup {
   deposit2Ratio: number
   deposit3Count: number
   deposit3Ratio: number
+  /** Tab5：加四存之后生成的快照才有 */
+  deposit4Count?: number
+  deposit4Ratio?: number
   deposit2ThenFirstWithdrawCount?: number
   deposit2ThenFirstWithdrawRatio?: number
 }
@@ -375,6 +379,7 @@ export interface Tab3ReportAnalysisResult {
   actualGiftAmountTotal: number // D列口径1: 实际养客金额总额
   presetGiftAmountTotal: number // D列口径2: 手动开启预设养客额度总额 (如 2.xlsx 的 5068500)
   secondDepositPatronAmountTotal?: number // 二存养客金额: 手动开启第二次出现同ID的预设养客额度总额
+  thirdDepositPatronAmountTotal?: number // 三存养客金额 (Tab5)：手动开启第三次及以后出现同ID的预设养客额度总额
   conditionCloseAllGiftTotal: number // 当日全部达成条件关闭的实际养客金额总额
   registerTotalCount: number // Tab1 当日新注册会员总数 (/user/list)
   byRegisterOnly: Tab3MetricsGroup // 仅匹配当日新注册会员 (3.xlsx 口径)
@@ -440,11 +445,13 @@ export interface Tab3RewardTaskCell {
   prizeAmountText: string // totalPrizeNumFormat 原始字符串或格式化字符串
   claimedCount: number // 领取人数 = list 中 getTime 为 true 数量
   participantCount: number // 参与人数 = list 总数
+  claimedAmount?: number // 领取金额：按领取时间算在领取那天（Tab5 本地库才有；养客 = 当天关闭的实际使用金额）
 }
 
 export interface Tab3DataCategoryRow {
   reportDate: string // 日期
   totalAmount: number // 总金额 (13项赠送金额之和)
+  totalClaimedAmount?: number // 总领取金额（Tab5 本地库才有）
   tasks: Record<number, Tab3RewardTaskCell> // key = taskType (2 ~ 14)
 }
 

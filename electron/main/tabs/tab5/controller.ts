@@ -3948,9 +3948,12 @@ export class Tab5Controller {
         break
       case 'compare':
         // 新人赠送六存效果：点击某天「首存人数」查看会员明细（Tab6 经共享服务也走这里）
+        // 首存养客统计表：点击某天「首存养客人数」查看会员明细
         data = input.filters?.giftCohortUsers
           ? this.db.report.getNewUserGiftCohortUsers(startDate)
-          : this.db.report.getFourTabLocalSummary(startDate, endDate)
+          : input.filters?.firstDepositPatronUsers
+            ? this.db.report.getFirstDepositPatronUsers(startDate)
+            : this.db.report.getFourTabLocalSummary(startDate, endDate)
         break
       case 'recall': {
         // 召回赠送：superDoubleRules = 取超级加倍档次（打开页面时按需同步后台）；

@@ -7,6 +7,8 @@ defineProps<{
   rows: BonusTableComputedRow[]
   summary: BonusTableComputedRow | null
   selectedDate: string
+  /** Tab5：各类奖金用的是领取金额（按领取时间算），奖金总计 = 总领取金额 */
+  claimed?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -21,7 +23,7 @@ const totalColCount = 12 + REWARD_TASK_COLUMNS.length * 3
 <template>
   <div class="sub-section">
     <div class="sub-header">
-      <span>📊 报表三：奖金表 (联动「后台日运营报表」与「数据分类」{{ REWARD_TASK_COLUMNS.length }} 类奖励统计，含养客)</span>
+      <span>📊 报表三：奖金表 (联动「后台日运营报表」与「数据分类」{{ REWARD_TASK_COLUMNS.length }} 类奖励{{ claimed ? '领取金额' : '' }}统计，含养客)</span>
       <span class="sub-note">
         共 {{ totalColCount }} 列 (A2:{{ totalBonusRatioColName }}2)，导出 Excel 时第 1 行为 SUBTOTAL 汇总与比例公式，第 3 行起自动写入跨表联动公式
       </span>
@@ -114,7 +116,7 @@ const totalColCount = 12 + REWARD_TASK_COLUMNS.length * 3
             <template v-for="(col, idx) in REWARD_TASK_COLUMNS" :key="`hdr-cat-${col.taskType}`">
               <th
                 class="text-right"
-                :title="`${getExcelColName(10 + idx * 3)}2 从数据分类!${getExcelColName(2 + idx)}列提取赠送金额`"
+                :title="`${getExcelColName(10 + idx * 3)}2 从数据分类提取${claimed ? '领取金额（按领取时间算）' : '赠送金额'}`"
               >
                 {{ col.label }} ({{ getExcelColName(10 + idx * 3) }}2)
               </th>
@@ -131,7 +133,7 @@ const totalColCount = 12 + REWARD_TASK_COLUMNS.length * 3
                 总奖金比例
               </th>
             </template>
-            <th class="text-right" :title="`${totalBonusColName}2 = ${REWARD_TASK_COLUMNS.length}类赠送金额之和(含养客)`">奖金总计 ({{ totalBonusColName }}2)</th>
+            <th class="text-right" :title="`${totalBonusColName}2 = ${REWARD_TASK_COLUMNS.length}类${claimed ? '领取金额之和 = 总领取金额' : '赠送金额之和'}(含养客)`">奖金总计 ({{ totalBonusColName }}2)</th>
             <th class="text-right" :title="`${totalBonusRatioColName}2 = ${totalBonusColName}3/G3 (奖金总计 / 存款金额)`">比例 ({{ totalBonusRatioColName }}2)</th>
           </tr>
         </thead>

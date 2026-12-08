@@ -8,6 +8,7 @@ import {
 } from '../../tab3/utils/excelExport'
 import { buildUsdNoteSheet } from '../../tab3/utils/fourTabComputations'
 import Tab5GiftCohortUsersDialog from './Tab5GiftCohortUsersDialog.vue'
+import Tab5PatronUsersDialog from './Tab5PatronUsersDialog.vue'
 
 const props = defineProps<{
   items: any[]
@@ -39,6 +40,12 @@ const currentAnalysis = computed(() => {
 })
 
 // 快照生成时间按 UTC+7 显示
+/** 养客金额口径：新快照 = 关闭时实际使用金额，旧快照 = 开启时预设额度 */
+const basisTitle = (item: any) =>
+  item.patronAmountBasis === 'closeDay'
+    ? '这天关闭（手动关闭 / 达成条件关闭 / 超时关闭）的养客实际使用金额，前几天开、这天关的也算这天；首存 / 二存 / 三存按配对的那次开启分'
+    : '这天的快照生成得早，金额是手动开启时的预设额度（不是实际使用金额）'
+
 function formatSnapshotAt(ts: number): string {
   return new Date(ts + 7 * 3600 * 1000).toISOString().slice(0, 16).replace('T', ' ')
 }
@@ -48,6 +55,8 @@ const STAGE_LABELS = ['首存', '二存', '三存', '四存', '五存', '六存'
 const giftSelectedDate = ref('')
 // 点击某天「首存人数」弹出会员明细
 const giftUsersDate = ref('')
+// 点击某天「首存养客人数」弹出养客会员明细
+const patronUsersDate = ref('')
 
 const giftCohortTotal = computed(() => {
   const list = props.giftCohort || []
@@ -107,7 +116,9 @@ function downloadCombinedExcel() {
     '二存后首提人数',
     '二存后首提占首存比例',
     '养客三存',
+    '三存养客金额',
     '三存比例',
+    '四存比例',
   ]
   const sheet1Rows: (string | number)[][] = [sheet1Headers]
   for (const r of list) {
@@ -127,7 +138,9 @@ function downloadCombinedExcel() {
       r.deposit2ThenFirstWithdrawCount,
       formatRatioValue(r.deposit2ThenFirstWithdrawRatio),
       m.deposit3Count,
+      r.thirdDepositPatronAmountTotal ?? '-',
       formatRatioValue(m.deposit3Ratio),
+      m.deposit4Ratio === undefined ? '-' : formatRatioValue(m.deposit4Ratio),
     ])
   }
 
@@ -163,7 +176,7 @@ function downloadCombinedExcel() {
       name: '首存养客统计表',
       xml: buildWorksheetXml(
         sheet1Rows,
-        [16, 14, 16, 18, 16, 16, 18, 18, 14, 18, 14, 18, 22, 14, 14],
+        [16, 14, 16, 18, 16, 16, 18, 18, 14, 18, 14, 18, 22, 14, 18, 14, 14],
         1
       ),
     },
@@ -366,10 +379,16 @@ function downloadCombinedExcel() {
             <b>{{ currentAnalysis.firstDepositCount }}</b> | 养客人数:
             <b class="highlight-blue">{{ currentAnalysis.patronTotalCount ?? currentAnalysis.patronManualOpenCount }}</b> | 首存养客:
             <b class="text-emerald">{{ formatNumberWithCommas(currentAnalysis.presetGiftAmountTotal) }}</b> | 二存养客:
-            <b class="text-emerald">{{ formatNumberWithCommas(currentAnalysis.secondDepositPatronAmountTotal) }}</b> |
+            <b class="text-emerald">{{ formatNumberWithCommas(currentAnalysis.secondDepositPatronAmountTotal) }}</b> | 三存养客:
+            <b class="text-emerald">{{ currentAnalysis.thirdDepositPatronAmountTotal === undefined ? '-' : formatNumberWithCommas(currentAnalysis.thirdDepositPatronAmountTotal) }}</b> |
             未进养客:
             <b class="text-red">{{ currentAnalysis.unmatchedFirstDepositUsers?.length ?? 0 }}</b>
           </span>
+        </div>
+        <div class="panel-note basis-note">
+          养客金额（首存 / 二存 / 三存 / 养客总）= 当天关闭（手动关闭 / 达成条件关闭 / 超时关闭）的实际使用金额，昨天开、今天关的算今天，还没关闭的不算；
+          首存 / 二存 / 三存按配对的那次开启分（开启那天是首充日的第 1 次 = 首存，第 3 次及以后 = 三存）；
+          改口径之前生成的快照还是开启时的预设额度，鼠标放在金额上可以看是哪种
         </div>
         <div class="table-wrap">
           <table class="data-table">
@@ -389,19 +408,23 @@ function downloadCombinedExcel() {
                 <th class="text-right">二存后首提人数</th>
                 <th class="text-right">二存后首提占首存比例</th>
                 <th class="text-right">养客三存</th>
+                <th class="text-right">三存养客金额</th>
                 <th class="text-right">三存比例</th>
+                <th class="text-right">四存比例</th>
               </tr>
             </thead>
             <tbody>
               <tr v-if="items.length === 0">
-                <td colspan="15" class="empty-cell">当前日期区间暂无首充养客快照（每天 12:00 后生成昨天的数据）</td>
+                <td colspan="17" class="empty-cell">当前日期区间暂无首充养客快照（每天 12:00 后生成昨天的数据）</td>
               </tr>
               <tr v-for="item in items" :key="item.targetDate" class="clickable-row"
                 :class="{ 'row-active': item.targetDate === selectedDate }" @click="selectedDate = item.targetDate">
                 <td class="mono font-bold">{{ item.targetDate }}</td>
                 <td class="text-right mono">{{ item.firstDepositCount }}</td>
-                <td class="text-right mono highlight-blue">{{ item.patronManualOpenCount }}</td>
-                <td class="text-right mono text-emerald">
+                <td class="text-right mono highlight-blue">
+                  <span class="link-cell" title="查看这天的首存养客会员（会员信息、充值情况）" @click.stop="patronUsersDate = item.targetDate">{{ item.patronManualOpenCount }}</span>
+                </td>
+                <td class="text-right mono text-emerald" :title="basisTitle(item)">
                   {{ formatNumberWithCommas(item.presetGiftAmountTotal) }}
                 </td>
                 <td class="text-right mono">{{ item.byRegisterOnly.withdrawCount }}</td>
@@ -411,7 +434,7 @@ function downloadCombinedExcel() {
                   {{ formatRatioValue(item.byRegisterOnly.withdrawRedepositRatio) }}
                 </td>
                 <td class="text-right mono">{{ item.byRegisterOnly.deposit2Count }}</td>
-                <td class="text-right mono text-emerald">
+                <td class="text-right mono text-emerald" :title="basisTitle(item)">
                   {{ formatNumberWithCommas(item.secondDepositPatronAmountTotal) }}
                 </td>
                 <td class="text-right mono">{{ formatRatioValue(item.byRegisterOnly.deposit2Ratio) }}</td>
@@ -422,7 +445,13 @@ function downloadCombinedExcel() {
                   {{ formatRatioValue(item.deposit2ThenFirstWithdrawRatio) }}
                 </td>
                 <td class="text-right mono">{{ item.byRegisterOnly.deposit3Count }}</td>
+                <td class="text-right mono text-emerald" :title="basisTitle(item)">
+                  {{ item.thirdDepositPatronAmountTotal === undefined ? '-' : formatNumberWithCommas(item.thirdDepositPatronAmountTotal) }}
+                </td>
                 <td class="text-right mono">{{ formatRatioValue(item.byRegisterOnly.deposit3Ratio) }}</td>
+                <td class="text-right mono" :title="item.byRegisterOnly.deposit4Count === undefined ? '这天的快照生成得早，没有四存数据' : `养客四存 ${item.byRegisterOnly.deposit4Count} 人`">
+                  {{ item.byRegisterOnly.deposit4Ratio === undefined ? '-' : formatRatioValue(item.byRegisterOnly.deposit4Ratio) }}
+                </td>
               </tr>
             </tbody>
           </table>
@@ -434,7 +463,7 @@ function downloadCombinedExcel() {
         <div class="sub-header">
           <span>💰 养客盈利统计表</span>
           <span class="panel-note">
-            流水倍数=投注/充值 | 活动彩金=日运营giftTotal−测试彩金 | 游戏盈利=投注×0.04 | 实际盈利=游戏盈利-活动彩金-养客总 | 利润点=实际盈利/充值
+            流水倍数=投注/充值 | 活动彩金=日运营giftTotal−测试彩金 | 游戏盈利=投注×0.04 | 实际盈利=游戏盈利-活动彩金-养客总（已关闭的实际使用金额） | 利润点=实际盈利/充值
           </span>
         </div>
         <div class="table-wrap">
@@ -471,7 +500,7 @@ function downloadCombinedExcel() {
                 <td class="text-right mono highlight-purple">
                   {{ formatNumberWithCommas(item.profitSummary.activityPrizeAmount) }}
                 </td>
-                <td class="text-right mono text-emerald">
+                <td class="text-right mono text-emerald" :title="basisTitle(item)">
                   {{ formatNumberWithCommas(item.profitSummary.patronQuotaAmount) }}
                 </td>
                 <td class="text-right mono font-bold"
@@ -624,6 +653,12 @@ function downloadCombinedExcel() {
         :date="giftUsersDate"
         :remote="remote"
         @close="giftUsersDate = ''"
+      />
+      <Tab5PatronUsersDialog
+        v-if="patronUsersDate"
+        :date="patronUsersDate"
+        :remote="remote"
+        @close="patronUsersDate = ''"
       />
 
       <!-- 3. 二存或二存以上后才首次提现的养客用户 -->
@@ -786,6 +821,9 @@ function downloadCombinedExcel() {
   cursor: pointer;
 }
 
+.basis-note {
+  padding: 0 12px 6px;
+}
 .link-cell {
   color: #2563eb;
   text-decoration: underline;

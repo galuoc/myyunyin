@@ -235,6 +235,9 @@ const localDataCategoryRows = computed<Tab3DataCategoryRow[]>(() => {
     const t3Cat = t3CatMap.get(r.reportDate)
     const tasks: Record<number, Tab3RewardTaskCell> = {}
     let totalAmount = 0
+    let totalClaimedAmount = 0
+    // 数据端旧版本没有领取金额：整行都不带，报表二不显示、奖金表回退用赠送金额
+    const hasClaimed = lCat?.totalClaimedAmount !== undefined
     for (const col of REWARD_TASK_COLUMNS) {
       const lCell = lCat?.tasks?.[col.taskType]
       const t3Cell = t3Cat?.tasks?.[col.taskType]
@@ -259,6 +262,9 @@ const localDataCategoryRows = computed<Tab3DataCategoryRow[]>(() => {
             : Number(t3Cell?.participantCount ?? 0)
           : Number(lCell?.participantCount ?? 0)
 
+      // 领取金额按领取时间算（养客 = 当天关闭的实际使用金额）
+      const claimedAmount = hasClaimed ? toUsd(Number(lCell?.claimedAmount ?? 0)) : undefined
+
       tasks[col.taskType] = {
         taskType: col.taskType,
         taskLabel: col.label,
@@ -266,13 +272,16 @@ const localDataCategoryRows = computed<Tab3DataCategoryRow[]>(() => {
         prizeAmountText: formatNumberWithCommas(Number(prizeAmount.toFixed(2))),
         claimedCount,
         participantCount,
+        claimedAmount: claimedAmount === undefined ? undefined : Number(claimedAmount.toFixed(2)),
       }
       totalAmount += prizeAmount
+      totalClaimedAmount += claimedAmount ?? 0
     }
     return {
       reportDate: r.reportDate,
       tasks,
       totalAmount: Number(totalAmount.toFixed(2)),
+      totalClaimedAmount: hasClaimed ? Number(totalClaimedAmount.toFixed(2)) : undefined,
     }
   })
 })
@@ -325,7 +334,7 @@ const localRechargeChannelRows = computed<Tab3RechargeChannelDayRow[]>(() => {
 const dailyOpComputedRows = computed(() => computeDailyOpRows(localDailyOpItems.value))
 const dailyOpSummary = computed(() => computeDailyOpSummary(dailyOpComputedRows.value))
 const bonusTableRows = computed(() =>
-  computeBonusTableRows(dailyOpComputedRows.value, localDataCategoryRows.value)
+  computeBonusTableRows(dailyOpComputedRows.value, localDataCategoryRows.value, { useClaimed: true })
 )
 const bonusTableSummary = computed(() => computeBonusTableSummary(bonusTableRows.value))
 
@@ -652,6 +661,7 @@ const channelCompareRows = computed(() => {
           <!-- 报表二：数据分类 -->
           <Report2DataCategoryTable
             :history="localDataCategoryRows"
+            show-claimed
             :selected-date="selectedRawOpDate"
             @update:selected-date="selectedRawOpDate = $event"
           />
@@ -659,6 +669,7 @@ const channelCompareRows = computed(() => {
           <!-- 报表三：奖金表 -->
           <Report3BonusTable
             :rows="bonusTableRows"
+            :claimed="localDataCategoryRows.some((r) => r.totalClaimedAmount !== undefined)"
             :summary="bonusTableSummary"
             :selected-date="selectedRawOpDate"
             @update:selected-date="selectedRawOpDate = $event"

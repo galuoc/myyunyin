@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { formatNumberWithCommas } from '../tab3/utils/formatters'
 import { useVirtualRows } from '../../composables/useVirtualRows'
+import TagComboInput from '../../components/TagComboInput.vue'
 import { last7DaysRange, useRecallDistributeSettings } from './recallDistributeSettings'
 import { saveRecallRecords } from './recallRecords'
 
@@ -399,10 +400,7 @@ const statusText = (b: Batch) =>
         <div class="form-section">
           <div class="form-row">
             <span class="form-label">配送标识</span>
-            <input v-model="settings.tag" class="num-input text-input" list="recall-dist-tags" placeholder="如：超级加倍召回-12月第1周" />
-            <datalist id="recall-dist-tags">
-              <option v-for="t in usedTags" :key="t" :value="t" />
-            </datalist>
+            <TagComboInput v-model="settings.tag" :options="usedTags" width="220px" placeholder="如：超级加倍召回-12月第1周" empty-text="还没用过标识，直接输入新的" />
             <span class="text-muted text-xs">记进本机配送记录，名单「已送」按它和下面的范围统计</span>
           </div>
           <div class="form-row">

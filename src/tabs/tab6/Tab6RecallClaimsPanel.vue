@@ -4,6 +4,7 @@ import { formatNumberWithCommas } from '../tab3/utils/formatters'
 import { buildWorksheetXml, triggerMultiSheetXlsxDownload, type ExcelCellItem } from '../tab3/utils/excelExport'
 import { useVirtualRows } from '../../composables/useVirtualRows'
 import Tab6GiftReport from './Tab6GiftReport.vue'
+import TagComboInput from '../../components/TagComboInput.vue'
 import { dateText } from './recallDistributeSettings'
 import {
   RECALL_SOURCE_LABELS,
@@ -295,10 +296,7 @@ function exportExcel() {
         <span>~</span>
         <input v-model="endDate" type="date" class="text-input date-input" />
         <span class="tool-label">标识</span>
-        <input v-model="tag" class="text-input" list="recall-claim-tags" placeholder="全部标识" />
-        <datalist id="recall-claim-tags">
-          <option v-for="t in tags" :key="t" :value="t" />
-        </datalist>
+        <TagComboInput v-model="tag" :options="tags" placeholder="全部标识" empty-text="这段日期没有配送记录" />
         <template v-if="view === 'list'">
         <span class="tool-label">领取状态</span>
         <select v-model="statusFilter" class="text-input">

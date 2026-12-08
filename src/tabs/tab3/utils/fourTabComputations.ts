@@ -243,7 +243,9 @@ export function computeDailyOpSummary(rows: DailyOpComputedRow[]): DailyOpSummar
 
 export function computeBonusTableRows(
   opRows: DailyOpComputedRow[],
-  dataCategoryHistory: Tab3DataCategoryRow[]
+  dataCategoryHistory: Tab3DataCategoryRow[],
+  /** useClaimed：各类奖金用领取金额（Tab5，按领取时间算），没有领取金额的回退赠送金额 */
+  opts: { useClaimed?: boolean } = {}
 ): BonusTableComputedRow[] {
   if (!opRows || opRows.length === 0) return []
 
@@ -255,7 +257,8 @@ export function computeBonusTableRows(
   return opRows.map((op) => {
     const catRow = catMap.get(op.reportDate)
     const rawAmounts = REWARD_TASK_COLUMNS.map((col) => {
-      const val = catRow?.tasks?.[col.taskType]?.prizeAmount ?? 0
+      const cell = catRow?.tasks?.[col.taskType]
+      const val = (opts.useClaimed ? cell?.claimedAmount : undefined) ?? cell?.prizeAmount ?? 0
       return Number.isFinite(val) ? val : 0
     })
     const totalBonus = Number(rawAmounts.reduce((acc, v) => acc + v, 0).toFixed(4))
@@ -618,7 +621,13 @@ export function exportFourTabExcel(params: {
   const sheet1Xml = buildWorksheetXml(sheet1Rows, sheet1ColWidths, 1)
 
   // ==================== Tab 2: 数据分类 (去掉黑色标题行，Row 1 直接为表头，Row 2+ 为数据) ====================
-  const tab2Headers = ['日期', '总金额', ...REWARD_TASK_COLUMNS.map((c) => c.label)]
+  // 有领取金额（Tab5）：总金额后多一列「总领取金额」，每格多一行「领取金额」，奖金表改取领取金额
+  const claimed = (dataCategoryHistory || []).some((r) => r.totalClaimedAmount !== undefined)
+  const catStartCol = claimed ? 3 : 2
+  /** 从数据分类格子的多行文字里取「label：数字」那一行 */
+  const extractLine = (ref: string, label: string) =>
+    `IFERROR(VALUE(SUBSTITUTE(MID(${ref},FIND("${label}",${ref})+${label.length},FIND(CHAR(10),${ref}&CHAR(10),FIND("${label}",${ref}))-FIND("${label}",${ref})-${label.length}),",","")),0)`
+  const tab2Headers = ['日期', '总金额', ...(claimed ? ['总领取金额'] : []), ...REWARD_TASK_COLUMNS.map((c) => c.label)]
   const tab2HeaderRow: ExcelCellItem[] = tab2Headers.map((title) => ({
     value: title,
     isHeader: true,
@@ -633,7 +642,7 @@ export function exportFourTabExcel(params: {
   catAsc.forEach((catRow, idx) => {
     const excelRowNum = idx + 2
     const sumFormulaTerms = REWARD_TASK_COLUMNS.map((_, colIdx) => {
-      const colName = getExcelColName(2 + colIdx)
+      const colName = getExcelColName(catStartCol + colIdx)
       const ref = `${colName}${excelRowNum}`
       return `IF(ISNUMBER(${ref}),${ref},IFERROR(VALUE(SUBSTITUTE(MID(${ref},FIND("赠送金额：",${ref})+5,FIND(CHAR(10),${ref}&CHAR(10))-FIND("赠送金额：",${ref})-5),",","")),0))`
     })
@@ -643,21 +652,29 @@ export function exportFourTabExcel(params: {
       catRow.reportDate,
       { value: catRow.totalAmount, formula: totalAmountFormula },
     ]
+    if (claimed) {
+      const claimedFormula = REWARD_TASK_COLUMNS.map((_, colIdx) =>
+        extractLine(`${getExcelColName(catStartCol + colIdx)}${excelRowNum}`, '领取金额：')
+      ).join('+')
+      rowCells.push({ value: catRow.totalClaimedAmount ?? 0, formula: claimedFormula })
+    }
     for (const col of REWARD_TASK_COLUMNS) {
       const cell = catRow.tasks?.[col.taskType]
       const prizeVal = cell ? cell.prizeAmount : 0
       const claimedVal = cell ? cell.claimedCount : 0
       const partVal = cell ? cell.participantCount : 0
       rowCells.push({
-        value: `赠送金额：${prizeVal}\n领取人数：${claimedVal}\n参与人数：${partVal}`,
+        value: claimed
+          ? `赠送金额：${prizeVal}\n领取金额：${cell?.claimedAmount ?? 0}\n领取人数：${claimedVal}\n参与人数：${partVal}`
+          : `赠送金额：${prizeVal}\n领取人数：${claimedVal}\n参与人数：${partVal}`,
         wrapText: true,
       })
     }
     sheet2Rows.push(rowCells)
   })
 
-  const sheet2ColWidths = [15, 20, ...REWARD_TASK_COLUMNS.map(() => 24)]
-  const sheet2Xml = buildWorksheetXml(sheet2Rows, sheet2ColWidths, 8, [], 64)
+  const sheet2ColWidths = [15, 20, ...(claimed ? [20] : []), ...REWARD_TASK_COLUMNS.map(() => 24)]
+  const sheet2Xml = buildWorksheetXml(sheet2Rows, sheet2ColWidths, 8, [], claimed ? 80 : 64)
 
   // ==================== Tab 3: 奖金表 (Row 1 SUBTOTAL汇总, Row 2 表头, Row 3+ 数据) ====================
   const bonusAsc = [...bonusRows].sort((a, b) => a.reportDate.localeCompare(b.reportDate))
@@ -788,11 +805,11 @@ export function exportFourTabExcel(params: {
     ]
 
     REWARD_TASK_COLUMNS.forEach((_, catIdx) => {
-      const dataCatColName = getExcelColName(2 + catIdx)
+      const dataCatColName = getExcelColName(catStartCol + catIdx)
       const amtColName = categoryAmtColNames[catIdx]
       const catMetric = r.categories[catIdx]
       const indexExpr = `INDEX(${refCategory}!$${dataCatColName}:$${dataCatColName},MATCH($A${excelRowNum},${refCategory}!$A:$A,0))`
-      const extractFormula = `IFERROR(VALUE(SUBSTITUTE(MID(${indexExpr},FIND("赠送金额：",${indexExpr})+5,FIND(CHAR(10),${indexExpr})-FIND("赠送金额：",${indexExpr})-5),",","")),0)`
+      const extractFormula = extractLine(indexExpr, claimed ? '领取金额：' : '赠送金额：')
 
       rowCells.push(
         { value: catMetric?.amount ?? 0, formula: extractFormula },
