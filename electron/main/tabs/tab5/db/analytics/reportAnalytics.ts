@@ -131,7 +131,8 @@ export class ReportAnalytics {
         }
       })
 
-    // 2. 数据分类（按日 + colKey 聚合，6-53/6-52 独立成键 653/652；参与人数与领取人数按 user_id 去重）
+    // 2. 数据分类（按日 + colKey 聚合，6-53/6-52 独立成键 653/652；人数按 user_id 去重）
+    //    赠送金额 / 参与人数按发放（创建）那天；领取金额 / 领取人数按领取时间算在领取那天
     const rewardRows: any[] = this.db
       .prepare(
         `SELECT event_date AS d,
@@ -141,7 +142,6 @@ export class ReportAnalytics {
                   ELSE task_type
                 END AS colKey,
                 COUNT(DISTINCT NULLIF(COALESCE(NULLIF(user_id, ''), user_account), '')) AS participantCount,
-                COUNT(DISTINCT CASE WHEN is_claimed = 1 THEN NULLIF(COALESCE(NULLIF(user_id, ''), user_account), '') END) AS claimedCount,
                 COALESCE(SUM(prize_amount), 0) AS prizeAmount
          FROM rewards
          WHERE event_date >= ? AND event_date <= ?
@@ -163,11 +163,10 @@ export class ReportAnalytics {
       if (!d) continue
       const cell = cellOf(d, Number(r.colKey ?? 0))
       cell.prizeAmount = Number(Number(r.prizeAmount ?? 0).toFixed(2))
-      cell.claimedCount = Number(r.claimedCount ?? 0)
       cell.participantCount = Number(r.participantCount ?? 0)
     }
 
-    // 领取金额：按领取时间（get_time）算在领取那天，前几天发、这天领的也算这天
+    // 领取金额 / 领取人数：按领取时间（get_time）算在领取那天，前几天发、这天领的也算这天
     const claimedRows: any[] = this.db
       .prepare(
         `SELECT substr(get_time, 1, 10) AS d,
@@ -176,6 +175,7 @@ export class ReportAnalytics {
                   WHEN task_type = 6 AND task_son_type = 52 THEN 652
                   ELSE task_type
                 END AS colKey,
+                COUNT(DISTINCT NULLIF(COALESCE(NULLIF(user_id, ''), user_account), '')) AS claimedCount,
                 COALESCE(SUM(prize_amount), 0) AS claimedAmount
          FROM rewards
          WHERE is_claimed = 1 AND get_time != '' AND substr(get_time, 1, 10) >= ? AND substr(get_time, 1, 10) <= ?
@@ -185,7 +185,9 @@ export class ReportAnalytics {
     for (const r of claimedRows) {
       const d = String(r.d || '')
       if (!d) continue
-      cellOf(d, Number(r.colKey ?? 0)).claimedAmount = Number(Number(r.claimedAmount ?? 0).toFixed(2))
+      const cell = cellOf(d, Number(r.colKey ?? 0))
+      cell.claimedAmount = Number(Number(r.claimedAmount ?? 0).toFixed(2))
+      cell.claimedCount = Number(r.claimedCount ?? 0)
     }
 
     // 合并本地 patrons 表的当日「手动开启 (op_type=1)」预设养客总额作为 taskType=15「养客」（人数按 userId 去重）
@@ -203,15 +205,15 @@ export class ReportAnalytics {
     for (const pr of patronDayRows) {
       const d = String(pr.d || '')
       if (!d) continue
-      const cnt = Number(pr.cnt ?? 0)
       const cell = cellOf(d, 15)
       cell.prizeAmount = Number(Number(pr.presetTotal ?? 0).toFixed(2))
-      cell.claimedCount = cnt
-      cell.participantCount = cnt
+      cell.participantCount = Number(pr.cnt ?? 0)
     }
-    // 养客的领取金额 = 这天关闭的养客实际使用金额（和首存养客统计表同口径）
+    // 养客的领取金额 / 领取人数 = 这天关闭的养客实际使用金额 / 人数（和首存养客统计表同口径）
     for (const [d, v] of this.getPatronUsedByCloseDate(startDate, endDate)) {
-      cellOf(d, 15).claimedAmount = Number((v.first + v.second + v.third).toFixed(2))
+      const cell = cellOf(d, 15)
+      cell.claimedAmount = Number((v.first + v.second + v.third).toFixed(2))
+      cell.claimedCount = v.users.size
     }
 
     const dataCategories = Array.from(catByDate.entries())
@@ -668,7 +670,7 @@ export class ReportAnalytics {
    * 养客实际使用金额按「关闭那天」汇总，再按配对的那次开启拆首存 / 二存 / 三存：
    * - 每个会员的第 n 次关闭（2 手动关闭 / 3 达成条件关闭 / 4 超时关闭）对应第 n 次手动开启，金额 = 关闭记录的 gift_amount
    * - 开启那天是该会员首充日、且是他第 1 次被开启 → 首存养客；第 3 次及以后 → 三存养客；其余 → 二存养客
-   * 返回 关闭日期 → { first, second, third }。昨天开、今天关的算今天；一直没关的不算
+   * 返回 关闭日期 → { first, second, third, users（这天关闭过养客的会员） }。昨天开、今天关的算今天；一直没关的不算
    * 注：养客记录从同步开始才有，更早被开启过的次数算不到
    */
   private getPatronUsedByCloseDate(startDate: string, endDate: string) {
@@ -701,10 +703,11 @@ export class ReportAnalytics {
         .all(...part) as any[])
         fdDate.set(String(u.user_id).trim(), String(u.d))
     }
-    const out = new Map<string, { first: number; second: number; third: number }>()
+    const out = new Map<string, { first: number; second: number; third: number; users: Set<string> }>()
     for (const r of rows) {
       const d = String(r.closeDate)
-      const it = out.get(d) || { first: 0, second: 0, third: 0 }
+      const it = out.get(d) || { first: 0, second: 0, third: 0, users: new Set<string>() }
+      it.users.add(String(r.uid))
       const amt = Number(r.amount ?? 0)
       const k = Number(r.k)
       if (k === 1 && fdDate.get(String(r.uid)) === String(r.openDate)) it.first += amt

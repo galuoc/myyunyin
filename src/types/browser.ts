@@ -443,7 +443,7 @@ export interface Tab3RewardTaskCell {
   taskLabel: string
   prizeAmount: number // 赠送金额数值
   prizeAmountText: string // totalPrizeNumFormat 原始字符串或格式化字符串
-  claimedCount: number // 领取人数 = list 中 getTime 为 true 数量
+  claimedCount: number // 领取人数 = list 中 getTime 为 true 数量（Tab5：按领取时间算在领取那天）
   participantCount: number // 参与人数 = list 总数
   claimedAmount?: number // 领取金额：按领取时间算在领取那天（Tab5 本地库才有；养客 = 当天关闭的实际使用金额）
 }
