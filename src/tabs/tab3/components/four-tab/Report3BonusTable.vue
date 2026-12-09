@@ -1,29 +1,33 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import type { BonusTableComputedRow } from '../../utils/fourTabComputations'
-import { REWARD_TASK_COLUMNS, formatNumberWithCommas, formatRatioValue } from '../../utils/formatters'
+import { REWARD_TASK_COLUMNS, type RewardTaskColumn, formatNumberWithCommas, formatRatioValue } from '../../utils/formatters'
 import { getExcelColName } from '../../utils/excelExport'
 
-defineProps<{
+const props = defineProps<{
   rows: BonusTableComputedRow[]
   summary: BonusTableComputedRow | null
   selectedDate: string
   /** Tab5：各类奖金用的是领取金额（按领取时间算），奖金总计 = 总领取金额 */
   claimed?: boolean
+  /** 报表列（Tab5 活动领取按 taskSonType 拆开），要和算奖金表行时用的列一致；不传用 Tab3 的列 */
+  columns?: RewardTaskColumn[]
 }>()
+const COLS = computed(() => props.columns ?? REWARD_TASK_COLUMNS)
 
 const emit = defineEmits<{
   (e: 'update:selectedDate', val: string): void
 }>()
 
-const totalBonusColName = getExcelColName(10 + REWARD_TASK_COLUMNS.length * 3)
-const totalBonusRatioColName = getExcelColName(11 + REWARD_TASK_COLUMNS.length * 3)
-const totalColCount = 12 + REWARD_TASK_COLUMNS.length * 3
+const totalBonusColName = computed(() => getExcelColName(10 + COLS.value.length * 3))
+const totalBonusRatioColName = computed(() => getExcelColName(11 + COLS.value.length * 3))
+const totalColCount = computed(() => 12 + COLS.value.length * 3)
 </script>
 
 <template>
   <div class="sub-section">
     <div class="sub-header">
-      <span>📊 报表三：奖金表 (联动「后台日运营报表」与「数据分类」{{ REWARD_TASK_COLUMNS.length }} 类奖励{{ claimed ? '领取金额' : '' }}统计，含养客)</span>
+      <span>📊 报表三：奖金表 (联动「后台日运营报表」与「数据分类」{{ COLS.length }} 类奖励{{ claimed ? '领取金额' : '' }}统计，含养客)</span>
       <span class="sub-note">
         共 {{ totalColCount }} 列 (A2:{{ totalBonusRatioColName }}2)，导出 Excel 时第 1 行为 SUBTOTAL 汇总与比例公式，第 3 行起自动写入跨表联动公式
       </span>
@@ -113,7 +117,7 @@ const totalColCount = 12 + REWARD_TASK_COLUMNS.length * 3
             <th class="text-right" title="H2 = 后台日运营报表!Q3 (提现总额)">提款金额 (H2)</th>
             <th class="text-right" title="I2 = G3-H3">充提差 (I2)</th>
             <th class="text-right" title="J2 = I3/G3">实际盈余率 (J2)</th>
-            <template v-for="(col, idx) in REWARD_TASK_COLUMNS" :key="`hdr-cat-${col.taskType}`">
+            <template v-for="(col, idx) in COLS" :key="`hdr-cat-${col.taskType}`">
               <th
                 class="text-right"
                 :title="`${getExcelColName(10 + idx * 3)}2 从数据分类提取${claimed ? '领取金额（按领取时间算）' : '赠送金额'}`"
@@ -133,13 +137,13 @@ const totalColCount = 12 + REWARD_TASK_COLUMNS.length * 3
                 总奖金比例
               </th>
             </template>
-            <th class="text-right" :title="`${totalBonusColName}2 = ${REWARD_TASK_COLUMNS.length}类${claimed ? '领取金额之和 = 总领取金额' : '赠送金额之和'}(含养客)`">奖金总计 ({{ totalBonusColName }}2)</th>
+            <th class="text-right" :title="`${totalBonusColName}2 = ${COLS.length}类${claimed ? '领取金额之和 = 总领取金额' : '赠送金额之和'}(含养客)`">奖金总计 ({{ totalBonusColName }}2)</th>
             <th class="text-right" :title="`${totalBonusRatioColName}2 = ${totalBonusColName}3/G3 (奖金总计 / 存款金额)`">比例 ({{ totalBonusRatioColName }}2)</th>
           </tr>
         </thead>
         <tbody>
           <tr v-if="rows.length === 0">
-            <td :colspan="12 + REWARD_TASK_COLUMNS.length * 3" class="empty-cell">
+            <td :colspan="12 + COLS.length * 3" class="empty-cell">
               暂无奖金表数据，请点击上方「🔍 搜索并拉取数据」同步拉取
             </td>
           </tr>

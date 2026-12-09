@@ -10,6 +10,7 @@ import type {
 } from '../../../types/browser'
 import {
   REWARD_TASK_COLUMNS,
+  buildTab5RewardTaskColumns,
   formatNumberWithCommas,
   parseRawNum,
 } from '../../tab3/utils/formatters'
@@ -36,6 +37,8 @@ const props = defineProps<{
     rechargeChannels?: any[]
     firstDepositPatron?: any[]
     newUserGiftCohort?: any[]
+    /** 「活动领取」列里剩下没拆的活动名；旧版本数据端没有这个字段，也没按 taskSonType 拆 */
+    otherActivityNames?: string[]
   } | null
   startDate: string
   endDate: string
@@ -51,6 +54,13 @@ const props = defineProps<{
 }>()
 
 // ===== 换算 USD：只换算金额，人数 / 笔数 / 比例不动 =====
+/** 报表二 / 奖金表的列：数据端是新版本时活动领取按 taskSonType 拆开，旧版本还用原来的列 */
+const rewardColumns = computed(() =>
+  Array.isArray(props.localData?.otherActivityNames)
+    ? buildTab5RewardTaskColumns(props.localData.otherActivityNames)
+    : REWARD_TASK_COLUMNS
+)
+
 const usdRate = computed(() => (props.usdRate && props.usdRate > 0 ? props.usdRate : null))
 const toUsd = (v: number) => (usdRate.value ? Number((v / usdRate.value).toFixed(2)) : v)
 /** 日运营报表里的金额字段（字符串，两位小数） */
@@ -215,7 +225,7 @@ const localDataCategoryRows = computed<Tab3DataCategoryRow[]>(() => {
     let totalClaimedAmount = 0
     // 数据端旧版本没有领取金额：整行都不带，报表二不显示、奖金表回退用赠送金额
     const hasClaimed = lCat?.totalClaimedAmount !== undefined
-    for (const col of REWARD_TASK_COLUMNS) {
+    for (const col of rewardColumns.value) {
       const lCell = lCat?.tasks?.[col.taskType]
       const t3Cell = t3Cat?.tasks?.[col.taskType]
       const useLocalPatron = col.taskType === 15 && Boolean(lCell)
@@ -311,9 +321,12 @@ const localRechargeChannelRows = computed<Tab3RechargeChannelDayRow[]>(() => {
 const dailyOpComputedRows = computed(() => computeDailyOpRows(localDailyOpItems.value))
 const dailyOpSummary = computed(() => computeDailyOpSummary(dailyOpComputedRows.value))
 const bonusTableRows = computed(() =>
-  computeBonusTableRows(dailyOpComputedRows.value, localDataCategoryRows.value, { useClaimed: true })
+  computeBonusTableRows(dailyOpComputedRows.value, localDataCategoryRows.value, {
+    useClaimed: true,
+    columns: rewardColumns.value,
+  })
 )
-const bonusTableSummary = computed(() => computeBonusTableSummary(bonusTableRows.value))
+const bonusTableSummary = computed(() => computeBonusTableSummary(bonusTableRows.value, rewardColumns.value))
 
 const currentRawOpItem = computed<Tab3BackendDailyReportItem | null>(() => {
   const list = localDailyOpItems.value
@@ -364,6 +377,7 @@ function handleExportFourTabExcel() {
     startDate: props.startDate,
     endDate: props.endDate,
     usdNote: usdRate.value ? props.usdNote || `1 USD = ${usdRate.value}` : undefined,
+    columns: rewardColumns.value,
   })
 }
 
@@ -441,6 +455,7 @@ function handleExportFourTabExcel() {
           <!-- 报表二：数据分类 -->
           <Report2DataCategoryTable
             :history="localDataCategoryRows"
+            :columns="rewardColumns"
             show-claimed
             :selected-date="selectedRawOpDate"
             @update:selected-date="selectedRawOpDate = $event"
@@ -449,6 +464,7 @@ function handleExportFourTabExcel() {
           <!-- 报表三：奖金表 -->
           <Report3BonusTable
             :rows="bonusTableRows"
+            :columns="rewardColumns"
             :claimed="localDataCategoryRows.some((r) => r.totalClaimedAmount !== undefined)"
             :summary="bonusTableSummary"
             :selected-date="selectedRawOpDate"

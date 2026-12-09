@@ -5,6 +5,11 @@ import type { FirstDepositPatronSnapshotRepository } from '../repositories/first
 /**
  * 四表汇总报表与首充养客分析（依赖日运营报表）
  */
+/** 活动领取（taskType=6）里单独成列的子类型 taskSonType：52 超级加倍、53 天降宝箱，以及自定义 / 抢红包 / 签到 / 救援金 / 分享转盘 */
+const ACTIVITY_SPLIT_SON_TYPES = [11, 12, 13, 15, 17, 52, 53]
+/** 数据分类的列键：拆出来的子类型 = 600 + taskSonType（如 6-11 → 611），其余 = taskType */
+const ACTIVITY_COL_KEY_SQL = `CASE WHEN task_type = 6 AND task_son_type IN (${ACTIVITY_SPLIT_SON_TYPES.join(',')}) THEN 600 + task_son_type ELSE task_type END`
+
 export class ReportAnalytics {
   constructor(
     private readonly db: DatabaseSync,
@@ -131,16 +136,12 @@ export class ReportAnalytics {
         }
       })
 
-    // 2. 数据分类（按日 + colKey 聚合，6-53/6-52 独立成键 653/652；人数按 user_id 去重）
+    // 2. 数据分类（按日 + colKey 聚合，活动领取的子类型 6-xx 独立成键 600+xx，见 ACTIVITY_COL_KEY_SQL；人数按 user_id 去重）
     //    赠送金额 / 参与人数按发放（创建）那天；领取金额 / 领取人数按领取时间算在领取那天
     const rewardRows: any[] = this.db
       .prepare(
         `SELECT event_date AS d,
-                CASE
-                  WHEN task_type = 6 AND task_son_type = 53 THEN 653
-                  WHEN task_type = 6 AND task_son_type = 52 THEN 652
-                  ELSE task_type
-                END AS colKey,
+                ${ACTIVITY_COL_KEY_SQL} AS colKey,
                 COUNT(DISTINCT NULLIF(COALESCE(NULLIF(user_id, ''), user_account), '')) AS participantCount,
                 COALESCE(SUM(prize_amount), 0) AS prizeAmount
          FROM rewards
@@ -170,11 +171,7 @@ export class ReportAnalytics {
     const claimedRows: any[] = this.db
       .prepare(
         `SELECT substr(get_time, 1, 10) AS d,
-                CASE
-                  WHEN task_type = 6 AND task_son_type = 53 THEN 653
-                  WHEN task_type = 6 AND task_son_type = 52 THEN 652
-                  ELSE task_type
-                END AS colKey,
+                ${ACTIVITY_COL_KEY_SQL} AS colKey,
                 COUNT(DISTINCT NULLIF(COALESCE(NULLIF(user_id, ''), user_account), '')) AS claimedCount,
                 COALESCE(SUM(prize_amount), 0) AS claimedAmount
          FROM rewards
@@ -295,7 +292,22 @@ export class ReportAnalytics {
 
     const newUserGiftCohort = this.getNewUserGiftCohort(startDate, endDate)
 
-    return { dailyOps, dataCategories, rechargeChannels, firstDepositPatron, newUserGiftCohort }
+    // 「活动领取」列里剩下没拆的活动名（如 幸运转盘、首存），前端拼进列名
+    const otherActivityNames = (
+      this.db
+        .prepare(
+          `SELECT DISTINCT task_name AS name FROM rewards
+           WHERE task_type = 6 AND task_son_type NOT IN (${ACTIVITY_SPLIT_SON_TYPES.join(',')})
+             AND ((event_date >= ? AND event_date <= ?)
+               OR (is_claimed = 1 AND get_time != '' AND substr(get_time, 1, 10) >= ? AND substr(get_time, 1, 10) <= ?))`
+        )
+        .all(startDate, endDate, startDate, endDate) as any[]
+    )
+      // 「活动领取 / 幸运转盘活动 / 幸运转盘」取最后一段
+      .map((r) => String(r.name || '').split('/').pop()!.trim())
+      .filter((v, i, arr) => v && arr.indexOf(v) === i)
+
+    return { dailyOps, dataCategories, rechargeChannels, firstDepositPatron, newUserGiftCohort, otherActivityNames }
   }
 
   /**

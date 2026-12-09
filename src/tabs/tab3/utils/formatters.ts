@@ -1,4 +1,10 @@
-export const REWARD_TASK_COLUMNS: { taskType: number; label: string; headerTag?: string }[] = [
+export interface RewardTaskColumn {
+  taskType: number
+  label: string
+  headerTag?: string
+}
+
+export const REWARD_TASK_COLUMNS: RewardTaskColumn[] = [
   { taskType: 2, label: 'VIP领取', headerTag: '2' },
   { taskType: 6, label: '活动领取', headerTag: '6' },
   { taskType: 653, label: '天降宝箱', headerTag: '6-53' },
@@ -13,6 +19,32 @@ export const REWARD_TASK_COLUMNS: { taskType: number; label: string; headerTag?:
   { taskType: 14, label: 'APP下载奖励', headerTag: '14' },
   { taskType: 15, label: '养客' },
 ]
+
+/** 活动领取（taskType=6）里单独拆出来的子类型 taskSonType；列的键 = 600 + taskSonType（和 652 / 653 同规则） */
+export const TAB5_ACTIVITY_SON_TYPES: { sonType: number; label: string }[] = [
+  { sonType: 11, label: '自定义活动' },
+  { sonType: 12, label: '抢红包活动' },
+  { sonType: 13, label: '签到活动' },
+  { sonType: 15, label: '救援金活动' },
+  { sonType: 17, label: '分享转盘活动' },
+]
+
+/**
+ * Tab5 本地报表的列：活动领取再按 taskSonType 拆开，剩下没拆的（如幸运转盘、首存）留在「活动领取」列
+ * @param otherNames 「活动领取」列里实际有的活动名，列名显示成「活动领取（幸运转盘、首存）」
+ */
+export function buildTab5RewardTaskColumns(otherNames: string[] = []): RewardTaskColumn[] {
+  const out: RewardTaskColumn[] = []
+  for (const col of REWARD_TASK_COLUMNS) {
+    if (col.taskType !== 6) {
+      out.push(col)
+      continue
+    }
+    out.push({ ...col, label: otherNames.length ? `活动领取（${otherNames.join('、')}）` : '活动领取（其他）' })
+    for (const t of TAB5_ACTIVITY_SON_TYPES) out.push({ taskType: 600 + t.sonType, label: t.label, headerTag: `6-${t.sonType}` })
+  }
+  return out
+}
 
 export function getUtc7DateByOffset(offsetDays: number): string {
   const utc7Ms = Date.now() + 7 * 3600 * 1000 + offsetDays * 86400 * 1000
