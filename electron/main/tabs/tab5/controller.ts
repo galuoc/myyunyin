@@ -116,6 +116,21 @@ const PATRON_SNAPSHOT_TIME = '12:00'
 // 首充养客统计快照从这一天开始记录（2026-11-30 12:00 生成第一份），更早的日期不补
 const PATRON_SNAPSHOT_START_DATE = '2026-11-29'
 
+/**
+ * 优惠明细的 taskSonType 后台有时返回中文名（如「抢红包活动」）而不是数字，按名字认出子类型；认不出的 = 0。
+ * 超级加倍 / 天降宝箱放最前面：超级加倍的名字里可能带别的活动名（如「超级加倍奖励 / 每周累计亏损救援金」）
+ */
+function rewardSonTypeFromName(name: string): number {
+  if (name.includes('天降宝箱') || name.includes('神秘彩金宝箱')) return 53
+  if (name.includes('超级加倍')) return 52
+  if (name.includes('自定义活动')) return 11
+  if (name.includes('抢红包活动')) return 12
+  if (name.includes('签到活动')) return 13
+  if (name.includes('救援金活动')) return 15
+  if (name.includes('分享转盘活动')) return 17
+  return 0
+}
+
 function getUtc7HHMM(): string {
   const d = new Date(Date.now() + 7 * 3600 * 1000)
   const hh = String(d.getUTCHours()).padStart(2, '0')
@@ -2169,16 +2184,7 @@ export class Tab5Controller {
       const rawSonStr = pickStr(rw?.taskSonType)
       const taskType =
         (Number(rw?.taskType) > 0 ? Number(rw?.taskType) : TASK_TYPE_NAME_TO_ID[rawTypeStr]) || 0
-      const taskSonType =
-        Number(rw?.taskSonType) > 0
-          ? Number(rw?.taskSonType)
-          : rawSonStr.includes('天降宝箱') || rawSonStr.includes('神秘彩金宝箱')
-            ? 53
-            : rawSonStr.includes('超级加倍')
-              ? 52
-              : rawSonStr.includes('自定义活动')
-                ? 11
-                : 0
+      const taskSonType = Number(rw?.taskSonType) > 0 ? Number(rw?.taskSonType) : rewardSonTypeFromName(rawSonStr)
       const createRaw = rw?.createTime ?? rw?.createTimeFormatter ?? rw?.rewardTime ?? ''
       const createTs = parseTimestampMs(createRaw)
       const getRaw = rw?.getTime ?? rw?.getTimeFormatter ?? ''
@@ -4432,16 +4438,7 @@ export class Tab5Controller {
           const rawSon = String(rw?.taskSonType ?? '').trim()
           const taskType =
             (Number(rw?.taskType) > 0 ? Number(rw?.taskType) : TASK_TYPE_NAME_TO_ID[rawType]) || 0
-          const taskSonType =
-            Number(rw?.taskSonType) > 0
-              ? Number(rw?.taskSonType)
-              : rawSon.includes('天降宝箱') || rawSon.includes('神秘彩金宝箱')
-                ? 53
-                : rawSon.includes('超级加倍')
-                  ? 52
-                  : rawSon.includes('自定义活动')
-                    ? 11
-                    : 0
+          const taskSonType = Number(rw?.taskSonType) > 0 ? Number(rw?.taskSonType) : rewardSonTypeFromName(rawSon)
           const prize = parseMoney(rw?.prizeNum ?? rw?.prizeAmount ?? rw?.rewardMoney, 4)
           const isClaimed =
             Boolean(rw?.getTime) || rw?.isGet === '已领取' || Number(rw?.isGet) === 1 ? 1 : 0
