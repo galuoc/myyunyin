@@ -39,6 +39,8 @@ const props = defineProps<{
     newUserGiftCohort?: any[]
     /** 「活动领取」列里剩下没拆的活动名；旧版本数据端没有这个字段，也没按 taskSonType 拆 */
     otherActivityNames?: string[]
+    /** 每日任务拆出来的列实际的任务名（列键 1029 等）；旧版本数据端没有 */
+    splitColNames?: Record<number, string[]>
   } | null
   startDate: string
   endDate: string
@@ -57,7 +59,7 @@ const props = defineProps<{
 /** 报表二 / 奖金表的列：数据端是新版本时活动领取按 taskSonType 拆开，旧版本还用原来的列 */
 const rewardColumns = computed(() =>
   Array.isArray(props.localData?.otherActivityNames)
-    ? buildTab5RewardTaskColumns(props.localData.otherActivityNames)
+    ? buildTab5RewardTaskColumns(props.localData.otherActivityNames, props.localData.splitColNames)
     : REWARD_TASK_COLUMNS
 )
 

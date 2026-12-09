@@ -34,6 +34,7 @@ const emit = defineEmits<{
       endDate?: string
       resumePending?: boolean
       mode?: 'unclaimed' | 'sonTypes' | 'sonTypesMissing'
+      sonGroups?: ('activity' | 'daily')[]
     }
   ): void
   (e: 'stop-sync'): void
@@ -51,15 +52,20 @@ const channelStats = computed(() => props.warehouseState.channelStats)
 const showSyncDrawer = ref(false)
 
 // unclaimed：优惠明细所选时间段内本地未领取的记录，按会员 ID 一个一个查，刷新领取状态
-// sonTypes：按创建日期逐天同步活动领取的小类（6-11 / 12 / 13 / 15 / 17）
-const dateModalMode = ref<'check' | 'resync' | 'unclaimed' | 'sonTypes' | ''>('')
+// sonTypes：按创建日期逐天同步小类（活动领取 6-11 / 12 / 13 / 15 / 17，每日任务 10-29 / 31 / 36）
+// sonTypesMissing：补缺小类，不用选日期，只同步本地还有小类没写上的那些创建日期
+const dateModalMode = ref<'check' | 'resync' | 'unclaimed' | 'sonTypes' | 'sonTypesMissing' | ''>('')
+/** 小类同步 / 补缺小类要同步哪几组：活动领取小类已经同步好了，默认只勾每日任务 */
+const sonGroupActivity = ref(false)
+const sonGroupDaily = ref(true)
+const isSonMode = computed(() => dateModalMode.value === 'sonTypes' || dateModalMode.value === 'sonTypesMissing')
 const dateModalSource = ref<Tab5SyncSource | typeof CHANNEL_STATS_SOURCE | ''>('')
 const dateModalLabel = ref('')
 const modalStartDate = ref(getUtc7DateByOffset(0))
 const modalEndDate = ref(getUtc7DateByOffset(0))
 const resyncAllWindow = ref(false)
 
-function openDateModal(mode: 'check' | 'resync' | 'unclaimed' | 'sonTypes', source: Tab5SyncSource | typeof CHANNEL_STATS_SOURCE, label: string) {
+function openDateModal(mode: 'check' | 'resync' | 'unclaimed' | 'sonTypes' | 'sonTypesMissing', source: Tab5SyncSource | typeof CHANNEL_STATS_SOURCE, label: string) {
   dateModalMode.value = mode
   dateModalSource.value = source
   dateModalLabel.value = label
@@ -85,12 +91,6 @@ function onResyncClick(source: Tab5SyncSource, label: string) {
     }
   }
   openDateModal('resync', source, label)
-}
-
-// 补缺小类：后台自己找出缺小类的创建日期，只同步这几天
-function onSonTypesMissingClick() {
-  if (!window.confirm('找出本地还有活动领取小类没写上（子 ID 是 0）的创建日期，只同步这几天的小类。\n\n确定开始？')) return
-  emit('resync-source', { source: 'rewards', mode: 'sonTypesMissing' })
 }
 
 function addDays(dateStr: string, delta: number): string {
@@ -124,8 +124,17 @@ function submitDateModal() {
   }
   if (mode === 'check') {
     emit('check-missing', { source: s, startDate: start, endDate: end })
-  } else if (mode === 'unclaimed' || mode === 'sonTypes') {
+  } else if (mode === 'unclaimed') {
     emit('resync-source', { source: s, startDate: start, endDate: end, mode })
+  } else if (mode === 'sonTypes' || mode === 'sonTypesMissing') {
+    const sonGroups: ('activity' | 'daily')[] = [
+      ...(sonGroupActivity.value ? (['activity'] as const) : []),
+      ...(sonGroupDaily.value ? (['daily'] as const) : []),
+    ]
+    emit(
+      'resync-source',
+      mode === 'sonTypes' ? { source: s, startDate: start, endDate: end, mode, sonGroups } : { source: s, mode, sonGroups }
+    )
   } else {
     emit(
       'resync-source',
@@ -510,7 +519,7 @@ const rebateSummary = computed(() => {
                         v-if="s.source === 'rewards' && !(warehouseState.isSyncing && warehouseState.resyncingSource === s.source)"
                         class="btn-mini btn-resync"
                         :disabled="Boolean(checkingSource) || warehouseState.isSyncing"
-                        title="按创建日期逐天同步活动领取的小类：自定义活动 6-11 / 抢红包 6-12 / 签到 6-13 / 救援金 6-15 / 分享转盘 6-17（报表二拆分用）"
+                        title="按创建日期逐天同步小类：活动领取 6-11 / 6-12 / 6-13 / 6-15 / 6-17，每日任务 10-29 / 10-31 / 10-36（报表二拆分用）"
                         @click="openDateModal('sonTypes', s.source, '活动领取小类')"
                       >
                         ↻ 小类同步
@@ -519,8 +528,8 @@ const rebateSummary = computed(() => {
                         v-if="s.source === 'rewards' && !(warehouseState.isSyncing && warehouseState.resyncingSource === s.source)"
                         class="btn-mini btn-resync"
                         :disabled="Boolean(checkingSource) || warehouseState.isSyncing"
-                        title="不用选日期：找出本地还有小类没写上的创建日期（红包雨、app签到、每日亏损等子 ID 是 0 的），只同步这几天"
-                        @click="onSonTypesMissingClick"
+                        title="不用选日期：找出本地还有小类没写上的创建日期（红包雨、app签到、每日亏损、每日累计充值等子 ID 是 0 的），只同步这几天"
+                        @click="openDateModal('sonTypesMissing', s.source, '缺小类的日期')"
                       >
                         ↻ 补缺小类
                       </button>
@@ -688,14 +697,20 @@ const rebateSummary = computed(() => {
                 ? '↻ 未领取同步'
                 : dateModalMode === 'sonTypes'
                   ? '↻ 小类同步'
-                  : '↻ 单独重新同步'
+                  : dateModalMode === 'sonTypesMissing'
+                    ? '↻ 补缺小类'
+                    : '↻ 单独重新同步'
           }}
           — {{ dateModalLabel }}
         </span>
         <button class="modal-close" @click="closeDateModal">×</button>
       </div>
       <div class="modal-body">
-        <div class="modal-quick-row">
+        <div v-if="isSonMode" class="son-group-row">
+          <label><input v-model="sonGroupActivity" type="checkbox" /> 活动领取小类（6-11 / 6-12 / 6-13 / 6-15 / 6-17）</label>
+          <label><input v-model="sonGroupDaily" type="checkbox" /> 每日任务小类（10-29 / 10-31 / 10-36）</label>
+        </div>
+        <div v-if="dateModalMode !== 'sonTypesMissing'" class="modal-quick-row">
           <button class="btn-mini" @click="setModalQuickRange(0, 0, false)">今天</button>
           <button class="btn-mini" @click="setModalQuickRange(-1, -1, false)">昨天</button>
           <button class="btn-mini" @click="setModalQuickRange(-2, 0, false)">近3天</button>
@@ -703,7 +718,7 @@ const rebateSummary = computed(() => {
           <button class="btn-mini" @click="setModalQuickRange(-29, 0, false)">近30天</button>
           <button class="btn-mini" @click="setModalQuickRange(-89, 0, true)">全部近90天</button>
         </div>
-        <div class="modal-date-row">
+        <div v-if="dateModalMode !== 'sonTypesMissing'" class="modal-date-row">
           <input
             v-model="modalStartDate"
             type="date"
@@ -726,8 +741,10 @@ const rebateSummary = computed(() => {
             所选创建日期段内本地仍是「未领取」的优惠记录（所有大类），按会员 ID 去重后一个一个查（不并发），查到的记录刷新领取状态；会员多时耗时较长，可随时点击「⏹ 停止」。
           </template>
           <template v-else-if="dateModalMode === 'sonTypes'">
-            按创建日期逐天，把活动领取的小类（自定义活动 6-11 / 抢红包 6-12 / 签到 6-13 / 救援金 6-15 / 分享转盘 6-17）各查一遍，
-            查到的记录入库并写上小类，报表二才能拆开这几列；每天每个小类至少一次请求，可随时点击「⏹ 停止」。
+            按创建日期逐天，把勾选的小类各查一遍，查到的记录入库并写上小类，报表二才能拆开这几列；每天每个小类至少一次请求，可随时点击「⏹ 停止」。
+          </template>
+          <template v-else-if="dateModalMode === 'sonTypesMissing'">
+            不用选日期：找出本地还有勾选的小类没写上（子 ID 是 0，如红包雨、每日累计充值）的创建日期，只同步这几天；可随时点击「⏹ 停止」。
           </template>
           <template v-else>
             仅重新拉取并覆盖更新所选时间段内的「{{ dateModalLabel }}」数据，不影响其他表与其他日期（拉取中可随时点击「⏹ 停止」）。
@@ -736,7 +753,11 @@ const rebateSummary = computed(() => {
       </div>
       <div class="modal-footer">
         <button class="btn-mini" @click="closeDateModal">取消</button>
-        <button class="btn-mini btn-primary-modal" @click="submitDateModal">
+        <button
+          class="btn-mini btn-primary-modal"
+          :disabled="isSonMode && !sonGroupActivity && !sonGroupDaily"
+          @click="submitDateModal"
+        >
           {{
             dateModalMode === 'check'
               ? '🔍 确认开始核对'
@@ -744,7 +765,9 @@ const rebateSummary = computed(() => {
                 ? '↻ 确认开始未领取同步'
                 : dateModalMode === 'sonTypes'
                   ? '↻ 确认开始小类同步'
-                  : '↻ 确认开始重同步'
+                  : dateModalMode === 'sonTypesMissing'
+                    ? '↻ 确认开始补缺小类'
+                    : '↻ 确认开始重同步'
           }}
         </button>
       </div>
@@ -910,6 +933,19 @@ const rebateSummary = computed(() => {
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+.son-group-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 10px;
+  font-size: 12px;
+}
+.son-group-row label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
 }
 .modal-quick-row {
   display: flex;

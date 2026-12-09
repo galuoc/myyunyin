@@ -193,7 +193,8 @@ contextBridge.exposeInMainWorld('browserAPI', {
       startDate?: string,
       endDate?: string,
       resumePending = false,
-      mode?: 'unclaimed' | 'sonTypes' | 'sonTypesMissing'
+      mode?: 'unclaimed' | 'sonTypes' | 'sonTypesMissing',
+      sonGroups?: ('activity' | 'daily')[]
     ) =>
       ipcRenderer.invoke('tab5:resync-source', {
         source,
@@ -202,6 +203,7 @@ contextBridge.exposeInMainWorld('browserAPI', {
         endDate,
         resumePending,
         mode,
+        sonGroups,
       }),
     stopSync: () => ipcRenderer.invoke('tab5:stop-sync'),
     setRetentionDays: (days: number) => ipcRenderer.invoke('tab5:set-retention-days', days),

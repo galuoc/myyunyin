@@ -311,7 +311,9 @@ export interface BrowserAPI {
       startDate?: string,
       endDate?: string,
       resumePending?: boolean,
-      mode?: 'unclaimed' | 'sonTypes' | 'sonTypesMissing'
+      mode?: 'unclaimed' | 'sonTypes' | 'sonTypesMissing',
+      /** 小类同步 / 补缺小类：同步哪几组小类（活动领取 6-xx / 每日任务 10-xx），不传 = 全部 */
+      sonGroups?: ('activity' | 'daily')[]
     ) => Promise<Tab5WarehouseState>
     stopSync: () => Promise<Tab5WarehouseState>
     setRetentionDays: (days: number) => Promise<Tab5WarehouseState>

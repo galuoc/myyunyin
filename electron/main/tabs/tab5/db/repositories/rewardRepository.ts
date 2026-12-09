@@ -128,17 +128,21 @@ export class RewardRepository {
   }
 
   /**
-   * 还有活动领取小类没写上的记录：活动名是自定义 / 抢红包 / 签到 / 救援金 / 分享转盘，taskSonType 却是 0（「补缺小类」用）。
-   * 按创建日期分组，列出这天缺小类记录的活动 ID（有记录没活动 ID 的 hasNoId = true）；
+   * 还有小类没写上的记录（「补缺小类」用），taskSonType 却是 0：
+   * - 活动领取：活动名是自定义 / 抢红包 / 签到 / 救援金 / 分享转盘；按创建日期分组，列出这天缺小类记录的活动 ID（有记录没活动 ID 的 hasNoId = true）
+   * - 任务中心-每日：任务名是「每日累计…」（充值 / 有效投注 / 亏损）的，这天 dailyTask = true；
    * knownSon = 本地同一活动 ID 已写上的小类（活动 ID → taskSonType），查的时候直接用，不用 5 个小类挨个试。
    * task_name 形如「活动领取 / 抢红包活动 / 红包雨」
    */
-  public activitySonTypeMissing(): {
-    days: { day: string; activityIds: string[]; hasNoId: boolean }[]
+  public activitySonTypeMissing(groups?: ('activity' | 'daily')[]): {
+    days: { day: string; activityIds: string[]; hasNoId: boolean; dailyTask: boolean }[]
     rows: number
     knownSon: Map<string, number>
   } {
-    const rows: any[] = this.db
+    // groups：只找这几组小类（不传 = 全部）
+    const useActivity = !groups || groups.includes('activity')
+    const useDaily = !groups || groups.includes('daily')
+    const rows: any[] = !useActivity ? [] : this.db
       .prepare(
         `SELECT event_date AS d, activity_id AS aid, COUNT(*) AS n FROM rewards
          WHERE task_type = 6 AND task_son_type = 0 AND event_date != ''
@@ -147,10 +151,21 @@ export class RewardRepository {
          GROUP BY event_date, activity_id ORDER BY event_date`
       )
       .all()
-    const byDay = new Map<string, { day: string; activityIds: string[]; hasNoId: boolean }>()
+    const dailyRows: any[] = !useDaily ? [] : this.db
+      .prepare(
+        `SELECT event_date AS d, COUNT(*) AS n FROM rewards
+         WHERE task_type = 10 AND task_son_type = 0 AND event_date != '' AND task_name LIKE '任务中心-每日 / 任务中心-每日累计%'
+         GROUP BY event_date`
+      )
+      .all()
+    const byDay = new Map<string, { day: string; activityIds: string[]; hasNoId: boolean; dailyTask: boolean }>()
+    for (const r of dailyRows) {
+      const day = String(r.d)
+      byDay.set(day, { day, activityIds: [], hasNoId: false, dailyTask: true })
+    }
     for (const r of rows) {
       const day = String(r.d)
-      const it = byDay.get(day) || { day, activityIds: [], hasNoId: false }
+      const it = byDay.get(day) || { day, activityIds: [], hasNoId: false, dailyTask: false }
       const aid = String(r.aid || '').trim()
       if (aid) it.activityIds.push(aid)
       else it.hasNoId = true
@@ -165,7 +180,11 @@ export class RewardRepository {
       )
       .all() as any[])
       knownSon.set(String(r.aid), Number(r.son))
-    return { days: [...byDay.values()], rows: rows.reduce((s, r) => s + Number(r.n || 0), 0), knownSon }
+    return {
+      days: [...byDay.values()].sort((a, b) => a.day.localeCompare(b.day)),
+      rows: [...rows, ...dailyRows].reduce((s, r) => s + Number(r.n || 0), 0),
+      knownSon,
+    }
   }
 
   /** 创建日期段内（所有大类）本地仍是未领取的记录条数，及其会员 ID（去重，按条数从多到少） */

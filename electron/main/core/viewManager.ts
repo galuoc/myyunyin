@@ -1522,6 +1522,7 @@ export class ViewManager {
           endDate?: string
           resumePending?: boolean
           mode?: 'unclaimed' | 'sonTypes' | 'sonTypesMissing'
+          sonGroups?: ('activity' | 'daily')[]
         }
       ) =>
         this.tab5Controller?.resyncSingleSource(
@@ -1530,7 +1531,8 @@ export class ViewManager {
           input.startDate,
           input.endDate,
           input.resumePending === true,
-          input.mode === 'unclaimed' || input.mode === 'sonTypes' || input.mode === 'sonTypesMissing' ? input.mode : undefined
+          input.mode === 'unclaimed' || input.mode === 'sonTypes' || input.mode === 'sonTypesMissing' ? input.mode : undefined,
+          Array.isArray(input.sonGroups) ? input.sonGroups : undefined
         ) ?? null
     )
     ipcMain.handle('tab5:stop-sync', () => this.tab5Controller?.stopSync() ?? null)
