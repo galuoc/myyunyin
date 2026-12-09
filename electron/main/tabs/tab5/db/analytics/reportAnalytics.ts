@@ -6,17 +6,17 @@ import type { FirstDepositPatronSnapshotRepository } from '../repositories/first
  * 四表汇总报表与首充养客分析（依赖日运营报表）
  */
 /** 活动领取（taskType=6）里单独成列的子类型 taskSonType：52 超级加倍、53 天降宝箱，以及自定义 / 抢红包 / 签到 / 救援金 / 分享转盘 */
-const ACTIVITY_SPLIT_SON_TYPES = [11, 12, 13, 15, 17, 52, 53]
+export const ACTIVITY_SPLIT_SON_TYPES = [11, 12, 13, 15, 17, 52, 53]
 /** 任务中心-每日（taskType=10）里单独成列的子类型 taskSonType */
-const DAILY_TASK_SPLIT_SON_TYPES = [29, 31, 36]
+export const DAILY_TASK_SPLIT_SON_TYPES = [29, 31, 36]
 /** 数据分类的列键：拆出来的子类型 = taskType × 100 + taskSonType（如 6-11 → 611、10-29 → 1029），其余 = taskType */
-const ACTIVITY_COL_KEY_SQL = `CASE
+export const ACTIVITY_COL_KEY_SQL = `CASE
   WHEN task_type = 6 AND task_son_type IN (${ACTIVITY_SPLIT_SON_TYPES.join(',')}) THEN 600 + task_son_type
   WHEN task_type = 10 AND task_son_type IN (${DAILY_TASK_SPLIT_SON_TYPES.join(',')}) THEN 1000 + task_son_type
   ELSE task_type END`
 
 /** 数据分类里「笔笔充值笔笔送」（日运营报表的充值优惠 rechargeGift）的列键 */
-const RECHARGE_GIFT_COL_KEY = 900
+export const RECHARGE_GIFT_COL_KEY = 900
 
 export class ReportAnalytics {
   constructor(
@@ -352,6 +352,21 @@ export class ReportAnalytics {
       otherActivityNames,
       splitColNames,
     }
+  }
+
+  /**
+   * 区间内笔笔充值笔笔送合计（优惠彩金类型拆解用，和报表二同口径）：
+   * 金额 = 日运营报表「充值优惠」(rechargeGift) 之和；人数 = 区间内成功充值的会员（去重）
+   */
+  public getRechargeGiftTotal(startDate: string, endDate: string): { amount: number; users: number } {
+    const amount = this.dailyOp.getRange(startDate, endDate).reduce((s, r) => s + Number(r.rechargeGift ?? 0), 0)
+    const row: any = this.db
+      .prepare(
+        `SELECT COUNT(DISTINCT user_account) AS users FROM recharges
+         WHERE is_success = 1 AND event_date >= ? AND event_date <= ?`
+      )
+      .get(startDate, endDate)
+    return { amount: Number(amount.toFixed(2)), users: Number(row?.users ?? 0) }
   }
 
   /**

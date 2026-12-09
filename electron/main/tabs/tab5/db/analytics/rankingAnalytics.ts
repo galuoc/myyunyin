@@ -1,5 +1,22 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { getRewardTypeLabel } from '../types'
+import {
+  ACTIVITY_COL_KEY_SQL,
+  ACTIVITY_SPLIT_SON_TYPES,
+  DAILY_TASK_SPLIT_SON_TYPES,
+  RECHARGE_GIFT_COL_KEY,
+} from './reportAnalytics'
+
+/** 活动领取拆出来的子类型名（和报表二的列名一致） */
+const ACTIVITY_SON_LABELS: Record<number, string> = {
+  11: '自定义活动',
+  12: '抢红包活动',
+  13: '签到活动',
+  15: '救援金活动',
+  17: '分享转盘活动',
+  52: '超级加倍',
+  53: '天降宝箱',
+}
 
 /**
  * 优惠类型分布与会员排行
@@ -19,21 +36,28 @@ export class RankingAnalytics {
   }
 
   /**
+   * 按报表二的列拆分：活动领取拆出 6-11/12/13/15/17/52/53，任务中心-每日拆出 10-29/31/36，其余子类型并回大类；
+   * 另加「笔笔充值笔笔送」（日运营报表的充值优惠）和养客
    * @param patronClaimed 养客的领取：区间内关闭的养客实际使用金额 / 会员数（和报表二同口径，由 ReportAnalytics 算好传进来）
+   * @param rechargeGift 笔笔充值笔笔送：充值优惠合计 / 区间内充值会员数，充值时自动到账，赠送 = 领取
    */
-  public getRewardAnalysis(startDate: string, endDate: string, patronClaimed?: { amount: number; users: number }) {
+  public getRewardAnalysis(
+    startDate: string,
+    endDate: string,
+    patronClaimed?: { amount: number; users: number },
+    rechargeGift?: { amount: number; users: number }
+  ) {
     const rows: any[] = this.db
       .prepare(
         `SELECT
-           task_type AS taskType,
-           task_son_type AS taskSonType,
+           ${ACTIVITY_COL_KEY_SQL} AS colKey,
            COUNT(*) AS totalCount,
            SUM(CASE WHEN is_claimed = 1 THEN 1 ELSE 0 END) AS claimedCount,
            COUNT(DISTINCT user_account) AS uniqueUsers,
            COALESCE(SUM(prize_amount), 0) AS totalAmount
          FROM rewards
          WHERE event_date >= ? AND event_date <= ?
-         GROUP BY task_type, task_son_type
+         GROUP BY colKey
          ORDER BY totalAmount DESC`
       )
       .all(startDate, endDate)
@@ -49,39 +73,68 @@ export class RankingAnalytics {
       )
       .get(startDate, endDate)
     const patronTotal = Number(Number(patron?.totalAmount ?? 0).toFixed(2))
+    const giftTotal = Number((rechargeGift?.amount ?? 0).toFixed(2))
 
-    const grandTotal = rows.reduce((s, r) => s + Number(r.totalAmount ?? 0), 0) + patronTotal
+    const grandTotal = rows.reduce((s, r) => s + Number(r.totalAmount ?? 0), 0) + patronTotal + giftTotal
 
     // 领取金额 / 领取人数：按领取时间（get_time）落在区间内算，前几天发、区间内领的也算
     const claimedRows: any[] = this.db
       .prepare(
-        `SELECT task_type AS taskType, task_son_type AS taskSonType,
+        `SELECT ${ACTIVITY_COL_KEY_SQL} AS colKey,
                 COUNT(DISTINCT NULLIF(COALESCE(NULLIF(user_id, ''), user_account), '')) AS claimedUsers,
                 COALESCE(SUM(prize_amount), 0) AS claimedAmount
          FROM rewards
          WHERE is_claimed = 1 AND get_time != '' AND substr(get_time, 1, 10) >= ? AND substr(get_time, 1, 10) <= ?
-         GROUP BY task_type, task_son_type`
+         GROUP BY colKey`
       )
       .all(startDate, endDate)
-    const claimedByKey = new Map(claimedRows.map((r) => [`${r.taskType}-${r.taskSonType}`, r]))
+    const claimedByKey = new Map(claimedRows.map((r) => [Number(r.colKey), r]))
     // 区间内没发、只有领取的类型也要列出来
     for (const c of claimedRows) {
-      if (!rows.some((r) => `${r.taskType}-${r.taskSonType}` === `${c.taskType}-${c.taskSonType}`))
-        rows.push({ taskType: c.taskType, taskSonType: c.taskSonType, totalCount: 0, claimedCount: 0, uniqueUsers: 0, totalAmount: 0 })
+      if (!rows.some((r) => Number(r.colKey) === Number(c.colKey)))
+        rows.push({ colKey: c.colKey, totalCount: 0, claimedCount: 0, uniqueUsers: 0, totalAmount: 0 })
+    }
+
+    // 没拆的「活动领取」/ 拆出来的每日任务，名字取库里实际的任务名（发放或领取在区间内）
+    const nameRows: any[] = this.db
+      .prepare(
+        `SELECT DISTINCT ${ACTIVITY_COL_KEY_SQL} AS colKey, task_name AS name FROM rewards
+         WHERE (task_type = 6 AND task_son_type NOT IN (${ACTIVITY_SPLIT_SON_TYPES.join(',')})
+             OR task_type = 10 AND task_son_type IN (${DAILY_TASK_SPLIT_SON_TYPES.join(',')}))
+           AND ((event_date >= ? AND event_date <= ?)
+             OR (is_claimed = 1 AND get_time != '' AND substr(get_time, 1, 10) >= ? AND substr(get_time, 1, 10) <= ?))`
+      )
+      .all(startDate, endDate, startDate, endDate)
+    const namesByKey = new Map<number, string[]>()
+    for (const r of nameRows) {
+      // 「活动领取 / 幸运转盘活动 / 幸运转盘」取最后一段，去掉「任务中心-」
+      const name = String(r.name || '').split('/').pop()!.trim().replace(/^任务中心-/, '')
+      const list = namesByKey.get(Number(r.colKey)) ?? []
+      if (name && !list.includes(name)) list.push(name)
+      namesByKey.set(Number(r.colKey), list)
+    }
+    const labelOf = (colKey: number) => {
+      const names = namesByKey.get(colKey) || []
+      if (colKey === 6) return `活动领取（${names.length ? names.join('、') : '其他'}） (6)`
+      if (colKey === 10) return '任务中心-每日（其他） (10)'
+      if (colKey > 1000) return `${names.length ? names.join('、') : '每日任务'} (10-${colKey - 1000})`
+      if (colKey > 600) return `${ACTIVITY_SON_LABELS[colKey - 600] || '活动领取'} (6-${colKey - 600})`
+      return getRewardTypeLabel(colKey, 0)
     }
 
     const result = rows.map((r) => {
-      const taskType = Number(r.taskType ?? 0)
-      const taskSonType = Number(r.taskSonType ?? 0)
+      const colKey = Number(r.colKey ?? 0)
+      const taskType = colKey > 1000 ? 10 : colKey > 600 ? 6 : colKey
+      const taskSonType = colKey > 1000 ? colKey - 1000 : colKey > 600 ? colKey - 600 : 0
       const totalCount = Number(r.totalCount ?? 0)
       const claimedCount = Number(r.claimedCount ?? 0)
       const uniqueUsers = Number(r.uniqueUsers ?? 0)
       const totalAmount = Number(Number(r.totalAmount ?? 0).toFixed(2))
-      const c = claimedByKey.get(`${r.taskType}-${r.taskSonType}`)
+      const c = claimedByKey.get(colKey)
       return {
         taskType,
         taskSonType,
-        label: getRewardTypeLabel(taskType, taskSonType),
+        label: labelOf(colKey),
         totalCount,
         claimedCount,
         claimRate: totalCount > 0 ? claimedCount / totalCount : 0,
@@ -92,8 +145,29 @@ export class RankingAnalytics {
         claimedAmount: Number(Number(c?.claimedAmount ?? 0).toFixed(2)),
         claimedUsers: Number(c?.claimedUsers ?? 0),
         isPatron: false,
+        isRechargeGift: false,
       }
     })
+    // 笔笔充值笔笔送：没有逐条记录，总记录数 / 已领取数前端显示 -
+    if (rechargeGift) {
+      const users = rechargeGift.users
+      result.push({
+        taskType: RECHARGE_GIFT_COL_KEY,
+        taskSonType: 0,
+        label: '笔笔充值笔笔送 (充值优惠)',
+        totalCount: 0,
+        claimedCount: 0,
+        claimRate: 1,
+        uniqueUsers: users,
+        totalAmount: giftTotal,
+        avgPerUser: users > 0 ? Number((giftTotal / users).toFixed(2)) : 0,
+        share: grandTotal > 0 ? giftTotal / grandTotal : 0,
+        claimedAmount: giftTotal,
+        claimedUsers: users,
+        isPatron: false,
+        isRechargeGift: true,
+      })
+    }
     const patronCount = Number(patron?.totalCount ?? 0)
     // 没有养客记录也列出来（金额 0），方便确认这一类有没有算进去
     {
@@ -113,6 +187,7 @@ export class RankingAnalytics {
         claimedAmount: Number((patronClaimed?.amount ?? 0).toFixed(2)),
         claimedUsers: patronClaimed?.users ?? 0,
         isPatron: true,
+        isRechargeGift: false,
       })
       result.sort((a, b) => b.totalAmount - a.totalAmount)
     }
