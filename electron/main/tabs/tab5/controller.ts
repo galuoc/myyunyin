@@ -116,20 +116,8 @@ const PATRON_SNAPSHOT_TIME = '12:00'
 // 首充养客统计快照从这一天开始记录（2026-11-30 12:00 生成第一份），更早的日期不补
 const PATRON_SNAPSHOT_START_DATE = '2026-11-29'
 
-/**
- * 优惠明细的 taskSonType 后台有时返回中文名（如「抢红包活动」）而不是数字，按名字认出子类型；认不出的 = 0。
- * 超级加倍 / 天降宝箱放最前面：超级加倍的名字里可能带别的活动名（如「超级加倍奖励 / 每周累计亏损救援金」）
- */
-function rewardSonTypeFromName(name: string): number {
-  if (name.includes('天降宝箱') || name.includes('神秘彩金宝箱')) return 53
-  if (name.includes('超级加倍')) return 52
-  if (name.includes('自定义活动')) return 11
-  if (name.includes('抢红包活动')) return 12
-  if (name.includes('签到活动')) return 13
-  if (name.includes('救援金活动')) return 15
-  if (name.includes('分享转盘活动')) return 17
-  return 0
-}
+/** 优惠明细「小类同步」要同步的活动领取小类：自定义活动 / 抢红包 / 签到 / 救援金 / 分享转盘 */
+const ACTIVITY_SON_TYPES = [11, 12, 13, 15, 17]
 
 function getUtc7HHMM(): string {
   const d = new Date(Date.now() + 7 * 3600 * 1000)
@@ -884,13 +872,19 @@ export class Tab5Controller {
     customStartDate?: string,
     customEndDate?: string,
     resumePending = false,
-    /** 'unclaimed'：优惠明细所选时间段内本地仍未领取的记录，按会员 ID 逐个查一遍刷新领取状态 */
-    mode?: 'unclaimed'
+    /**
+     * 'unclaimed'：优惠明细所选时间段内本地仍未领取的记录，按会员 ID 逐个查一遍刷新领取状态；
+     * 'sonTypes'：按创建日期逐天同步活动领取的小类（见 resyncActivitySonTypes）
+     */
+    mode?: 'unclaimed' | 'sonTypes'
   ): Promise<Tab5StatePayload> {
     const cfg = TAB5_SYNC_SOURCES.find((c) => c.source === source)
     if (!cfg) return this.getPayload()
     if (mode === 'unclaimed' && source === 'rewards') {
       return this.resyncUnclaimed(customStartDate, customEndDate)
+    }
+    if (mode === 'sonTypes' && source === 'rewards') {
+      return this.resyncActivitySonTypes(customStartDate, customEndDate)
     }
     if (this.isSyncing) {
       this.pushLog(false, `当前正在同步中，请稍后再单独重同步 [${cfg.label}]`)
@@ -972,6 +966,79 @@ export class Tab5Controller {
       this.broadcastState()
     }
 
+    return this.getPayload()
+  }
+
+  /**
+   * 优惠明细「小类同步」：活动领取（taskType=6）的小类，后台列表里 taskSonType 有时只给中文名、存下来是 6-0，
+   * 报表二拆不出来。按创建日期逐天、每个小类带 taskSonType 筛选查一遍，查到的整页入库，小类按查询条件写死
+   */
+  private async resyncActivitySonTypes(customStartDate?: string, customEndDate?: string): Promise<Tab5StatePayload> {
+    const label = '小类同步'
+    if (this.isSyncing) {
+      this.pushLog(false, `当前正在同步中，请稍后再点 [${label}]`)
+      this.broadcastState()
+      return this.getPayload()
+    }
+    const isDate = (d?: string) => Boolean(d && /^\d{4}-\d{2}-\d{2}$/.test(d))
+    const endDate = isDate(customEndDate) ? customEndDate! : getUtc7DateString(0)
+    const startDate = isDate(customStartDate) ? customStartDate! : endDate
+    const t0 = Date.now()
+
+    this.isSyncing = true
+    this.resyncingSource = 'rewards'
+    this.shouldStopCurrentCycle = false
+    this.activeSourceStatus.clear()
+    this.statusText = `正在同步活动领取小类 ${startDate} ~ ${endDate}...`
+    this.broadcastState()
+
+    const pageSize = 100
+    const out = { requests: 0, rows: 0, inserted: 0, changed: 0, days: 0 }
+    /** 某天某小类超过接口 offset 上限、只拉到前 10000 条的 */
+    const capped: string[] = []
+    try {
+      for (let day = startDate; day <= endDate && !this.shouldStopCurrentCycle; day = addDaysToDate(day, 1)) {
+        for (const son of ACTIVITY_SON_TYPES) {
+          if (this.shouldStopCurrentCycle) break
+          this.updateSourceStatus('rewards', `[${label}] ${day} 6-${son}`)
+          for (let p = 1; !this.shouldStopCurrentCycle; p++) {
+            const res = await this.fetchSourcePage('rewards', p, pageSize, day, day, pageSize, 6, '', false, 2, '', 2, son)
+            out.requests++
+            if (res.rows.length > 0) {
+              const records = this.mapRewardRecords(res.rows).map((r) => ({ ...r, taskType: 6, taskSonType: son }))
+              const diff = this.db.rewards.upsert(records)
+              out.rows += records.length
+              out.inserted += diff.inserted
+              out.changed += diff.changed
+            }
+            if (res.rows.length < pageSize || p * pageSize >= res.total) break
+            if (p * pageSize >= REWARD_OFFSET_CAP) {
+              capped.push(`${day} 6-${son}（共 ${res.total} 条）`)
+              break
+            }
+          }
+        }
+        if (!this.shouldStopCurrentCycle) out.days++
+      }
+      this.lastSyncTimeText = formatNowTimeText()
+      const stoppedNote = this.shouldStopCurrentCycle ? `（已手动停止，完成 ${out.days} 天）` : ''
+      const capNote = capped.length ? `；超过 ${REWARD_OFFSET_CAP} 条只拉到前 ${REWARD_OFFSET_CAP} 条：${capped.join('、')}` : ''
+      const msg =
+        `[${label} ${startDate}~${endDate}] 小类 ${ACTIVITY_SON_TYPES.map((t) => `6-${t}`).join(' / ')}，` +
+        `查到 ${out.rows} 条（${out.requests} 次请求），+${out.inserted}新 ${out.changed}更新，` +
+        `耗时 ${((Date.now() - t0) / 1000).toFixed(1)}s${stoppedNote}${capNote}`
+      this.statusText = msg
+      this.pushLog(true, msg)
+    } catch (err: any) {
+      const msg = `[${label}] 失败: ${err?.message || '请求失败'}（已完成 ${out.days} 天）`
+      this.statusText = msg
+      this.pushLog(false, msg)
+    } finally {
+      this.activeSourceStatus.clear()
+      this.resyncingSource = ''
+      this.isSyncing = false
+      this.broadcastState()
+    }
     return this.getPayload()
   }
 
@@ -1709,7 +1776,9 @@ export class Tab5Controller {
     /** 优惠明细按会员筛选的值，空为不筛 */
     searchValue = '',
     /** 优惠明细 searchType：1 会员 ID / 2 会员账号（默认） */
-    searchType: 1 | 2 = 2
+    searchType: 1 | 2 = 2,
+    /** 优惠明细按小类 taskSonType 筛选，空为不筛 */
+    taskSonType: number | '' = ''
   ): Promise<{ total: number; rows: any[]; sumAmount?: number }> {
     const rewardTimeType = timeType ?? 1
     const orderTimeSearchType = String(timeType ?? 2)
@@ -1855,7 +1924,7 @@ export class Tab5Controller {
         endDate
       )}&searchType=${searchType}&searchValue=${encodeURIComponent(searchValue)}&taskType=${encodeURIComponent(
         taskTypeParam
-      )}&currency=&taskSonType=&isGet=${encodeURIComponent(
+      )}&currency=&taskSonType=${taskSonType}&isGet=${encodeURIComponent(
         isGetParam
       )}&timeType=${rewardTimeType}&testTierFilter=2${
         // 默认按记录 id 倒序；按领取时间倒序时新领取的记录（无论哪天创建）总在最前面，用于增量；'asc' 正序用于超过 offset 上限时从另一头补拉
@@ -2184,7 +2253,16 @@ export class Tab5Controller {
       const rawSonStr = pickStr(rw?.taskSonType)
       const taskType =
         (Number(rw?.taskType) > 0 ? Number(rw?.taskType) : TASK_TYPE_NAME_TO_ID[rawTypeStr]) || 0
-      const taskSonType = Number(rw?.taskSonType) > 0 ? Number(rw?.taskSonType) : rewardSonTypeFromName(rawSonStr)
+      const taskSonType =
+        Number(rw?.taskSonType) > 0
+          ? Number(rw?.taskSonType)
+          : rawSonStr.includes('天降宝箱') || rawSonStr.includes('神秘彩金宝箱')
+            ? 53
+            : rawSonStr.includes('超级加倍')
+              ? 52
+              : rawSonStr.includes('自定义活动')
+                ? 11
+                : 0
       const createRaw = rw?.createTime ?? rw?.createTimeFormatter ?? rw?.rewardTime ?? ''
       const createTs = parseTimestampMs(createRaw)
       const getRaw = rw?.getTime ?? rw?.getTimeFormatter ?? ''
@@ -4438,7 +4516,16 @@ export class Tab5Controller {
           const rawSon = String(rw?.taskSonType ?? '').trim()
           const taskType =
             (Number(rw?.taskType) > 0 ? Number(rw?.taskType) : TASK_TYPE_NAME_TO_ID[rawType]) || 0
-          const taskSonType = Number(rw?.taskSonType) > 0 ? Number(rw?.taskSonType) : rewardSonTypeFromName(rawSon)
+          const taskSonType =
+            Number(rw?.taskSonType) > 0
+              ? Number(rw?.taskSonType)
+              : rawSon.includes('天降宝箱') || rawSon.includes('神秘彩金宝箱')
+                ? 53
+                : rawSon.includes('超级加倍')
+                  ? 52
+                  : rawSon.includes('自定义活动')
+                    ? 11
+                    : 0
           const prize = parseMoney(rw?.prizeNum ?? rw?.prizeAmount ?? rw?.rewardMoney, 4)
           const isClaimed =
             Boolean(rw?.getTime) || rw?.isGet === '已领取' || Number(rw?.isGet) === 1 ? 1 : 0

@@ -241,7 +241,7 @@ async function handleResyncSource(payload: {
   startDate?: string
   endDate?: string
   resumePending?: boolean
-  mode?: 'unclaimed'
+  mode?: 'unclaimed' | 'sonTypes'
 }) {
   const updated = await window.browserAPI.tab5.resyncSource(
     payload.source,

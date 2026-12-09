@@ -35,7 +35,8 @@ export class RewardRepository {
         user_id = excluded.user_id,
         user_account = excluded.user_account,
         task_type = excluded.task_type,
-        task_son_type = excluded.task_son_type,
+        -- 常规同步认不出小类时是 0，不覆盖「小类同步」写上的小类
+        task_son_type = CASE WHEN excluded.task_son_type = 0 THEN rewards.task_son_type ELSE excluded.task_son_type END,
         task_name = excluded.task_name,
         prize_amount = excluded.prize_amount,
         is_claimed = excluded.is_claimed,

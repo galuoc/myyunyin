@@ -193,7 +193,7 @@ contextBridge.exposeInMainWorld('browserAPI', {
       startDate?: string,
       endDate?: string,
       resumePending = false,
-      mode?: 'unclaimed'
+      mode?: 'unclaimed' | 'sonTypes'
     ) =>
       ipcRenderer.invoke('tab5:resync-source', {
         source,

@@ -33,7 +33,7 @@ const emit = defineEmits<{
       startDate?: string
       endDate?: string
       resumePending?: boolean
-      mode?: 'unclaimed'
+      mode?: 'unclaimed' | 'sonTypes'
     }
   ): void
   (e: 'stop-sync'): void
@@ -51,14 +51,15 @@ const channelStats = computed(() => props.warehouseState.channelStats)
 const showSyncDrawer = ref(false)
 
 // unclaimed：优惠明细所选时间段内本地未领取的记录，按会员 ID 一个一个查，刷新领取状态
-const dateModalMode = ref<'check' | 'resync' | 'unclaimed' | ''>('')
+// sonTypes：按创建日期逐天同步活动领取的小类（6-11 / 12 / 13 / 15 / 17）
+const dateModalMode = ref<'check' | 'resync' | 'unclaimed' | 'sonTypes' | ''>('')
 const dateModalSource = ref<Tab5SyncSource | typeof CHANNEL_STATS_SOURCE | ''>('')
 const dateModalLabel = ref('')
 const modalStartDate = ref(getUtc7DateByOffset(0))
 const modalEndDate = ref(getUtc7DateByOffset(0))
 const resyncAllWindow = ref(false)
 
-function openDateModal(mode: 'check' | 'resync' | 'unclaimed', source: Tab5SyncSource | typeof CHANNEL_STATS_SOURCE, label: string) {
+function openDateModal(mode: 'check' | 'resync' | 'unclaimed' | 'sonTypes', source: Tab5SyncSource | typeof CHANNEL_STATS_SOURCE, label: string) {
   dateModalMode.value = mode
   dateModalSource.value = source
   dateModalLabel.value = label
@@ -117,8 +118,8 @@ function submitDateModal() {
   }
   if (mode === 'check') {
     emit('check-missing', { source: s, startDate: start, endDate: end })
-  } else if (mode === 'unclaimed') {
-    emit('resync-source', { source: s, startDate: start, endDate: end, mode: 'unclaimed' })
+  } else if (mode === 'unclaimed' || mode === 'sonTypes') {
+    emit('resync-source', { source: s, startDate: start, endDate: end, mode })
   } else {
     emit(
       'resync-source',
@@ -500,6 +501,15 @@ const rebateSummary = computed(() => {
                         ↻ 未领取同步
                       </button>
                       <button
+                        v-if="s.source === 'rewards' && !(warehouseState.isSyncing && warehouseState.resyncingSource === s.source)"
+                        class="btn-mini btn-resync"
+                        :disabled="Boolean(checkingSource) || warehouseState.isSyncing"
+                        title="按创建日期逐天同步活动领取的小类：自定义活动 6-11 / 抢红包 6-12 / 签到 6-13 / 救援金 6-15 / 分享转盘 6-17（报表二拆分用）"
+                        @click="openDateModal('sonTypes', s.source, '活动领取小类')"
+                      >
+                        ↻ 小类同步
+                      </button>
+                      <button
                         class="btn-mini btn-danger"
                         :disabled="Boolean(checkingSource) || warehouseState.isSyncing"
                         :title="`清空「${s.label}」本地全部数据并重置回溯进度`"
@@ -661,7 +671,9 @@ const rebateSummary = computed(() => {
               ? '🔍 查缺漏并补齐'
               : dateModalMode === 'unclaimed'
                 ? '↻ 未领取同步'
-                : '↻ 单独重新同步'
+                : dateModalMode === 'sonTypes'
+                  ? '↻ 小类同步'
+                  : '↻ 单独重新同步'
           }}
           — {{ dateModalLabel }}
         </span>
@@ -698,6 +710,10 @@ const rebateSummary = computed(() => {
           <template v-else-if="dateModalMode === 'unclaimed'">
             所选创建日期段内本地仍是「未领取」的优惠记录（所有大类），按会员 ID 去重后一个一个查（不并发），查到的记录刷新领取状态；会员多时耗时较长，可随时点击「⏹ 停止」。
           </template>
+          <template v-else-if="dateModalMode === 'sonTypes'">
+            按创建日期逐天，把活动领取的小类（自定义活动 6-11 / 抢红包 6-12 / 签到 6-13 / 救援金 6-15 / 分享转盘 6-17）各查一遍，
+            查到的记录入库并写上小类，报表二才能拆开这几列；每天每个小类至少一次请求，可随时点击「⏹ 停止」。
+          </template>
           <template v-else>
             仅重新拉取并覆盖更新所选时间段内的「{{ dateModalLabel }}」数据，不影响其他表与其他日期（拉取中可随时点击「⏹ 停止」）。
           </template>
@@ -711,7 +727,9 @@ const rebateSummary = computed(() => {
               ? '🔍 确认开始核对'
               : dateModalMode === 'unclaimed'
                 ? '↻ 确认开始未领取同步'
-                : '↻ 确认开始重同步'
+                : dateModalMode === 'sonTypes'
+                  ? '↻ 确认开始小类同步'
+                  : '↻ 确认开始重同步'
           }}
         </button>
       </div>

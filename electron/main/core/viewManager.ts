@@ -1521,7 +1521,7 @@ export class ViewManager {
           startDate?: string
           endDate?: string
           resumePending?: boolean
-          mode?: 'unclaimed'
+          mode?: 'unclaimed' | 'sonTypes'
         }
       ) =>
         this.tab5Controller?.resyncSingleSource(
@@ -1530,7 +1530,7 @@ export class ViewManager {
           input.startDate,
           input.endDate,
           input.resumePending === true,
-          input.mode === 'unclaimed' ? 'unclaimed' : undefined
+          input.mode === 'unclaimed' || input.mode === 'sonTypes' ? input.mode : undefined
         ) ?? null
     )
     ipcMain.handle('tab5:stop-sync', () => this.tab5Controller?.stopSync() ?? null)

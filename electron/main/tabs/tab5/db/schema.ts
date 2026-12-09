@@ -313,20 +313,10 @@ function createTablesAndMigrate(db: DatabaseSync): void {
   try {
     db.exec(`ALTER TABLE rewards ADD COLUMN activity_id TEXT NOT NULL DEFAULT '';`)
   } catch {}
-  // 活动领取的子类型以前只认出了天降宝箱 / 超级加倍，其余存成了 6-0，按活动名改成和后台一致的子类型
-  // （task_name 形如「活动领取 / 抢红包活动 / 红包雨」，第二段就是子类型名）
+  // 自定义活动以前没认出子类型、存成了 6-0，改成和后台一致的 6-11
   try {
     db.exec(
-      `UPDATE rewards SET task_son_type = CASE
-         WHEN task_name LIKE '活动领取 / 自定义活动%' THEN 11
-         WHEN task_name LIKE '活动领取 / 抢红包活动%' THEN 12
-         WHEN task_name LIKE '活动领取 / 签到活动%' THEN 13
-         WHEN task_name LIKE '活动领取 / 救援金活动%' THEN 15
-         WHEN task_name LIKE '活动领取 / 分享转盘活动%' THEN 17
-         ELSE task_son_type END
-       WHERE task_type = 6 AND task_son_type = 0
-         AND (task_name LIKE '活动领取 / 自定义活动%' OR task_name LIKE '活动领取 / 抢红包活动%' OR task_name LIKE '活动领取 / 签到活动%'
-           OR task_name LIKE '活动领取 / 救援金活动%' OR task_name LIKE '活动领取 / 分享转盘活动%');`
+      `UPDATE rewards SET task_son_type = 11 WHERE task_type = 6 AND task_son_type = 0 AND task_name LIKE '%自定义活动%';`
     )
   } catch {}
   // 会员也存测试层级（is_test = 1），统计时排除；旧库补字段
