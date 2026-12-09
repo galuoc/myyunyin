@@ -718,6 +718,17 @@ export class ReportAnalytics {
     return out
   }
 
+  /** 区间内关闭的养客实际使用金额合计 / 会员数（优惠彩金类型拆解的养客领取用） */
+  public getPatronClaimedTotal(startDate: string, endDate: string) {
+    let amount = 0
+    const users = new Set<string>()
+    for (const v of this.getPatronUsedByCloseDate(startDate, endDate).values()) {
+      amount += v.first + v.second + v.third
+      for (const u of v.users) users.add(u)
+    }
+    return { amount: Number(amount.toFixed(2)), users: users.size }
+  }
+
   /**
    * 为 [startDate, upToDate] 内还没有快照的日期生成首充养客统计快照，已有快照的日期不重算、不覆盖。
    * 各日期的指标互相独立，按区间一次计算后只取缺失日期写入。返回新写入的日期

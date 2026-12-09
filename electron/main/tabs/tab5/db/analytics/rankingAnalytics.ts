@@ -18,7 +18,10 @@ export class RankingAnalytics {
     return Number(Number(row?.total ?? 0).toFixed(2))
   }
 
-  public getRewardAnalysis(startDate: string, endDate: string) {
+  /**
+   * @param patronClaimed 养客的领取：区间内关闭的养客实际使用金额 / 会员数（和报表二同口径，由 ReportAnalytics 算好传进来）
+   */
+  public getRewardAnalysis(startDate: string, endDate: string, patronClaimed?: { amount: number; users: number }) {
     const rows: any[] = this.db
       .prepare(
         `SELECT
@@ -49,6 +52,24 @@ export class RankingAnalytics {
 
     const grandTotal = rows.reduce((s, r) => s + Number(r.totalAmount ?? 0), 0) + patronTotal
 
+    // 领取金额 / 领取人数：按领取时间（get_time）落在区间内算，前几天发、区间内领的也算
+    const claimedRows: any[] = this.db
+      .prepare(
+        `SELECT task_type AS taskType, task_son_type AS taskSonType,
+                COUNT(DISTINCT NULLIF(COALESCE(NULLIF(user_id, ''), user_account), '')) AS claimedUsers,
+                COALESCE(SUM(prize_amount), 0) AS claimedAmount
+         FROM rewards
+         WHERE is_claimed = 1 AND get_time != '' AND substr(get_time, 1, 10) >= ? AND substr(get_time, 1, 10) <= ?
+         GROUP BY task_type, task_son_type`
+      )
+      .all(startDate, endDate)
+    const claimedByKey = new Map(claimedRows.map((r) => [`${r.taskType}-${r.taskSonType}`, r]))
+    // 区间内没发、只有领取的类型也要列出来
+    for (const c of claimedRows) {
+      if (!rows.some((r) => `${r.taskType}-${r.taskSonType}` === `${c.taskType}-${c.taskSonType}`))
+        rows.push({ taskType: c.taskType, taskSonType: c.taskSonType, totalCount: 0, claimedCount: 0, uniqueUsers: 0, totalAmount: 0 })
+    }
+
     const result = rows.map((r) => {
       const taskType = Number(r.taskType ?? 0)
       const taskSonType = Number(r.taskSonType ?? 0)
@@ -56,6 +77,7 @@ export class RankingAnalytics {
       const claimedCount = Number(r.claimedCount ?? 0)
       const uniqueUsers = Number(r.uniqueUsers ?? 0)
       const totalAmount = Number(Number(r.totalAmount ?? 0).toFixed(2))
+      const c = claimedByKey.get(`${r.taskType}-${r.taskSonType}`)
       return {
         taskType,
         taskSonType,
@@ -67,6 +89,8 @@ export class RankingAnalytics {
         totalAmount,
         avgPerUser: uniqueUsers > 0 ? Number((totalAmount / uniqueUsers).toFixed(2)) : 0,
         share: grandTotal > 0 ? totalAmount / grandTotal : 0,
+        claimedAmount: Number(Number(c?.claimedAmount ?? 0).toFixed(2)),
+        claimedUsers: Number(c?.claimedUsers ?? 0),
         isPatron: false,
       }
     })
@@ -86,6 +110,8 @@ export class RankingAnalytics {
         totalAmount: patronTotal,
         avgPerUser: uniqueUsers > 0 ? Number((patronTotal / uniqueUsers).toFixed(2)) : 0,
         share: grandTotal > 0 ? patronTotal / grandTotal : 0,
+        claimedAmount: Number((patronClaimed?.amount ?? 0).toFixed(2)),
+        claimedUsers: patronClaimed?.users ?? 0,
         isPatron: true,
       })
       result.sort((a, b) => b.totalAmount - a.totalAmount)

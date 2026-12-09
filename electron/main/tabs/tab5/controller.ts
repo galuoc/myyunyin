@@ -4179,7 +4179,7 @@ export class Tab5Controller {
         break
       case 'rewards':
         data = {
-          rows: this.db.ranking.getRewardAnalysis(startDate, endDate),
+          rows: this.db.ranking.getRewardAnalysis(startDate, endDate, this.db.report.getPatronClaimedTotal(startDate, endDate)),
           totalRecharge: this.db.ranking.getRechargeTotal(startDate, endDate),
         }
         break

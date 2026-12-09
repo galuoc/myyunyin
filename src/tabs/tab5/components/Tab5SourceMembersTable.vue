@@ -201,15 +201,47 @@ const members = computed(() =>
 const ROW_HEIGHT = 32
 const { containerRef, onScroll, visibleRows, padTop, padBottom, scrollToTop } = useVirtualRows(members, ROW_HEIGHT)
 
+const round2 = (v: number) => Math.round(v * 100) / 100
+/** 每次平均充值 = 累计充值 ÷ 充值次数 */
+const perRecharge = (m: SourceMember) => (m.rechargeCount > 0 ? round2(m.totalRecharge / m.rechargeCount) : null)
+
+/**
+ * 汇总：合计 = 当前筛出来的会员加总；平均 = 合计 ÷ 人数
+ * - 首充金额只除首充过的人，活跃天数 / 没活跃只除有值的人（从没充提的不算）
+ * - 盈余率、每次平均充值按合计相除（整体值），放在平均行
+ */
 const summary = computed(() => {
   const list = members.value
+  const sum = (fn: (m: SourceMember) => number) => list.reduce((s, m) => s + fn(m), 0)
+  const avgOf = (rows: SourceMember[], fn: (m: SourceMember) => number) => (rows.length ? round2(rows.reduce((s, m) => s + fn(m), 0) / rows.length) : null)
+  const total = {
+    firstRechargeAmount: sum((m) => m.firstRechargeAmount),
+    recharge: sum((m) => m.totalRecharge),
+    withdraw: sum((m) => m.totalWithdraw),
+    netDiff: sum((m) => m.netDiff),
+    rechargeCount: sum((m) => m.rechargeCount),
+    withdrawCount: sum((m) => m.withdrawCount),
+  }
+  const perHead = (v: number) => (list.length ? round2(v / list.length) : 0)
   return {
     count: list.length,
     never: list.filter((m) => !m.lastActiveTs).length,
-    recharge: list.reduce((s, m) => s + m.totalRecharge, 0),
-    withdraw: list.reduce((s, m) => s + m.totalWithdraw, 0),
+    total,
+    avg: {
+      firstRechargeAmount: avgOf(list.filter((m) => m.firstRechargeAmount > 0), (m) => m.firstRechargeAmount),
+      recharge: perHead(total.recharge),
+      withdraw: perHead(total.withdraw),
+      netDiff: perHead(total.netDiff),
+      surplusRate: total.recharge > 0 ? total.netDiff / total.recharge : null,
+      rechargeCount: perHead(total.rechargeCount),
+      perRecharge: total.rechargeCount > 0 ? round2(total.recharge / total.rechargeCount) : null,
+      withdrawCount: perHead(total.withdrawCount),
+      activeDays: avgOf(list.filter((m) => m.activeDays !== undefined), (m) => m.activeDays ?? 0),
+      inactiveDays: avgOf(list.filter((m) => m.inactiveDays !== null), (m) => m.inactiveDays ?? 0),
+    },
   }
 })
+type Summary = typeof summary.value
 
 /** 时间戳按 UTC+7 显示 */
 function tsText(ts: number) {
@@ -223,35 +255,50 @@ function copyIds() {
   void navigator.clipboard.writeText(members.value.map((m) => m.userId).join('\n'))
 }
 
-const COLUMNS: { label: string; width: number; right?: boolean; value: (m: SourceMember) => string | number }[] = [
+type Cell = string | number
+/** total / avg：合计行、平均行的值，不填 = 空着 */
+const COLUMNS: { label: string; width: number; right?: boolean; value: (m: SourceMember) => Cell; total?: (s: Summary) => Cell; avg?: (s: Summary) => Cell }[] = [
   { label: '会员ID', width: 14, value: (m) => m.userId },
   { label: '账号', width: 16, value: (m) => m.account },
   { label: '注册来源', width: 18, value: (m) => m.source },
   { label: '注册渠道', width: 14, value: (m) => m.registerChannel },
   { label: '注册时间', width: 20, value: (m) => m.registerTime },
   { label: '首充时间', width: 20, value: (m) => m.firstRechargeTime },
-  { label: '首充金额', right: true, width: 12, value: (m) => m.firstRechargeAmount },
-  { label: '累计充值', right: true, width: 14, value: (m) => m.totalRecharge },
-  { label: '累计提现', right: true, width: 14, value: (m) => m.totalWithdraw },
-  { label: '充提差', right: true, width: 14, value: (m) => m.netDiff },
-  { label: '盈余率', right: true, width: 10, value: (m) => rateText(surplusRate(m)) },
-  { label: '充值次数', right: true, width: 10, value: (m) => m.rechargeCount },
-  { label: '提现次数', right: true, width: 10, value: (m) => m.withdrawCount },
-  { label: '活跃天数', right: true, width: 10, value: (m) => m.activeDays ?? '-' },
+  { label: '首充金额', right: true, width: 12, value: (m) => m.firstRechargeAmount, total: (s) => s.total.firstRechargeAmount, avg: (s) => s.avg.firstRechargeAmount ?? '-' },
+  { label: '累计充值', right: true, width: 14, value: (m) => m.totalRecharge, total: (s) => s.total.recharge, avg: (s) => s.avg.recharge },
+  { label: '累计提现', right: true, width: 14, value: (m) => m.totalWithdraw, total: (s) => s.total.withdraw, avg: (s) => s.avg.withdraw },
+  { label: '充提差', right: true, width: 14, value: (m) => m.netDiff, total: (s) => s.total.netDiff, avg: (s) => s.avg.netDiff },
+  { label: '盈余率', right: true, width: 10, value: (m) => rateText(surplusRate(m)), avg: (s) => rateText(s.avg.surplusRate) },
+  { label: '充值次数', right: true, width: 10, value: (m) => m.rechargeCount, total: (s) => s.total.rechargeCount, avg: (s) => s.avg.rechargeCount },
+  { label: '每次平均充值', right: true, width: 14, value: (m) => perRecharge(m) ?? '-', avg: (s) => s.avg.perRecharge ?? '-' },
+  { label: '提现次数', right: true, width: 10, value: (m) => m.withdrawCount, total: (s) => s.total.withdrawCount, avg: (s) => s.avg.withdrawCount },
+  { label: '活跃天数', right: true, width: 10, value: (m) => m.activeDays ?? '-', avg: (s) => s.avg.activeDays ?? '-' },
   { label: '最后充值', width: 18, value: (m) => tsText(m.lastRechargeTs) },
   { label: '最后提现', width: 18, value: (m) => tsText(m.lastWithdrawTs) },
-  { label: '没活跃', right: true, width: 10, value: (m) => inactiveText(m) },
+  { label: '没活跃', right: true, width: 10, value: (m) => inactiveText(m), avg: (s) => (s.avg.inactiveDays === null ? '-' : `${s.avg.inactiveDays} 天`) },
 ]
+/** 合计行、平均行（表格底部、导出都用）；第一列放行名 */
+const footRows = computed(() => {
+  const s = summary.value
+  return [
+    { label: `合计（${formatNumberWithCommas(s.count)} 人）`, cells: COLUMNS.map((c) => (c.total ? c.total(s) : '')) },
+    { label: '平均', cells: COLUMNS.map((c) => (c.avg ? c.avg(s) : '')) },
+  ]
+})
+const cellText = (v: Cell) => (typeof v === 'number' ? formatNumberWithCommas(v) : v)
+
 function exportExcel() {
   if (!members.value.length) return
   const head: ExcelCellItem[] = COLUMNS.map((c) => ({ value: c.label, isHeader: true }))
   const rows = members.value.map((m) => COLUMNS.map((c) => c.value(m)))
+  // 行名用表头样式，数字保持数值格式
+  const foot: (Cell | ExcelCellItem)[][] = footRows.value.map((r) => r.cells.map((v, i) => (i === 0 ? { value: r.label, isHeader: true } : v)))
   const widths = COLUMNS.map((c) => c.width)
   const last = getExcelColName(widths.length - 1)
   const title = `注册来源会员名单${props.siteId ? `（${props.siteId}）` : ''}　｜　${resultDesc.value}${surplusOn.value ? `　｜　${surplusDesc.value}` : ''}`
   const now = new Date(Date.now() + 7 * 3600_000).toISOString().slice(0, 16).replace(/[-:T]/g, '')
   triggerMultiSheetXlsxDownload(
-    [{ name: '会员名单', xml: buildWorksheetXml([[{ value: title, isHeader: true }], head, ...rows], widths, 1, [`A1:${last}1`], 22, 2) }],
+    [{ name: '会员名单', xml: buildWorksheetXml([[{ value: title, isHeader: true }], head, ...rows, ...foot], widths, 1, [`A1:${last}1`], 22, 2) }],
     `注册来源会员名单_${props.siteId || ''}_${now}.xlsx`
   )
 }
@@ -336,8 +383,10 @@ function exportExcel() {
         <span class="sm-desc">{{ resultDesc }}<template v-if="surplusOn">　｜　{{ surplusDesc }}</template></span>
         <span>共 <b>{{ formatNumberWithCommas(summary.count) }}</b> 人</span>
         <span v-if="summary.never">其中从没充提 {{ formatNumberWithCommas(summary.never) }}</span>
-        <span>累计充值 {{ formatNumberWithCommas(Math.round(summary.recharge)) }}</span>
-        <span>累计提现 {{ formatNumberWithCommas(Math.round(summary.withdraw)) }}</span>
+        <span>累计充值 {{ formatNumberWithCommas(Math.round(summary.total.recharge)) }}</span>
+        <span>累计提现 {{ formatNumberWithCommas(Math.round(summary.total.withdraw)) }}</span>
+        <span>人均充值 {{ formatNumberWithCommas(summary.avg.recharge) }}</span>
+        <span>每次平均充值 {{ summary.avg.perRecharge === null ? '-' : formatNumberWithCommas(summary.avg.perRecharge) }}</span>
         <span v-if="result.duplicates">去掉重复会员ID {{ formatNumberWithCommas(result.duplicates) }} 个</span>
       </div>
       <div ref="containerRef" class="table-wrap sm-list" @scroll="onScroll">
@@ -367,6 +416,7 @@ function exportExcel() {
               <td class="text-right mono font-bold" :class="m.netDiff >= 0 ? 'text-emerald' : 'text-red'">{{ formatNumberWithCommas(m.netDiff) }}</td>
               <td class="text-right mono">{{ rateText(surplusRate(m)) }}</td>
               <td class="text-right mono">{{ formatNumberWithCommas(m.rechargeCount) }}</td>
+              <td class="text-right mono highlight-blue">{{ cellText(perRecharge(m) ?? '-') }}</td>
               <td class="text-right mono">{{ formatNumberWithCommas(m.withdrawCount) }}</td>
               <td class="text-right mono" title="有成功充值或提现的天数">{{ m.activeDays ?? '-' }}</td>
               <td class="mono">{{ tsText(m.lastRechargeTs) || '-' }}</td>
@@ -375,6 +425,12 @@ function exportExcel() {
             </tr>
             <tr v-if="padBottom > 0" :style="{ height: `${padBottom}px` }"><td :colspan="COLUMNS.length + 1"></td></tr>
           </tbody>
+          <tfoot v-if="members.length">
+            <tr v-for="r in footRows" :key="r.label">
+              <td class="sm-foot-label" :colspan="2">{{ r.label }}</td>
+              <td v-for="(v, i) in r.cells.slice(1)" :key="i" class="mono" :class="{ 'text-right': COLUMNS[i + 1].right }">{{ cellText(v) }}</td>
+            </tr>
+          </tfoot>
         </table>
       </div>
     </template>
@@ -484,5 +540,26 @@ function exportExcel() {
 .sm-table td,
 .sm-table th {
   white-space: nowrap;
+}
+/* 合计 / 平均固定在表格底部 */
+.sm-table tfoot tr {
+  height: 32px;
+}
+.sm-table tfoot td {
+  position: sticky;
+  background: #f0fdf4;
+  font-weight: 700;
+  color: #0f172a;
+  z-index: 1;
+}
+.sm-table tfoot tr:first-child td {
+  bottom: 32px;
+  box-shadow: inset 0 2px 0 #86efac;
+}
+.sm-table tfoot tr:last-child td {
+  bottom: 0;
+}
+.sm-foot-label {
+  color: #059669;
 }
 </style>

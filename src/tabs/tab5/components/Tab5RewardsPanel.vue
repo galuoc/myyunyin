@@ -17,6 +17,16 @@ const totalBonus = computed(() => Number(rows.value.reduce((s, r) => s + Number(
 const bonusRatio = computed(() =>
   totalRecharge.value && totalRecharge.value > 0 ? totalBonus.value / totalRecharge.value : null
 )
+/** 数据来源的程序还是旧版本：返回的行里没有领取金额 */
+const missingClaimed = computed(() => rows.value.length > 0 && rows.value.every((r) => r.claimedAmount === undefined))
+/** 总领取：按领取时间落在区间内的已领取金额（养客 = 区间内关闭的实际使用金额），不一定是区间内发的 */
+const totalClaimed = computed(() =>
+  missingClaimed.value ? null : Number(rows.value.reduce((s, r) => s + Number(r.claimedAmount ?? 0), 0).toFixed(2))
+)
+const claimedRatio = computed(() =>
+  totalClaimed.value !== null && totalRecharge.value && totalRecharge.value > 0 ? totalClaimed.value / totalRecharge.value : null
+)
+const CLAIMED_TITLE = '按领取时间算：领取时间在所选范围内的已领取金额，前几天发、这几天领的也算；养客 = 这几天关闭的养客实际使用金额'
 </script>
 
 <template>
@@ -24,13 +34,18 @@ const bonusRatio = computed(() =>
     <div class="panel-header">
       <span>🎁 优惠彩金类型拆解（含天降宝箱 6-53 / 超级加倍 6-52、养客）</span>
       <div class="bonus-summary">
-        <span>总彩金 <b class="mono highlight-purple">{{ formatNumberWithCommas(totalBonus) }}</b></span>
+        <span title="按发布日期算：所选范围内发的全部彩金（含未领取）；养客 = 手动开启预设金额">总赠送 <b class="mono highlight-purple">{{ formatNumberWithCommas(totalBonus) }}</b></span>
+        <span :title="CLAIMED_TITLE">总领取 <b class="mono highlight-purple">{{ totalClaimed === null ? '-' : formatNumberWithCommas(totalClaimed) }}</b></span>
         <span>总充值 <b class="mono">{{ totalRecharge === null ? '-' : formatNumberWithCommas(totalRecharge) }}</b></span>
-        <span>彩金占总充值 <b class="mono text-emerald">{{ bonusRatio === null ? '-' : formatRatioValue(bonusRatio) }}</b></span>
+        <span>赠送占总充值 <b class="mono text-emerald">{{ bonusRatio === null ? '-' : formatRatioValue(bonusRatio) }}</b></span>
+        <span>领取占总充值 <b class="mono text-emerald">{{ claimedRatio === null ? '-' : formatRatioValue(claimedRatio) }}</b></span>
       </div>
     </div>
     <div v-if="missingPatron" class="patron-warn">
       ⚠️ 查数据的程序还是旧版本，没有养客数据：本机请完全退出程序再打开；连远程的请对方更新程序并重启
+    </div>
+    <div v-else-if="missingClaimed" class="patron-warn">
+      ⚠️ 查数据的程序还是旧版本，没有领取金额：本机请完全退出程序再打开；连远程的请对方更新程序并重启
     </div>
     <div class="table-wrap">
       <table class="data-table">
@@ -41,14 +56,15 @@ const bonusRatio = computed(() =>
             <th class="text-right">已领取数</th>
             <th class="text-right">领取率</th>
             <th class="text-right">独立用户数</th>
-            <th class="text-right">赠送总额</th>
+            <th class="text-right" title="按发布日期算，含未领取">赠送总额</th>
+            <th class="text-right" :title="CLAIMED_TITLE">领取金额</th>
             <th class="text-right">人均金额</th>
-            <th class="text-right">占总彩金比例</th>
+            <th class="text-right">占总赠送比例</th>
           </tr>
         </thead>
         <tbody>
           <tr v-if="!rows || rows.length === 0">
-            <td colspan="8" class="empty-cell">暂无优惠明细数据</td>
+            <td colspan="9" class="empty-cell">暂无优惠明细数据</td>
           </tr>
           <tr v-for="rw in rows || []" :key="`${rw.taskType}-${rw.taskSonType}`">
             <td class="font-bold">{{ rw.label }}</td>
@@ -58,6 +74,9 @@ const bonusRatio = computed(() =>
             <td class="text-right mono">{{ formatNumberWithCommas(rw.uniqueUsers) }}</td>
             <td class="text-right mono highlight-purple font-bold">
               {{ formatNumberWithCommas(rw.totalAmount) }}
+            </td>
+            <td class="text-right mono highlight-purple">
+              {{ rw.claimedAmount === undefined ? '-' : formatNumberWithCommas(rw.claimedAmount) }}
             </td>
             <td class="text-right mono">{{ formatNumberWithCommas(rw.avgPerUser) }}</td>
             <td class="text-right mono">{{ formatRatioValue(rw.share) }}</td>
