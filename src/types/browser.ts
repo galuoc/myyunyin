@@ -644,6 +644,7 @@ export type Tab5AnalyticsMenu =
   | 'rechargeTier'
   | 'sourceMembers'
   | 'depositSeq'
+  | 'betRatio'
   | 'sql'
   | 'ai'
   | 'local'

@@ -23,6 +23,7 @@ import { RankingAnalytics } from './db/analytics/rankingAnalytics'
 import { ReportAnalytics } from './db/analytics/reportAnalytics'
 import { AbuseAnalytics } from './db/analytics/abuseAnalytics'
 import { RechargeTierAnalytics } from './db/analytics/rechargeTierAnalytics'
+import { BetRatioAnalytics } from './db/analytics/betRatioAnalytics'
 import { SqlQuery } from './db/analytics/sqlQuery'
 
 export * from './db/types'
@@ -77,6 +78,8 @@ export class Tab5Database {
   public readonly abuse: AbuseAnalytics
   /** 运营数据分析：充值分层与留存 */
   public readonly rechargeTier: RechargeTierAnalytics
+  /** 运营数据分析：投注充值比（报表由 controller 从后台拉） */
+  public readonly betRatio: BetRatioAnalytics
   /** 原始记录查询与只读 SQL */
   public readonly sql: SqlQuery
 
@@ -103,6 +106,7 @@ export class Tab5Database {
     this.overview = new OverviewAnalytics(this.db)
     this.abuse = new AbuseAnalytics(this.db)
     this.rechargeTier = new RechargeTierAnalytics(this.db)
+    this.betRatio = new BetRatioAnalytics(this.db)
     this.channels = new ChannelAnalytics(this.db)
     this.recall = new RecallAnalytics(this.db)
     this.ranking = new RankingAnalytics(this.db)

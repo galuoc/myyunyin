@@ -32,6 +32,7 @@ import { parseXlsxBufferToRows } from '../tab4/controller'
 import { parseXlsxAllSheets } from '../tab2/ppBetLimitHelper'
 import { normalizeSource } from './db/repositories/recallDistributionRepository'
 import type { WithdrawFlowGame, WithdrawFlowStart } from './db/repositories/withdrawFlowRepository'
+import type { BetRatioSourceRow } from './db/analytics/betRatioAnalytics'
 import type { Tab5AiContext } from './aiAnalyst'
 
 export interface Tab5SyncLogItem {
@@ -254,6 +255,21 @@ function pickMoney(row: any, keys: string[], re?: RegExp): number | null {
   return null
 }
 
+/** 投注充值比：每页条数、最多页数、一次查询最多等多久（再久就先回进度）、拉完缓存多久 */
+const BET_RATIO_PAGE_SIZE = 500
+const BET_RATIO_MAX_PAGES = 400
+const BET_RATIO_WAIT_MS = 40_000
+const BET_RATIO_CACHE_MS = 10 * 60_000
+interface BetRatioJob {
+  fetched: number
+  total: number
+  rows: BetRatioSourceRow[]
+  granularity: 'time' | 'day'
+  doneAt: number
+  error: string
+  promise: Promise<void>
+}
+
 const VALID_BET_KEYS = ['validBetAmount', 'validBet', 'validBetMoney', 'effectiveBet', 'effectiveBetAmount', 'validAmount']
 const VALID_BET_RE = /valid.*bet|bet.*valid|effective/i
 const BET_KEYS = ['betAmount', 'betMoney', 'totalBet', 'totalBetAmount', 'bet']
@@ -267,6 +283,8 @@ export class Tab5Controller {
   private tab1ViewGetter: () => WebContentsView | null
   private tokenResolver: () => Promise<string>
   private onStateChanged?: (siteId: Tab1SiteId) => void
+  /** 投注充值比：按日期范围拉后台会员综合报表的任务（拉完缓存一会儿） */
+  private betRatioJobs = new Map<string, BetRatioJob>()
   /** 已经提示过「超过 offset 上限」的桶（天|桶|条数），同一桶不重复提示 */
   private rewardCapWarned = new Set<string>()
   /** 领取状态对账：整桶重拉后仍对不上的「领取日|大类|远端条数|远端金额」，远端不变就不再重拉 */
@@ -4122,7 +4140,7 @@ export class Tab5Controller {
   }
 
   public async queryAnalytics(input: {
-    menu: 'overview' | 'daily' | 'sameTime' | 'channels' | 'rewards' | 'users' | 'orders' | 'compare' | 'recall' | 'abuse' | 'rechargeTier' | 'sourceMembers' | 'depositSeq' | 'sql' | 'ai' | 'local' | 'telegram'
+    menu: 'overview' | 'daily' | 'sameTime' | 'channels' | 'rewards' | 'users' | 'orders' | 'compare' | 'recall' | 'abuse' | 'rechargeTier' | 'sourceMembers' | 'depositSeq' | 'betRatio' | 'sql' | 'ai' | 'local' | 'telegram'
     startDate?: string
     endDate?: string
     sortBy?: 'recharge' | 'withdraw' | 'net' | 'reward'
@@ -4168,6 +4186,12 @@ export class Tab5Controller {
       case 'depositSeq':
         data = this.db.channels.getDepositSequence(startDate, endDate)
         break
+      case 'betRatio': {
+        const res = await this.queryBetRatio(startDate, endDate)
+        if ('error' in res) return { ok: false as const, error: res.error }
+        data = res
+        break
+      }
       case 'sourceMembers':
         data = this.db.channels.getSourceMembers(startDate, endDate, {
           sources: Array.isArray(input.filters?.sources) ? input.filters.sources : [],
@@ -4250,6 +4274,81 @@ export class Tab5Controller {
       queryMs: Date.now() - t0,
       data,
     }
+  }
+
+  /**
+   * 投注充值比：分页拉后台会员综合报表（日期范围内每个会员的充值、有效投注），只留有充值的会员。
+   * 页数多时超过 Tab6 请求超时，所以放后台任务跑：等一会儿还没拉完就先返回进度（pending），前端隔几秒再查
+   */
+  private async queryBetRatio(startDate: string, endDate: string) {
+    const key = `${startDate}|${endDate}`
+    let job = this.betRatioJobs.get(key)
+    if (job && (job.error || (job.doneAt && Date.now() - job.doneAt > BET_RATIO_CACHE_MS))) {
+      this.betRatioJobs.delete(key)
+      job = undefined
+    }
+    if (!job) {
+      const created: BetRatioJob = { fetched: 0, total: 0, rows: [], granularity: 'time', doneAt: 0, error: '', promise: Promise.resolve() }
+      created.promise = this.runBetRatioJob(created, startDate, endDate).catch((err: any) => {
+        created.error = err?.message || String(err)
+      })
+      this.betRatioJobs.set(key, created)
+      job = created
+    }
+    await Promise.race([job.promise, new Promise((r) => setTimeout(r, BET_RATIO_WAIT_MS))])
+    if (job.error) {
+      this.betRatioJobs.delete(key)
+      return { error: `拉后台会员综合报表失败：${job.error}` }
+    }
+    if (!job.doneAt) return { pending: true, fetched: job.fetched, total: job.total }
+    const { members, testExcluded } = this.db.betRatio.buildReport(job.rows)
+    return { pending: false, members, testExcluded, reportRows: job.fetched, granularity: job.granularity, fetchedAt: job.doneAt }
+  }
+
+  private async runBetRatioJob(job: BetRatioJob, startDate: string, endDate: string) {
+    let limit = BET_RATIO_PAGE_SIZE
+    for (let page = 0; page < BET_RATIO_MAX_PAGES; page++) {
+      const offset = job.fetched
+      const res = await this.requestWithTimeFallback(
+        (s, e) =>
+          `/report/userAllList?offset=${offset}&limit=${limit}&pageSize=${limit}&pageNumber=${Math.floor(offset / limit) + 1}&startTime=${encodeURIComponent(
+            s
+          )}&endTime=${encodeURIComponent(e)}&channelId=&gamePrefTagId=&searchField=userId&searchValue=&_=${Date.now()}`,
+        `${startDate} 00:00:00`,
+        `${endDate} 23:59:59`
+      )
+      if (res.granularity === 'day') job.granularity = 'day'
+      const list = findRespRows(res.resp) ?? []
+      const d = res.resp?.data
+      job.total = Number(d?.total ?? d?.totalCount ?? d?.count ?? res.resp?.total ?? 0) || job.total
+      job.fetched += list.length
+      for (const r of list) {
+        const recharge = parseMoney(r?.rechargeAmount)
+        if (recharge <= 0) continue
+        job.rows.push({
+          userId: String(r?.userId ?? ''),
+          account: String(r?.account ?? ''),
+          vipLevel: String(r?.vipLevel ?? ''),
+          tiers: String(r?.tiers ?? ''),
+          channelName: String(r?.channelName ?? ''),
+          recharge,
+          rechargeTimes: parseMoney(r?.rechargeTimes, 0),
+          withdraw: parseMoney(r?.withdrawAmount),
+          validBet: pickMoney(r, VALID_BET_KEYS, VALID_BET_RE) ?? 0,
+          bet: pickMoney(r, BET_KEYS, BET_RE) ?? 0,
+          winLose: pickMoney(r, WIN_LOSS_KEYS, WIN_LOSS_RE) ?? 0,
+          reward: parseMoney(r?.rewardAmount),
+        })
+      }
+      if (list.length === 0 || (job.total > 0 && job.fetched >= job.total)) break
+      // 后台限制了每页条数：按实际返回的条数翻页
+      if (list.length < limit) {
+        if (job.total <= 0) break
+        limit = list.length
+      }
+      await new Promise((r) => setTimeout(r, 150))
+    }
+    job.doneAt = Date.now()
   }
 
   private async queryRemoteTestRewards(input: {

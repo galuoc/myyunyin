@@ -465,7 +465,7 @@ export interface BrowserAPI {
     }) => Promise<Tab6PublicConfig>
     getInfo: () => Promise<{ ok: true; sites: Tab5WarehouseState[] } | Tab6Error>
     queryAnalytics: (input: {
-      menu: 'overview' | 'daily' | 'sameTime' | 'orders' | 'compare' | 'channels' | 'rewards' | 'recall' | 'abuse' | 'rechargeTier' | 'sourceMembers' | 'depositSeq'
+      menu: 'overview' | 'daily' | 'sameTime' | 'orders' | 'compare' | 'channels' | 'rewards' | 'recall' | 'abuse' | 'rechargeTier' | 'sourceMembers' | 'depositSeq' | 'betRatio'
       startDate?: string
       endDate?: string
       keyword?: string

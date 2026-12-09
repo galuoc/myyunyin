@@ -30,7 +30,7 @@ const MENU_ITEMS: { id: Tab6Menu; icon: string; label: string; desc: string }[] 
   { id: 'overview', icon: '📊', label: '原始数据纵览', desc: '核心 KPI 与充提、优惠概况' },
   { id: 'orders', icon: '🔎', label: '数据检索', desc: '会员、充提、优惠、养客明细查询' },
   { id: 'compare', icon: '📋', label: '运营报表统计', desc: '4-Tab 运营报表、首充养客分析' },
-  { id: 'ops', icon: '🕵️', label: '运营数据分析', desc: '疑似刷子、充值分层与留存' },
+  { id: 'ops', icon: '🕵️', label: '运营数据分析', desc: '疑似刷子、充值分层与留存、首存复存、投注充值比' },
   { id: 'channels', icon: '🔀', label: '渠道与来源分析', desc: '充值三方通道 & 注册来源转化' },
   { id: 'rewards', icon: '🎁', label: '优惠彩金结构', desc: '各优惠类型金额、领取率与占比' },
   { id: 'recallClaims', icon: '📬', label: '赠送领取', desc: '活动赠送配送后的领取、超级加倍和回充情况' },
