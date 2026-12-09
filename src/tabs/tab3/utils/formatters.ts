@@ -32,7 +32,8 @@ export const TAB5_ACTIVITY_SON_TYPES: { sonType: number; label: string }[] = [
 export const TAB5_DAILY_TASK_SON_TYPES = [29, 31, 36]
 
 /**
- * Tab5 本地报表的列：活动领取、任务中心-每日再按 taskSonType 拆开，剩下没拆的（如幸运转盘、首存）留在原来那列
+ * Tab5 本地报表的列：活动领取、任务中心-每日再按 taskSonType 拆开，剩下没拆的（如幸运转盘、首存）留在原来那列；
+ * 养客前面多一列「笔笔充值笔笔送」（键 900，日运营报表的充值优惠 rechargeGift）
  * @param otherNames 「活动领取」列里实际有的活动名，列名显示成「活动领取（幸运转盘、首存）」
  * @param splitColNames 每日任务拆出来的列（键 1029 等）实际的任务名，如「每日累计充值」；没有就显示「每日任务」
  */
@@ -52,6 +53,8 @@ export function buildTab5RewardTaskColumns(
         out.push({ taskType: 1000 + son, label: names.length ? names.join('、') : '每日任务', headerTag: `10-${son}` })
       }
     } else {
+      // 笔笔充值笔笔送（日运营报表的充值优惠）放在养客前面
+      if (col.taskType === 15) out.push({ taskType: 900, label: '笔笔充值笔笔送', headerTag: '充值优惠' })
       out.push(col)
     }
   }

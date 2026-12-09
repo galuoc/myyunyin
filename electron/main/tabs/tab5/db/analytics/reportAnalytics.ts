@@ -15,6 +15,9 @@ const ACTIVITY_COL_KEY_SQL = `CASE
   WHEN task_type = 10 AND task_son_type IN (${DAILY_TASK_SPLIT_SON_TYPES.join(',')}) THEN 1000 + task_son_type
   ELSE task_type END`
 
+/** 数据分类里「笔笔充值笔笔送」（日运营报表的充值优惠 rechargeGift）的列键 */
+const RECHARGE_GIFT_COL_KEY = 900
+
 export class ReportAnalytics {
   constructor(
     private readonly db: DatabaseSync,
@@ -216,6 +219,18 @@ export class ReportAnalytics {
       const cell = cellOf(d, 15)
       cell.claimedAmount = Number((v.first + v.second + v.third).toFixed(2))
       cell.claimedCount = v.users.size
+    }
+    // 笔笔充值笔笔送 = 日运营报表的「充值优惠」(rechargeGift)，充值时自动到账：赠送金额 = 领取金额；
+    // 参与人数 / 领取人数 = 当日成功充值的全部会员
+    for (const op of opReportRows) {
+      const gift = Number(op.rechargeGift ?? 0)
+      if (!op.reportDate || !gift) continue
+      const cell = cellOf(op.reportDate, RECHARGE_GIFT_COL_KEY)
+      const users = Number(rcMap.get(op.reportDate)?.depositUsers ?? 0)
+      cell.prizeAmount = Number(gift.toFixed(2))
+      cell.claimedAmount = cell.prizeAmount
+      cell.claimedCount = users
+      cell.participantCount = users
     }
 
     const dataCategories = Array.from(catByDate.entries())
