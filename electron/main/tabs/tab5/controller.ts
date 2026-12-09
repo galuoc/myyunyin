@@ -33,6 +33,7 @@ import { parseXlsxAllSheets } from '../tab2/ppBetLimitHelper'
 import { normalizeSource } from './db/repositories/recallDistributionRepository'
 import type { WithdrawFlowGame, WithdrawFlowStart } from './db/repositories/withdrawFlowRepository'
 import type { BetRatioSourceRow } from './db/analytics/betRatioAnalytics'
+import type { RewardRepository } from './db/repositories/rewardRepository'
 import type { Tab5AiContext } from './aiAnalyst'
 
 export interface Tab5SyncLogItem {
@@ -874,9 +875,10 @@ export class Tab5Controller {
     resumePending = false,
     /**
      * 'unclaimed'：优惠明细所选时间段内本地仍未领取的记录，按会员 ID 逐个查一遍刷新领取状态；
-     * 'sonTypes'：按创建日期逐天同步活动领取的小类（见 resyncActivitySonTypes）
+     * 'sonTypes'：按创建日期逐天同步活动领取的小类（见 resyncActivitySonTypes）；
+     * 'sonTypesMissing'：同上，只同步本地还有小类没写上的那些创建日期（不用选日期）
      */
-    mode?: 'unclaimed' | 'sonTypes'
+    mode?: 'unclaimed' | 'sonTypes' | 'sonTypesMissing'
   ): Promise<Tab5StatePayload> {
     const cfg = TAB5_SYNC_SOURCES.find((c) => c.source === source)
     if (!cfg) return this.getPayload()
@@ -885,6 +887,15 @@ export class Tab5Controller {
     }
     if (mode === 'sonTypes' && source === 'rewards') {
       return this.resyncActivitySonTypes(customStartDate, customEndDate)
+    }
+    if (mode === 'sonTypesMissing' && source === 'rewards') {
+      const missing = this.db.rewards.activitySonTypeMissing()
+      if (missing.days.length === 0) {
+        this.pushLog(true, '[补缺小类] 本地没有缺小类的活动领取记录，不用同步')
+        this.broadcastState()
+        return this.getPayload()
+      }
+      return this.resyncActivitySonTypes(undefined, undefined, missing)
     }
     if (this.isSyncing) {
       this.pushLog(false, `当前正在同步中，请稍后再单独重同步 [${cfg.label}]`)
@@ -972,9 +983,16 @@ export class Tab5Controller {
   /**
    * 优惠明细「小类同步」：活动领取（taskType=6）的小类，后台列表里 taskSonType 有时只给中文名、存下来是 6-0，
    * 报表二拆不出来。按创建日期逐天、每个小类带 taskSonType 筛选查一遍，查到的整页入库，小类按查询条件写死
+   * @param missing 传了就只同步缺小类的那些创建日期（「补缺小类」）：这天缺小类的记录都有活动 ID 时，
+   *   按活动 ID（searchType=3）+ 小类查（本地知道这个活动是哪个小类就只查那一个，不知道就 5 个挨个试，查到为止）；
+   *   有记录没活动 ID 的那天，还是 5 个小类各查一遍
    */
-  private async resyncActivitySonTypes(customStartDate?: string, customEndDate?: string): Promise<Tab5StatePayload> {
-    const label = '小类同步'
+  private async resyncActivitySonTypes(
+    customStartDate?: string,
+    customEndDate?: string,
+    missing?: ReturnType<RewardRepository['activitySonTypeMissing']>
+  ): Promise<Tab5StatePayload> {
+    const label = missing ? '补缺小类' : '小类同步'
     if (this.isSyncing) {
       this.pushLog(false, `当前正在同步中，请稍后再点 [${label}]`)
       this.broadcastState()
@@ -983,13 +1001,18 @@ export class Tab5Controller {
     const isDate = (d?: string) => Boolean(d && /^\d{4}-\d{2}-\d{2}$/.test(d))
     const endDate = isDate(customEndDate) ? customEndDate! : getUtc7DateString(0)
     const startDate = isDate(customStartDate) ? customStartDate! : endDate
+    const days: { day: string; activityIds: string[]; hasNoId: boolean }[] = missing ? missing.days : []
+    if (!missing) for (let d = startDate; d <= endDate; d = addDaysToDate(d, 1)) days.push({ day: d, activityIds: [], hasNoId: true })
+    const rangeText = missing
+      ? `${days[0].day}~${days[days.length - 1].day} 中缺小类的 ${days.length} 天（${missing.rows} 条）`
+      : `${startDate}~${endDate}`
     const t0 = Date.now()
 
     this.isSyncing = true
     this.resyncingSource = 'rewards'
     this.shouldStopCurrentCycle = false
     this.activeSourceStatus.clear()
-    this.statusText = `正在同步活动领取小类 ${startDate} ~ ${endDate}...`
+    this.statusText = `正在同步活动领取小类 ${rangeText}...`
     this.broadcastState()
 
     const pageSize = 100
@@ -997,24 +1020,46 @@ export class Tab5Controller {
     /** 某天某小类超过接口 offset 上限、只拉到前 10000 条的 */
     const capped: string[] = []
     try {
-      for (let day = startDate; day <= endDate && !this.shouldStopCurrentCycle; day = addDaysToDate(day, 1)) {
-        for (const son of ACTIVITY_SON_TYPES) {
-          if (this.shouldStopCurrentCycle) break
-          this.updateSourceStatus('rewards', `[${label}] ${day} 6-${son}`)
-          for (let p = 1; !this.shouldStopCurrentCycle; p++) {
-            const res = await this.fetchSourcePage('rewards', p, pageSize, day, day, pageSize, 6, '', false, 2, '', 2, son)
-            out.requests++
-            if (res.rows.length > 0) {
-              const records = this.mapRewardRecords(res.rows).map((r) => ({ ...r, taskType: 6, taskSonType: son }))
-              const diff = this.db.rewards.upsert(records)
-              out.rows += records.length
-              out.inserted += diff.inserted
-              out.changed += diff.changed
-            }
-            if (res.rows.length < pageSize || p * pageSize >= res.total) break
-            if (p * pageSize >= REWARD_OFFSET_CAP) {
-              capped.push(`${day} 6-${son}（共 ${res.total} 条）`)
-              break
+      /** 拉一天里某小类（可按活动 ID 筛）的全部页并入库，返回远端条数 */
+      const pull = async (day: string, son: number, activityId: string): Promise<number> => {
+        let total = 0
+        for (let p = 1; !this.shouldStopCurrentCycle; p++) {
+          const res = activityId
+            ? await this.fetchSourcePage('rewards', p, pageSize, day, day, pageSize, 6, '', false, 2, activityId, 3, son)
+            : await this.fetchSourcePage('rewards', p, pageSize, day, day, pageSize, 6, '', false, 2, '', 2, son)
+          out.requests++
+          total = res.total
+          if (res.rows.length > 0) {
+            const records = this.mapRewardRecords(res.rows).map((r) => ({ ...r, taskType: 6, taskSonType: son }))
+            const diff = this.db.rewards.upsert(records)
+            out.rows += records.length
+            out.inserted += diff.inserted
+            out.changed += diff.changed
+          }
+          if (res.rows.length < pageSize || p * pageSize >= res.total) break
+          if (p * pageSize >= REWARD_OFFSET_CAP) {
+            capped.push(`${day} 6-${son}${activityId ? ` 活动${activityId}` : ''}（共 ${res.total} 条）`)
+            break
+          }
+        }
+        return total
+      }
+      for (const { day, activityIds, hasNoId } of days) {
+        if (this.shouldStopCurrentCycle) break
+        const progress = `（第 ${out.days + 1}/${days.length} 天）`
+        if (hasNoId) {
+          for (const son of ACTIVITY_SON_TYPES) {
+            if (this.shouldStopCurrentCycle) break
+            this.updateSourceStatus('rewards', `[${label}] ${day} 6-${son}${progress}`)
+            await pull(day, son, '')
+          }
+        } else {
+          for (const aid of activityIds) {
+            const known = missing?.knownSon.get(aid)
+            for (const son of known ? [known] : ACTIVITY_SON_TYPES) {
+              if (this.shouldStopCurrentCycle) break
+              this.updateSourceStatus('rewards', `[${label}] ${day} 活动${aid} 6-${son}${progress}`)
+              if ((await pull(day, son, aid)) > 0) break
             }
           }
         }
@@ -1024,7 +1069,7 @@ export class Tab5Controller {
       const stoppedNote = this.shouldStopCurrentCycle ? `（已手动停止，完成 ${out.days} 天）` : ''
       const capNote = capped.length ? `；超过 ${REWARD_OFFSET_CAP} 条只拉到前 ${REWARD_OFFSET_CAP} 条：${capped.join('、')}` : ''
       const msg =
-        `[${label} ${startDate}~${endDate}] 小类 ${ACTIVITY_SON_TYPES.map((t) => `6-${t}`).join(' / ')}，` +
+        `[${label} ${rangeText}] 小类 ${ACTIVITY_SON_TYPES.map((t) => `6-${t}`).join(' / ')}，` +
         `查到 ${out.rows} 条（${out.requests} 次请求），+${out.inserted}新 ${out.changed}更新，` +
         `耗时 ${((Date.now() - t0) / 1000).toFixed(1)}s${stoppedNote}${capNote}`
       this.statusText = msg
@@ -1775,8 +1820,8 @@ export class Tab5Controller {
     timeType?: 1 | 2,
     /** 优惠明细按会员筛选的值，空为不筛 */
     searchValue = '',
-    /** 优惠明细 searchType：1 会员 ID / 2 会员账号（默认） */
-    searchType: 1 | 2 = 2,
+    /** 优惠明细 searchType：1 会员 ID / 2 会员账号（默认）/ 3 活动 ID */
+    searchType: 1 | 2 | 3 = 2,
     /** 优惠明细按小类 taskSonType 筛选，空为不筛 */
     taskSonType: number | '' = ''
   ): Promise<{ total: number; rows: any[]; sumAmount?: number }> {

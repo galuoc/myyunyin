@@ -127,6 +127,47 @@ export class RewardRepository {
     return new Map(rows.map((r) => [Number(r.t), { count: Number(r.c ?? 0), amount: Number(r.a ?? 0) }]))
   }
 
+  /**
+   * 还有活动领取小类没写上的记录：活动名是自定义 / 抢红包 / 签到 / 救援金 / 分享转盘，taskSonType 却是 0（「补缺小类」用）。
+   * 按创建日期分组，列出这天缺小类记录的活动 ID（有记录没活动 ID 的 hasNoId = true）；
+   * knownSon = 本地同一活动 ID 已写上的小类（活动 ID → taskSonType），查的时候直接用，不用 5 个小类挨个试。
+   * task_name 形如「活动领取 / 抢红包活动 / 红包雨」
+   */
+  public activitySonTypeMissing(): {
+    days: { day: string; activityIds: string[]; hasNoId: boolean }[]
+    rows: number
+    knownSon: Map<string, number>
+  } {
+    const rows: any[] = this.db
+      .prepare(
+        `SELECT event_date AS d, activity_id AS aid, COUNT(*) AS n FROM rewards
+         WHERE task_type = 6 AND task_son_type = 0 AND event_date != ''
+           AND (task_name LIKE '活动领取 / 自定义活动%' OR task_name LIKE '活动领取 / 抢红包活动%' OR task_name LIKE '活动领取 / 签到活动%'
+             OR task_name LIKE '活动领取 / 救援金活动%' OR task_name LIKE '活动领取 / 分享转盘活动%')
+         GROUP BY event_date, activity_id ORDER BY event_date`
+      )
+      .all()
+    const byDay = new Map<string, { day: string; activityIds: string[]; hasNoId: boolean }>()
+    for (const r of rows) {
+      const day = String(r.d)
+      const it = byDay.get(day) || { day, activityIds: [], hasNoId: false }
+      const aid = String(r.aid || '').trim()
+      if (aid) it.activityIds.push(aid)
+      else it.hasNoId = true
+      byDay.set(day, it)
+    }
+    const knownSon = new Map<string, number>()
+    for (const r of this.db
+      .prepare(
+        `SELECT activity_id AS aid, task_son_type AS son, COUNT(*) AS n FROM rewards
+         WHERE task_type = 6 AND task_son_type IN (11, 12, 13, 15, 17) AND activity_id != ''
+         GROUP BY activity_id, task_son_type ORDER BY n`
+      )
+      .all() as any[])
+      knownSon.set(String(r.aid), Number(r.son))
+    return { days: [...byDay.values()], rows: rows.reduce((s, r) => s + Number(r.n || 0), 0), knownSon }
+  }
+
   /** 创建日期段内（所有大类）本地仍是未领取的记录条数，及其会员 ID（去重，按条数从多到少） */
   public unclaimedUserIdsByCreateRange(startDate: string, endDate: string): { userIds: string[]; rows: number } {
     const rows: any[] = this.db

@@ -33,7 +33,7 @@ const emit = defineEmits<{
       startDate?: string
       endDate?: string
       resumePending?: boolean
-      mode?: 'unclaimed' | 'sonTypes'
+      mode?: 'unclaimed' | 'sonTypes' | 'sonTypesMissing'
     }
   ): void
   (e: 'stop-sync'): void
@@ -85,6 +85,12 @@ function onResyncClick(source: Tab5SyncSource, label: string) {
     }
   }
   openDateModal('resync', source, label)
+}
+
+// 补缺小类：后台自己找出缺小类的创建日期，只同步这几天
+function onSonTypesMissingClick() {
+  if (!window.confirm('找出本地还有活动领取小类没写上（子 ID 是 0）的创建日期，只同步这几天的小类。\n\n确定开始？')) return
+  emit('resync-source', { source: 'rewards', mode: 'sonTypesMissing' })
 }
 
 function addDays(dateStr: string, delta: number): string {
@@ -508,6 +514,15 @@ const rebateSummary = computed(() => {
                         @click="openDateModal('sonTypes', s.source, '活动领取小类')"
                       >
                         ↻ 小类同步
+                      </button>
+                      <button
+                        v-if="s.source === 'rewards' && !(warehouseState.isSyncing && warehouseState.resyncingSource === s.source)"
+                        class="btn-mini btn-resync"
+                        :disabled="Boolean(checkingSource) || warehouseState.isSyncing"
+                        title="不用选日期：找出本地还有小类没写上的创建日期（红包雨、app签到、每日亏损等子 ID 是 0 的），只同步这几天"
+                        @click="onSonTypesMissingClick"
+                      >
+                        ↻ 补缺小类
                       </button>
                       <button
                         class="btn-mini btn-danger"

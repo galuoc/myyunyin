@@ -311,7 +311,7 @@ export interface BrowserAPI {
       startDate?: string,
       endDate?: string,
       resumePending?: boolean,
-      mode?: 'unclaimed' | 'sonTypes'
+      mode?: 'unclaimed' | 'sonTypes' | 'sonTypesMissing'
     ) => Promise<Tab5WarehouseState>
     stopSync: () => Promise<Tab5WarehouseState>
     setRetentionDays: (days: number) => Promise<Tab5WarehouseState>
