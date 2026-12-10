@@ -6,6 +6,10 @@ export interface Tab1SiteProfile {
   shortLabel: string
   url: string
   allowedOrigin: string
+  /** 后台接口的地址前缀（接口路径如 /withdraw/list 拼在它后面）；106 换新系统后接口都在 /sys-admin/site 下 */
+  apiBase: string
+  /** 每个接口都要带的请求头（106 新系统要 x-site-id） */
+  apiHeaders: Record<string, string>
   agentId: number
   agentIdText: string
   dbFileName: string
@@ -18,6 +22,8 @@ export const TAB1_SITE_PROFILES: Record<Tab1SiteId, Tab1SiteProfile> = {
     shortLabel: '201 · 106001',
     url: 'https://201-prod-sys-5ffg2bphnb3i0wm8.xm7hejrqef.com/sys/toIndex#',
     allowedOrigin: 'https://201-prod-sys-5ffg2bphnb3i0wm8.xm7hejrqef.com',
+    apiBase: 'https://201-prod-sys-5ffg2bphnb3i0wm8.xm7hejrqef.com',
+    apiHeaders: {},
     agentId: 106001,
     agentIdText: '106001',
     dbFileName: 'tab5-analytics.db',
@@ -26,8 +32,11 @@ export const TAB1_SITE_PROFILES: Record<Tab1SiteId, Tab1SiteProfile> = {
     id: '106',
     label: '106 站点 (商户 106124)',
     shortLabel: '106 · 106124',
-    url: 'https://106-prod-sys-7ucxxndd6ccc4ngw.fcqzkut4gu.com/sys/toIndex#',
-    allowedOrigin: 'https://106-prod-sys-7ucxxndd6ccc4ngw.fcqzkut4gu.com',
+    // 2026-12 换了新系统：新域名，接口加前缀 /sys-admin/site，登录态是 Cookie IAM-ACCESS，请求头要带 x-site-id: 202
+    url: 'https://bswxqf6c.5apu2kwc.com/',
+    allowedOrigin: 'https://bswxqf6c.5apu2kwc.com',
+    apiBase: 'https://bswxqf6c.5apu2kwc.com/sys-admin/site',
+    apiHeaders: { 'x-site-id': '202' },
     agentId: 106124,
     agentIdText: '106124',
     dbFileName: 'tab5-analytics-106.db',

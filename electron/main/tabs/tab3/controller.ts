@@ -783,7 +783,10 @@ export class Tab3Controller {
     method: 'GET' | 'POST'
     body?: any
   }): Promise<any> {
-    const allowedOrigin = this.siteProfileGetter().allowedOrigin
+    const profile = this.siteProfileGetter()
+    const allowedOrigin = profile.allowedOrigin
+    const apiUrl = profile.apiBase + options.pathnameAndSearch
+    const apiHeaders = profile.apiHeaders
     const view = this.tab1ViewGetter()
     const wc = view && !view.webContents.isDestroyed() ? view.webContents : null
     const currentUrl = wc?.getURL() || ''
@@ -792,7 +795,7 @@ export class Tab3Controller {
       try {
         const res = await wc.executeJavaScript(
           `(async function() {
-            const resp = await fetch(${JSON.stringify(options.pathnameAndSearch)}, {
+            const resp = await fetch(${JSON.stringify(apiUrl)}, {
               method: ${JSON.stringify(options.method)},
               credentials: 'include',
               headers: {
@@ -804,7 +807,8 @@ export class Tab3Controller {
               : 'application/x-www-form-urlencoded'
           )},
                 'lang': 'zh-CN',
-                'x-requested-with': 'XMLHttpRequest'
+                'x-requested-with': 'XMLHttpRequest',
+                ...${JSON.stringify(apiHeaders)}
               },
               body: ${options.method === 'POST' && options.body !== undefined
             ? JSON.stringify(JSON.stringify(options.body))
@@ -828,7 +832,7 @@ export class Tab3Controller {
       const cookies = await ses.cookies.get({ url: allowedOrigin })
       if (cookies && cookies.length > 0) {
         const hasSession = cookies.some(
-          (c) => c.name === 'JSESSIONID' || c.name === 'CF_Authorization'
+          (c) => c.name === 'JSESSIONID' || c.name === 'CF_Authorization' || c.name === 'IAM-ACCESS'
         )
         if (hasSession) {
           cookieHeader = cookies.map((c) => `${c.name}=${c.value}`).join('; ')
@@ -836,7 +840,7 @@ export class Tab3Controller {
       }
     } catch { }
 
-    const fullUrl = new URL(options.pathnameAndSearch, allowedOrigin).toString()
+    const fullUrl = apiUrl
     const resp = await fetch(fullUrl, {
       method: options.method,
       headers: {
@@ -849,6 +853,7 @@ export class Tab3Controller {
         origin: allowedOrigin,
         referer: `${allowedOrigin}/user`,
         'x-requested-with': 'XMLHttpRequest',
+        ...apiHeaders,
       },
       body:
         options.method === 'POST' && options.body !== undefined
