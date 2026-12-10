@@ -33,7 +33,6 @@ import { parseXlsxAllSheets } from '../tab2/ppBetLimitHelper'
 import { normalizeSource } from './db/repositories/recallDistributionRepository'
 import type { WithdrawFlowGame, WithdrawFlowStart } from './db/repositories/withdrawFlowRepository'
 import type { BetRatioSourceRow } from './db/analytics/betRatioAnalytics'
-import type { RewardRepository } from './db/repositories/rewardRepository'
 import type { Tab5AiContext } from './aiAnalyst'
 
 export interface Tab5SyncLogItem {
@@ -121,6 +120,31 @@ const PATRON_SNAPSHOT_START_DATE = '2026-11-29'
 const ACTIVITY_SON_TYPES = [11, 12, 13, 15, 17]
 /** 优惠明细「小类同步」要同步的任务中心-每日小类 */
 const DAILY_TASK_SON_TYPES = [29, 31, 36]
+
+/**
+ * 优惠明细小类 taskSonType：后台列表里经常只给中文名（不给数字），按名字映射成小类 ID，认不出的为 0。
+ * 名字与 ID 的对应来自本地「小类同步」按 taskSonType 筛选查到的记录
+ */
+const REWARD_SON_NAME_TO_ID: [string, number][] = [
+  ['天降宝箱', 53],
+  ['神秘彩金宝箱', 53],
+  ['超级加倍', 52],
+  ['自定义活动', 11],
+  ['抢红包活动', 12],
+  ['签到活动', 13],
+  ['救援金活动', 15],
+  ['分享转盘活动', 17],
+  ['每日累计充值', 29],
+  ['每日累计有效投注', 31],
+  ['每日累计亏损', 36],
+]
+function parseRewardSonType(raw: any): number {
+  if (Number(raw) > 0) return Number(raw)
+  const s = String(raw ?? '').trim()
+  if (!s) return 0
+  for (const [name, id] of REWARD_SON_NAME_TO_ID) if (s.includes(name)) return id
+  return 0
+}
 
 function getUtc7HHMM(): string {
   const d = new Date(Date.now() + 7 * 3600 * 1000)
@@ -890,16 +914,10 @@ export class Tab5Controller {
       return this.resyncUnclaimed(customStartDate, customEndDate)
     }
     if (mode === 'sonTypes' && source === 'rewards') {
-      return this.resyncActivitySonTypes(customStartDate, customEndDate, undefined, sonGroups)
+      return this.resyncActivitySonTypes(customStartDate, customEndDate, sonGroups)
     }
     if (mode === 'sonTypesMissing' && source === 'rewards') {
-      const missing = this.db.rewards.activitySonTypeMissing(sonGroups)
-      if (missing.days.length === 0) {
-        this.pushLog(true, '[补缺小类] 本地没有缺小类的活动领取记录，不用同步')
-        this.broadcastState()
-        return this.getPayload()
-      }
-      return this.resyncActivitySonTypes(undefined, undefined, missing, sonGroups)
+      return this.resyncSonTypesMissingByUser(sonGroups)
     }
     if (this.isSyncing) {
       this.pushLog(false, `当前正在同步中，请稍后再单独重同步 [${cfg.label}]`)
@@ -987,17 +1005,13 @@ export class Tab5Controller {
   /**
    * 优惠明细「小类同步」：活动领取（taskType=6）的小类，后台列表里 taskSonType 有时只给中文名、存下来是 6-0，
    * 报表二拆不出来。按创建日期逐天、每个小类带 taskSonType 筛选查一遍，查到的整页入库，小类按查询条件写死
-   * @param missing 传了就只同步缺小类的那些创建日期（「补缺小类」）：这天缺小类的记录都有活动 ID 时，
-   *   按活动 ID（searchType=3）+ 小类查（本地知道这个活动是哪个小类就只查那一个，不知道就 5 个挨个试，查到为止）；
-   *   有记录没活动 ID 的那天，还是 5 个小类各查一遍
    */
   private async resyncActivitySonTypes(
     customStartDate?: string,
     customEndDate?: string,
-    missing?: ReturnType<RewardRepository['activitySonTypeMissing']>,
     sonGroups?: ('activity' | 'daily')[]
   ): Promise<Tab5StatePayload> {
-    const label = missing ? '补缺小类' : '小类同步'
+    const label = '小类同步'
     if (this.isSyncing) {
       this.pushLog(false, `当前正在同步中，请稍后再点 [${label}]`)
       this.broadcastState()
@@ -1006,7 +1020,7 @@ export class Tab5Controller {
     const isDate = (d?: string) => Boolean(d && /^\d{4}-\d{2}-\d{2}$/.test(d))
     const endDate = isDate(customEndDate) ? customEndDate! : getUtc7DateString(0)
     const startDate = isDate(customStartDate) ? customStartDate! : endDate
-    const days: { day: string; activityIds: string[]; hasNoId: boolean; dailyTask: boolean }[] = missing ? missing.days : []
+    const days: { day: string; hasNoId: boolean; dailyTask: boolean }[] = []
     const useActivity = !sonGroups || sonGroups.includes('activity')
     const useDaily = !sonGroups || sonGroups.includes('daily')
     const sonList = [...(useActivity ? ACTIVITY_SON_TYPES.map((t) => `6-${t}`) : []), ...(useDaily ? DAILY_TASK_SON_TYPES.map((t) => `10-${t}`) : [])]
@@ -1015,12 +1029,9 @@ export class Tab5Controller {
       this.broadcastState()
       return this.getPayload()
     }
-    if (!missing)
-      for (let d = startDate; d <= endDate; d = addDaysToDate(d, 1))
-        days.push({ day: d, activityIds: [], hasNoId: useActivity, dailyTask: useDaily })
-    const rangeText = missing
-      ? `${days[0].day}~${days[days.length - 1].day} 中缺小类的 ${days.length} 天（${missing.rows} 条）`
-      : `${startDate}~${endDate}`
+    for (let d = startDate; d <= endDate; d = addDaysToDate(d, 1))
+      days.push({ day: d, hasNoId: useActivity, dailyTask: useDaily })
+    const rangeText = `${startDate}~${endDate}`
     const t0 = Date.now()
 
     this.isSyncing = true
@@ -1059,7 +1070,7 @@ export class Tab5Controller {
         }
         return total
       }
-      for (const { day, activityIds, hasNoId, dailyTask } of days) {
+      for (const { day, hasNoId, dailyTask } of days) {
         if (this.shouldStopCurrentCycle) break
         const progress = `（第 ${out.days + 1}/${days.length} 天）`
         if (hasNoId) {
@@ -1067,15 +1078,6 @@ export class Tab5Controller {
             if (this.shouldStopCurrentCycle) break
             this.updateSourceStatus('rewards', `[${label}] ${day} 6-${son}${progress}`)
             await pull(day, 6, son, '')
-          }
-        } else {
-          for (const aid of activityIds) {
-            const known = missing?.knownSon.get(aid)
-            for (const son of known ? [known] : ACTIVITY_SON_TYPES) {
-              if (this.shouldStopCurrentCycle) break
-              this.updateSourceStatus('rewards', `[${label}] ${day} 活动${aid} 6-${son}${progress}`)
-              if ((await pull(day, 6, son, aid)) > 0) break
-            }
           }
         }
         if (dailyTask) {
@@ -1098,6 +1100,79 @@ export class Tab5Controller {
       this.pushLog(true, msg)
     } catch (err: any) {
       const msg = `[${label}] 失败: ${err?.message || '请求失败'}（已完成 ${out.days} 天）`
+      this.statusText = msg
+      this.pushLog(false, msg)
+    } finally {
+      this.activeSourceStatus.clear()
+      this.resyncingSource = ''
+      this.isSyncing = false
+      this.broadcastState()
+    }
+    return this.getPayload()
+  }
+
+  /**
+   * 优惠明细「补缺小类」：本地小类是 0 的记录按任务名认出应是哪个小类，按「创建日期 + 会员 ID（searchType=1）+ 大类 + 小类」
+   * 逐组查（不并发），查到的整页入库，小类按查询条件写死
+   */
+  private async resyncSonTypesMissingByUser(sonGroups?: ('activity' | 'daily')[]): Promise<Tab5StatePayload> {
+    const label = '补缺小类'
+    if (this.isSyncing) {
+      this.pushLog(false, `当前正在同步中，请稍后再点 [${label}]`)
+      this.broadcastState()
+      return this.getPayload()
+    }
+    const before = this.db.rewards.sonTypeMissingByUser(sonGroups)
+    if (before.rows === 0) {
+      this.pushLog(true, `[${label}] 本地没有缺小类的记录，不用同步`)
+      this.broadcastState()
+      return this.getPayload()
+    }
+    const { items } = before
+    const t0 = Date.now()
+
+    this.isSyncing = true
+    this.resyncingSource = 'rewards'
+    this.shouldStopCurrentCycle = false
+    this.activeSourceStatus.clear()
+    this.statusText = `正在补缺小类（${before.rows} 条，${items.length} 组）...`
+    this.broadcastState()
+
+    const pageSize = 100
+    const out = { requests: 0, done: 0, inserted: 0, changed: 0 }
+    try {
+      for (const { day, userId, taskType, son } of items) {
+        if (this.shouldStopCurrentCycle) break
+        if (out.done % 10 === 0) {
+          this.updateSourceStatus('rewards', `[${label}] ${day} 会员 ${userId} ${taskType}-${son}（${out.done}/${items.length}）`)
+        }
+        for (let p = 1; !this.shouldStopCurrentCycle; p++) {
+          const res = await this.fetchSourcePage(
+            'rewards', p, pageSize, day, day, pageSize, taskType, '', false, 2, userId, 1, son
+          )
+          out.requests++
+          if (res.rows.length > 0) {
+            const records = this.mapRewardRecords(res.rows).map((r) => ({ ...r, taskType, taskSonType: son }))
+            const diff = this.db.rewards.upsert(records)
+            out.inserted += diff.inserted
+            out.changed += diff.changed
+          }
+          if (res.rows.length < pageSize || p * pageSize >= res.total) break
+        }
+        out.done++
+      }
+      const after = this.db.rewards.sonTypeMissingByUser(sonGroups).rows
+      this.lastSyncTimeText = formatNowTimeText()
+      const stoppedNote = this.shouldStopCurrentCycle ? `（已手动停止，查到第 ${out.done}/${items.length} 组）` : ''
+      const noUserNote = before.noUserRows ? `；${before.noUserRows} 条没有会员 ID 查不了` : ''
+      const msg =
+        `[${label}] 缺小类 ${before.rows} 条，按「日期 + 会员 ID」查 ${out.done}/${items.length} 组（${out.requests} 次请求），` +
+        `+${out.inserted}新 ${out.changed}更新，缺小类 ${before.rows}→${after}，` +
+        `耗时 ${((Date.now() - t0) / 1000).toFixed(1)}s${stoppedNote}${noUserNote}`
+      this.statusText = msg
+      this.pushLog(true, msg)
+    } catch (err: any) {
+      const msg = `[${label}] 失败: ${err?.message || '请求失败'}（已查 ${out.done} 组）`
       this.statusText = msg
       this.pushLog(false, msg)
     } finally {
@@ -2320,16 +2395,7 @@ export class Tab5Controller {
       const rawSonStr = pickStr(rw?.taskSonType)
       const taskType =
         (Number(rw?.taskType) > 0 ? Number(rw?.taskType) : TASK_TYPE_NAME_TO_ID[rawTypeStr]) || 0
-      const taskSonType =
-        Number(rw?.taskSonType) > 0
-          ? Number(rw?.taskSonType)
-          : rawSonStr.includes('天降宝箱') || rawSonStr.includes('神秘彩金宝箱')
-            ? 53
-            : rawSonStr.includes('超级加倍')
-              ? 52
-              : rawSonStr.includes('自定义活动')
-                ? 11
-                : 0
+      const taskSonType = parseRewardSonType(rw?.taskSonType)
       const createRaw = rw?.createTime ?? rw?.createTimeFormatter ?? rw?.rewardTime ?? ''
       const createTs = parseTimestampMs(createRaw)
       const getRaw = rw?.getTime ?? rw?.getTimeFormatter ?? ''
@@ -4588,16 +4654,7 @@ export class Tab5Controller {
           const rawSon = String(rw?.taskSonType ?? '').trim()
           const taskType =
             (Number(rw?.taskType) > 0 ? Number(rw?.taskType) : TASK_TYPE_NAME_TO_ID[rawType]) || 0
-          const taskSonType =
-            Number(rw?.taskSonType) > 0
-              ? Number(rw?.taskSonType)
-              : rawSon.includes('天降宝箱') || rawSon.includes('神秘彩金宝箱')
-                ? 53
-                : rawSon.includes('超级加倍')
-                  ? 52
-                  : rawSon.includes('自定义活动')
-                    ? 11
-                    : 0
+          const taskSonType = parseRewardSonType(rw?.taskSonType)
           const prize = parseMoney(rw?.prizeNum ?? rw?.prizeAmount ?? rw?.rewardMoney, 4)
           const isClaimed =
             Boolean(rw?.getTime) || rw?.isGet === '已领取' || Number(rw?.isGet) === 1 ? 1 : 0

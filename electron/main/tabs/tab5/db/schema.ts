@@ -319,6 +319,22 @@ function createTablesAndMigrate(db: DatabaseSync): void {
       `UPDATE rewards SET task_son_type = 11 WHERE task_type = 6 AND task_son_type = 0 AND task_name LIKE '%自定义活动%';`
     )
   } catch {}
+  // 抢红包 / 签到 / 救援金 / 分享转盘、每日累计充值 / 有效投注 / 亏损：后台只给中文小类名，以前没认出、存成了 x-0，按名字补上小类
+  try {
+    const fixes: [number, string, number][] = [
+      [6, '活动领取 / 抢红包活动%', 12],
+      [6, '活动领取 / 签到活动%', 13],
+      [6, '活动领取 / 救援金活动%', 15],
+      [6, '活动领取 / 分享转盘活动%', 17],
+      [10, '任务中心-每日 / 任务中心-每日累计充值%', 29],
+      [10, '任务中心-每日 / 任务中心-每日累计有效投注%', 31],
+      [10, '任务中心-每日 / 任务中心-每日累计亏损%', 36],
+    ]
+    const stmt = db.prepare(
+      `UPDATE rewards SET task_son_type = ? WHERE task_type = ? AND task_son_type = 0 AND task_name LIKE ?`
+    )
+    for (const [t, like, son] of fixes) stmt.run(son, t, like)
+  } catch {}
   // 会员也存测试层级（is_test = 1），统计时排除；旧库补字段
   try {
     db.exec(`ALTER TABLE users ADD COLUMN is_test INTEGER NOT NULL DEFAULT 0;`)

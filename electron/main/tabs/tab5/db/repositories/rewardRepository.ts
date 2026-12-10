@@ -128,63 +128,55 @@ export class RewardRepository {
   }
 
   /**
-   * 还有小类没写上的记录（「补缺小类」用），taskSonType 却是 0：
-   * - 活动领取：活动名是自定义 / 抢红包 / 签到 / 救援金 / 分享转盘；按创建日期分组，列出这天缺小类记录的活动 ID（有记录没活动 ID 的 hasNoId = true）
-   * - 任务中心-每日：任务名是「每日累计…」（充值 / 有效投注 / 亏损）的，这天 dailyTask = true；
-   * knownSon = 本地同一活动 ID 已写上的小类（活动 ID → taskSonType），查的时候直接用，不用 5 个小类挨个试。
-   * task_name 形如「活动领取 / 抢红包活动 / 红包雨」
+   * 还有小类没写上（task_son_type = 0）的记录（「补缺小类」用），按任务名认出应是哪个小类，
+   * 再按「创建日期 + 会员 ID + 大类 + 小类」分组，每组查一次：
+   * - 活动领取 6：自定义 11 / 抢红包 12 / 签到 13 / 救援金 15 / 分享转盘 17
+   * - 任务中心-每日 10：每日累计充值 29 / 有效投注 31 / 亏损 36
+   * task_name 形如「活动领取 / 抢红包活动 / 红包雨」；没有会员 ID 的记录查不了，计入 noUserRows
    */
-  public activitySonTypeMissing(groups?: ('activity' | 'daily')[]): {
-    days: { day: string; activityIds: string[]; hasNoId: boolean; dailyTask: boolean }[]
+  public sonTypeMissingByUser(groups?: ('activity' | 'daily')[]): {
+    items: { day: string; userId: string; taskType: number; son: number; n: number }[]
     rows: number
-    knownSon: Map<string, number>
+    noUserRows: number
   } {
     // groups：只找这几组小类（不传 = 全部）
     const useActivity = !groups || groups.includes('activity')
     const useDaily = !groups || groups.includes('daily')
-    const rows: any[] = !useActivity ? [] : this.db
+    const sonCase = `CASE
+      WHEN task_type = 6 AND task_name LIKE '活动领取 / 自定义活动%' THEN 11
+      WHEN task_type = 6 AND task_name LIKE '活动领取 / 抢红包活动%' THEN 12
+      WHEN task_type = 6 AND task_name LIKE '活动领取 / 签到活动%' THEN 13
+      WHEN task_type = 6 AND task_name LIKE '活动领取 / 救援金活动%' THEN 15
+      WHEN task_type = 6 AND task_name LIKE '活动领取 / 分享转盘活动%' THEN 17
+      WHEN task_type = 10 AND task_name LIKE '任务中心-每日 / 任务中心-每日累计充值%' THEN 29
+      WHEN task_type = 10 AND task_name LIKE '任务中心-每日 / 任务中心-每日累计有效投注%' THEN 31
+      WHEN task_type = 10 AND task_name LIKE '任务中心-每日 / 任务中心-每日累计亏损%' THEN 36
+      ELSE 0 END`
+    const types = [...(useActivity ? [6] : []), ...(useDaily ? [10] : [])]
+    if (types.length === 0) return { items: [], rows: 0, noUserRows: 0 }
+    const rows: any[] = this.db
       .prepare(
-        `SELECT event_date AS d, activity_id AS aid, COUNT(*) AS n FROM rewards
-         WHERE task_type = 6 AND task_son_type = 0 AND event_date != ''
-           AND (task_name LIKE '活动领取 / 自定义活动%' OR task_name LIKE '活动领取 / 抢红包活动%' OR task_name LIKE '活动领取 / 签到活动%'
-             OR task_name LIKE '活动领取 / 救援金活动%' OR task_name LIKE '活动领取 / 分享转盘活动%')
-         GROUP BY event_date, activity_id ORDER BY event_date`
+        `SELECT * FROM (
+           SELECT event_date AS d, user_id AS u, task_type AS t, ${sonCase} AS s, COUNT(*) AS n FROM rewards
+           WHERE task_type IN (${types.join(',')}) AND task_son_type = 0 AND event_date != ''
+           GROUP BY 1, 2, 3, 4
+         ) WHERE s > 0 ORDER BY d, u`
       )
       .all()
-    const dailyRows: any[] = !useDaily ? [] : this.db
-      .prepare(
-        `SELECT event_date AS d, COUNT(*) AS n FROM rewards
-         WHERE task_type = 10 AND task_son_type = 0 AND event_date != '' AND task_name LIKE '任务中心-每日 / 任务中心-每日累计%'
-         GROUP BY event_date`
-      )
-      .all()
-    const byDay = new Map<string, { day: string; activityIds: string[]; hasNoId: boolean; dailyTask: boolean }>()
-    for (const r of dailyRows) {
-      const day = String(r.d)
-      byDay.set(day, { day, activityIds: [], hasNoId: false, dailyTask: true })
-    }
+    const items: { day: string; userId: string; taskType: number; son: number; n: number }[] = []
+    let total = 0
+    let noUserRows = 0
     for (const r of rows) {
-      const day = String(r.d)
-      const it = byDay.get(day) || { day, activityIds: [], hasNoId: false, dailyTask: false }
-      const aid = String(r.aid || '').trim()
-      if (aid) it.activityIds.push(aid)
-      else it.hasNoId = true
-      byDay.set(day, it)
+      const n = Number(r.n || 0)
+      total += n
+      const userId = String(r.u ?? '').trim()
+      if (!userId) {
+        noUserRows += n
+        continue
+      }
+      items.push({ day: String(r.d), userId, taskType: Number(r.t), son: Number(r.s), n })
     }
-    const knownSon = new Map<string, number>()
-    for (const r of this.db
-      .prepare(
-        `SELECT activity_id AS aid, task_son_type AS son, COUNT(*) AS n FROM rewards
-         WHERE task_type = 6 AND task_son_type IN (11, 12, 13, 15, 17) AND activity_id != ''
-         GROUP BY activity_id, task_son_type ORDER BY n`
-      )
-      .all() as any[])
-      knownSon.set(String(r.aid), Number(r.son))
-    return {
-      days: [...byDay.values()].sort((a, b) => a.day.localeCompare(b.day)),
-      rows: [...rows, ...dailyRows].reduce((s, r) => s + Number(r.n || 0), 0),
-      knownSon,
-    }
+    return { items, rows: total, noUserRows }
   }
 
   /** 创建日期段内（所有大类）本地仍是未领取的记录条数，及其会员 ID（去重，按条数从多到少） */
