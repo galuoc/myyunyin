@@ -8,7 +8,7 @@ export const TAB1_INJECTED_SCRIPT = `
 
   const ALLOWED_ORIGINS = [
     'https://201-prod-sys-5ffg2bphnb3i0wm8.xm7hejrqef.com',
-    'https://106-prod-sys-7ucxxndd6ccc4ngw.fcqzkut4gu.com',
+    'https://bswxqf6c.5apu2kwc.com',
   ];
   if (!ALLOWED_ORIGINS.some((origin) => window.location.href.startsWith(origin))) {
     return;
@@ -45,12 +45,22 @@ export const TAB1_INJECTED_SCRIPT = `
   // ==========================================
   // 2. 通用请求与工具函数
   // ==========================================
+  // 106 换了新系统：接口在 /sys-admin/site 下，每个请求都要带 x-site-id（和 tab1/config.ts 的 apiBase / apiHeaders 一致）
+  const SITE_API = {
+    'https://bswxqf6c.5apu2kwc.com': { prefix: '/sys-admin/site', headers: { 'x-site-id': '202' } },
+  }[location.origin] || { prefix: '', headers: {} };
+
+  // 本脚本里的 fetch 都自动带上站点请求头
+  const nativeFetch = window.fetch.bind(window);
+  const fetch = (url, options = {}) =>
+    nativeFetch(url, { ...options, headers: { ...(options.headers || {}), ...SITE_API.headers } });
+
   function getApiBase() {
-    return location.origin + '/';
+    return location.origin + SITE_API.prefix + '/';
   }
 
   function getBaseUrl() {
-    return location.origin;
+    return location.origin + SITE_API.prefix;
   }
 
   function getStandardHeaders(isPost = false) {

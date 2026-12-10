@@ -231,6 +231,10 @@ const STALE_PENDING_MIN_AGE_MS = 60 * 60 * 1000
 /** 充值 / 提现查缺补漏：后台条数 ≤ 这么多页就整段拉，不再往下拆 */
 const ORDER_RECONCILE_LEAF_PAGES = 3
 
+/** 同步时后台接口异常的重试次数和间隔 */
+const TAB1_RETRY_TIMES = 3
+const TAB1_RETRY_DELAY_MS = 1000
+
 /** 后台接口成功返回 */
 function isRespOk(resp: any): boolean {
   return !!resp && (resp.code === 200 || resp.code === 0 || resp.success === true)
@@ -1723,14 +1727,47 @@ export class Tab5Controller {
     }
   }
 
+  /**
+   * 请求后台接口；接口异常（请求失败，或返回了 code 但不是成功）自动重试，最多 TAB1_RETRY_TIMES 次，每次隔 1 秒。
+   * 写操作（noFallback / noRetry）不重试，避免重复提交
+   */
   private async requestTab1Json(options: {
     pathnameAndSearch: string
     method: 'GET' | 'POST'
     body?: any
     /** 只在窗口 1 页面里请求，失败不改用 Cookie 重发（发钱类写操作用，避免重复提交） */
     noFallback?: boolean
+    /** 不重试（新增档次等写操作） */
+    noRetry?: boolean
+  }): Promise<any> {
+    if (options.noFallback || options.noRetry) return this.requestTab1JsonOnce(options)
+    const path = options.pathnameAndSearch.split('?')[0]
+    for (let attempt = 0; ; attempt++) {
+      let reason = ''
+      try {
+        const res = await this.requestTab1JsonOnce(options)
+        // 超级加倍列表等接口没有 code，有返回就算成功
+        const failed = !res || typeof res !== 'object' || (res.code !== undefined && !isRespOk(res))
+        if (!failed || attempt >= TAB1_RETRY_TIMES) return res
+        reason = String(res?.msg ?? res?.message ?? (res ? `code ${res.code}` : '后台没有返回'))
+      } catch (err: any) {
+        if (attempt >= TAB1_RETRY_TIMES) throw err
+        reason = err?.message || String(err)
+      }
+      this.pushLog(false, `[接口异常] ${path}：${reason}，1 秒后第 ${attempt + 1}/${TAB1_RETRY_TIMES} 次重试`)
+      await new Promise((r) => setTimeout(r, TAB1_RETRY_DELAY_MS))
+    }
+  }
+
+  private async requestTab1JsonOnce(options: {
+    pathnameAndSearch: string
+    method: 'GET' | 'POST'
+    body?: any
+    noFallback?: boolean
   }): Promise<any> {
     const allowedOrigin = this.siteProfile.allowedOrigin
+    const apiUrl = this.siteProfile.apiBase + options.pathnameAndSearch
+    const apiHeaders = this.siteProfile.apiHeaders
     const view = this.tab1ViewGetter()
     const wc = view && !view.webContents.isDestroyed() ? view.webContents : null
     const currentUrl = wc?.getURL() || ''
@@ -1745,7 +1782,7 @@ export class Tab5Controller {
             const timer = setTimeout(() => ctrl.abort(), 45000);
             try {
               // 用完整地址：页面中途跳走时跨域请求直接失败，不会拿到别的站点的数据
-              const resp = await fetch(${JSON.stringify(allowedOrigin + options.pathnameAndSearch)}, {
+              const resp = await fetch(${JSON.stringify(apiUrl)}, {
                 method: ${JSON.stringify(options.method)},
                 credentials: 'include',
                 signal: ctrl.signal,
@@ -1758,7 +1795,8 @@ export class Tab5Controller {
               : 'application/x-www-form-urlencoded'
           )},
                   'lang': 'zh-CN',
-                  'x-requested-with': 'XMLHttpRequest'
+                  'x-requested-with': 'XMLHttpRequest',
+                  ...${JSON.stringify(apiHeaders)}
                 },
                 body: ${options.method === 'POST' && options.body !== undefined
             ? JSON.stringify(JSON.stringify(options.body))
@@ -1799,7 +1837,7 @@ export class Tab5Controller {
     const controller = new AbortController()
     const timeout = setTimeout(() => controller.abort(), 45000)
     try {
-      const resp = await fetch(`${allowedOrigin}${options.pathnameAndSearch}`, {
+      const resp = await fetch(apiUrl, {
         method: options.method,
         signal: controller.signal,
         headers: {
@@ -1810,6 +1848,7 @@ export class Tab5Controller {
           cookie: cookieHeader,
           lang: 'zh-CN',
           'x-requested-with': 'XMLHttpRequest',
+          ...apiHeaders,
         },
         body:
           options.method === 'POST' && options.body !== undefined
@@ -1948,31 +1987,31 @@ export class Tab5Controller {
           start_time: startTs,
           end_time: endTs,
         }
-        let res = await executeTab2EncryptedRequest({
-          url: '/v2/user/getUserPatronControlLogList',
-          method: 'GET',
-          params: queryParams,
-          token,
-        })
-        for (
-          let retry = 1;
-          !res.ok && (res.status === 403 || res.status === 429 || res.status === 0) && retry <= 2;
-          retry++
-        ) {
-          await new Promise((r) => setTimeout(r, 400 * retry))
-          res = await executeTab2EncryptedRequest({
-            url: '/v2/user/getUserPatronControlLogList',
-            method: 'GET',
-            params: queryParams,
-            token,
-          })
-        }
-        if (!res.ok) {
-          throw new Error(res.error || `/v2/user/getUserPatronControlLogList 第 ${pageNumber} 页 HTTP ${res.status} 失败`)
-        }
-        const body = res.decryptedData
-        if (!body || (body.code !== 1 && body.code !== 200 && body.code !== 0)) {
-          throw new Error(body?.msg || '窗口 2 养客接口返回异常或 Token 已过期')
+        // 接口异常（请求失败或返回 code 不对）重试，最多 TAB1_RETRY_TIMES 次，每次隔 1 秒
+        let body: any = null
+        for (let attempt = 0; ; attempt++) {
+          let reason = ''
+          try {
+            const res = await executeTab2EncryptedRequest({
+              url: '/v2/user/getUserPatronControlLogList',
+              method: 'GET',
+              params: queryParams,
+              token,
+            })
+            if (!res.ok) {
+              reason = res.error || `/v2/user/getUserPatronControlLogList 第 ${pageNumber} 页 HTTP ${res.status} 失败`
+            } else if (!res.decryptedData || ![0, 1, 200].includes(res.decryptedData.code)) {
+              reason = res.decryptedData?.msg || '窗口 2 养客接口返回异常或 Token 已过期'
+            } else {
+              body = res.decryptedData
+              break
+            }
+          } catch (err: any) {
+            reason = err?.message || String(err)
+          }
+          if (attempt >= TAB1_RETRY_TIMES) throw new Error(reason)
+          this.pushLog(false, `[接口异常] 养客记录：${reason}，1 秒后第 ${attempt + 1}/${TAB1_RETRY_TIMES} 次重试`)
+          await new Promise((r) => setTimeout(r, TAB1_RETRY_DELAY_MS))
         }
         return {
           total: Number(body?.data?.total ?? 0),
@@ -3840,10 +3879,12 @@ export class Tab5Controller {
         pathnameAndSearch: `/superDoubleReward/list?searchType=1&searchValue=&pageNumber=${page}&pageSize=${pageSize}`,
         method: 'GET',
       })
-      if (!resp || resp.code !== 200) throw new Error(resp?.msg || '超级加倍档次接口请求失败，请确认窗口 1 已登录')
-      const list: any[] = Array.isArray(resp.data?.result) ? resp.data.result : []
+      // 106 新系统直接返回分页对象（没有 code / data 外层）
+      const data = resp && Array.isArray(resp.result) ? resp : resp?.code === 200 ? resp.data : null
+      if (!data) throw new Error(resp?.msg || '超级加倍档次接口请求失败，请确认窗口 1 已登录')
+      const list: any[] = Array.isArray(data.result) ? data.result : []
       rows.push(...list)
-      const totalPages = Number(resp.data?.totalPages ?? 1)
+      const totalPages = Number(data.totalPages ?? 1)
       if (list.length === 0 || page >= totalPages) break
     }
     this.db.superDoubleRules.replaceAll(rows)
@@ -3984,7 +4025,7 @@ export class Tab5Controller {
       status: 1,
     }
     try {
-      const resp = await this.requestTab1Json({ pathnameAndSearch: '/superDoubleReward/saveOrUpdate', method: 'POST', body })
+      const resp = await this.requestTab1Json({ pathnameAndSearch: '/superDoubleReward/saveOrUpdate', method: 'POST', body, noRetry: true })
       const ok = !!resp && (resp.code === 200 || resp.code === 0)
       const message = String(resp?.msg ?? resp?.message ?? (resp ? `code ${resp.code}` : '后台没有返回'))
       this.pushLog(ok, `新增超级加倍档次「${name}」${ok ? '成功' : `失败：${message}`}`)
