@@ -87,6 +87,9 @@ export class ViewManager {
     tab4: null,
     tab7: null,
   }
+  // 窗口 1 每个站点各一个页面：切站点只显示/隐藏，不重新加载（tabViews.tab1 指向当前站点那个）
+  private tab1SiteViews: Partial<Record<Tab1SiteId, WebContentsView>> = {}
+  private createTab1SiteView: ((siteId: Tab1SiteId) => WebContentsView) | null = null
   private findView: WebContentsView | null = null
   private lastSearchedQuery = ''
 
@@ -219,7 +222,7 @@ export class ViewManager {
       this.tab5Controllers = {
         '201': new Tab5Controller(
           notifyRenderer,
-          () => this.tabViews.tab1,
+          () => this.tab1SiteViews['201'] ?? this.tabViews.tab1,
           () => this.tab2Controller.resolveActiveToken(),
           {
             siteProfile: TAB1_SITE_PROFILES['201'],
@@ -229,7 +232,7 @@ export class ViewManager {
         ),
         '106': new Tab5Controller(
           notifyRenderer,
-          () => this.tabViews.tab1,
+          () => this.tab1SiteViews['106'] ?? this.tabViews.tab1,
           () => this.tab2Controller.resolveActiveToken(),
           {
             siteProfile: TAB1_SITE_PROFILES['106'],
@@ -313,6 +316,8 @@ export class ViewManager {
 
       this.win.contentView.addChildView(view)
       const wc = view.webContents
+      // 窗口 1 有两个站点页面，后台那个的事件不能影响当前显示的
+      const isCurrent = () => this.tabViews[tabId] === view
       this.applyAudioMuteToWebContents(wc)
       this.applyZoomToWebContents(wc, tabId)
 
@@ -327,7 +332,7 @@ export class ViewManager {
       wc.on('did-finish-load', async () => {
         this.applyAudioMuteToWebContents(wc)
         this.applyZoomToWebContents(wc, tabId)
-        if (this.activeTabId === tabId) {
+        if (this.activeTabId === tabId && isCurrent()) {
           this.syncNavState()
         }
         scheduleCookieSnapshot(ses)
@@ -338,29 +343,30 @@ export class ViewManager {
           this.handleCloudflareEmailAutofill(wc)
         }
 
-        if (onLoaded) onLoaded()
+        if (onLoaded && isCurrent()) onLoaded()
       })
 
       wc.on('did-start-loading', () => {
         this.applyAudioMuteToWebContents(wc)
-        if (this.activeTabId === tabId) this.syncNavState()
+        if (this.activeTabId === tabId && isCurrent()) this.syncNavState()
       })
       wc.on('did-stop-loading', () => {
-        if (this.activeTabId === tabId) this.syncNavState()
+        if (this.activeTabId === tabId && isCurrent()) this.syncNavState()
       })
       wc.on('did-navigate', () => {
         this.applyAudioMuteToWebContents(wc)
         this.applyZoomToWebContents(wc, tabId)
-        if (this.activeTabId === tabId) this.syncNavState()
+        if (this.activeTabId === tabId && isCurrent()) this.syncNavState()
         scheduleCookieSnapshot(ses)
         ses.flushStorageData()
       })
       wc.on('did-navigate-in-page', () => {
         this.applyAudioMuteToWebContents(wc)
-        if (this.activeTabId === tabId) this.syncNavState()
+        if (this.activeTabId === tabId && isCurrent()) this.syncNavState()
       })
 
       wc.on('page-title-updated', (_, title) => {
+        if (!isCurrent()) return
         if (title && title.trim()) {
           this.tabTitles[tabId] = title.trim()
         }
@@ -392,10 +398,14 @@ export class ViewManager {
     }
 
     if (!HIDDEN_TABS_SET.has('tab1')) {
-      const initialTab1Profile = getTab1SiteProfile(this.activeSiteId)
-      this.tabViews.tab1 = createRemoteTabView('tab1', initialTab1Profile.url, () => {
-        this.tab1Controller.onDidFinishLoad()
-      })
+      this.createTab1SiteView = (siteId) => {
+        const view = createRemoteTabView('tab1', getTab1SiteProfile(siteId).url, () => {
+          this.tab1Controller.onDidFinishLoad()
+        })
+        this.tab1SiteViews[siteId] = view
+        return view
+      }
+      this.tabViews.tab1 = this.createTab1SiteView(this.activeSiteId)
     }
 
     if (!HIDDEN_TABS_SET.has('tab2')) {
@@ -718,7 +728,7 @@ export class ViewManager {
 
   private applyAudioMuteToAll(): void {
     this.applyAudioMuteToWebContents(this.win.webContents)
-    this.applyAudioMuteToWebContents(this.tabViews.tab1?.webContents)
+    for (const v of Object.values(this.tab1SiteViews)) this.applyAudioMuteToWebContents(v?.webContents)
     this.applyAudioMuteToWebContents(this.tabViews.tab2?.webContents)
     this.applyAudioMuteToWebContents(this.tabViews.tab4?.webContents)
     this.applyAudioMuteToWebContents(this.tabViews.tab7?.webContents)
@@ -827,7 +837,7 @@ export class ViewManager {
     }
     const allWcs = [
       this.win.webContents,
-      this.tabViews.tab1?.webContents,
+      ...Object.values(this.tab1SiteViews).map((v) => v?.webContents),
       this.tabViews.tab2?.webContents,
       this.tabViews.tab4?.webContents,
       this.tabViews.tab7?.webContents,
@@ -1668,7 +1678,7 @@ export class ViewManager {
       if (!this.tab6BackendControllers[siteId]) {
         this.tab6BackendControllers[siteId] = new Tab5Controller(
           this.notifyRendererFn,
-          () => this.tabViews.tab1,
+          () => this.tab1SiteViews[siteId] ?? this.tabViews.tab1,
           () => this.tab2Controller.resolveActiveToken(),
           { siteProfile: TAB1_SITE_PROFILES[siteId], backendOnly: true }
         )
@@ -1795,12 +1805,36 @@ export class ViewManager {
     this.activeSiteId = nextSiteId
     writeConfig({ activeSiteId: nextSiteId })
 
-    if (changed || !this.tabViews.tab1?.webContents.getURL().startsWith(profile.allowedOrigin)) {
-      this.tabViews.tab1?.webContents.loadURL(profile.url).catch((err) => {
-        if (err && err.errno !== -3 && err.code !== 'ERR_ABORTED') {
-          console.error('[ViewManager] Failed to switch Tab1 URL:', profile.url, err.message)
+    // 每个站点一个页面：第一次切过去才创建，之后只切换显示，原页面不销毁
+    const existing = this.tab1SiteViews[nextSiteId]
+    if (existing) {
+      this.tabViews.tab1 = existing
+      if (!existing.webContents.getURL().startsWith(profile.allowedOrigin)) {
+        existing.webContents.loadURL(profile.url).catch((err) => {
+          if (err && err.errno !== -3 && err.code !== 'ERR_ABORTED') {
+            console.error('[ViewManager] Failed to switch Tab1 URL:', profile.url, err.message)
+          }
+        })
+      } else if (changed && !existing.webContents.isLoading()) {
+        // 后台那段时间没注入脚本，切回来补一次
+        void this.tab1Controller.onDidFinishLoad()
+      }
+    } else if (this.createTab1SiteView) {
+      this.tabViews.tab1 = this.createTab1SiteView(nextSiteId)
+      // 新页面加在最上层，搜索框要重新放回它上面
+      if (this.findView) this.win.contentView.addChildView(this.findView)
+    }
+    if (changed) {
+      for (const v of Object.values(this.tab1SiteViews)) {
+        if (v && v !== this.tabViews.tab1) {
+          v.setVisible(false)
+          v.setBounds({ x: 0, y: 0, width: 0, height: 0 })
         }
-      })
+      }
+      this.updateBounds()
+      if (this.activeTabId === 'tab1' && !this.win.isDestroyed()) {
+        this.win.setTitle(this.tabViews.tab1?.webContents.getTitle() || this.tabTitles.tab1)
+      }
     }
 
     this.tab1Controller.broadcastState()
@@ -1841,6 +1875,8 @@ export class ViewManager {
     localLlama.stop()
     this.appLock.destroy()
     this.tabViews.tab1 = null
+    this.tab1SiteViews = {}
+    this.createTab1SiteView = null
     this.tabViews.tab2 = null
     this.tabViews.tab4 = null
     this.tabViews.tab7 = null
