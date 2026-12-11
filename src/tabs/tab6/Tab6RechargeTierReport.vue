@@ -196,7 +196,7 @@ function heatStyle(p: number | null) {
   const idx = Math.min(HEAT.length - 1, Math.floor(p / 0.1))
   return { background: HEAT[idx], color: idx >= 4 ? '#ffffff' : '#0f172a' }
 }
-const pctText = (p: number | null) => (p === null ? '' : `${(p * 100).toFixed(1)}%`)
+const pctText = (p: number | null) => (p === null ? '' : `${(p * 100).toFixed(2)}%`)
 /** 留存折线：横轴日期，D+1 ~ D+15 各一条线，跟着上面的分类和占比 / 人数切换；还没到的天断开。
  *  隔天流失回流的 D+1 按定义都是 0，不画。线太多，默认只显示几条关键的，点图例可开；
  *  颜色只有 8 个，D+9 起用虚线区分 */
@@ -216,7 +216,7 @@ const retentionSeries = computed(() =>
   })).filter((_, k) => !(retentionTab.value === 'lostBack' && k === 0))
 )
 const fmtRetention = (v: number) => (showPct.value ? pctText(v) : `${formatNumberWithCommas(v)} 人`)
-const axisRetention = (v: number) => (showPct.value ? `${Number((v * 100).toFixed(1))}%` : formatNumberWithCommas(v))
+const axisRetention = (v: number) => (showPct.value ? `${Number((v * 100).toFixed(2))}%` : formatNumberWithCommas(v))
 function cellText(n: number | null, base: number) {
   if (n === null) return '-'
   return showPct.value ? pctText(ratio(n, base)) : formatNumberWithCommas(n)
@@ -438,7 +438,7 @@ function exportExcel() {
                 :style="heatStyle(ratio(n, row.base))"
                 :title="cellTitle(n, row.base, k)"
               >
-                {{ cellText(n, row.base) }}
+                {{ cellText(n, row.base) }}<small v-if="showPct && n !== null" class="ret-n">({{ formatNumberWithCommas(n) }})</small>
               </td>
             </tr>
           </tbody>
@@ -657,8 +657,14 @@ function exportExcel() {
   color: #475569;
 }
 
+.ret-table td.heat .ret-n {
+  margin-left: 2px;
+  font-size: 10px;
+  opacity: 0.75;
+}
 .ret-table td.heat {
   min-width: 64px;
+  white-space: nowrap;
 }
 
 .ret-table td.muted {
