@@ -26,6 +26,7 @@ const totalClaimed = computed(() =>
 const claimedRatio = computed(() =>
   totalClaimed.value !== null && totalRecharge.value && totalRecharge.value > 0 ? totalClaimed.value / totalRecharge.value : null
 )
+const CLAIMED_USERS_TITLE = '和领取金额同口径：领取时间在所选范围内的会员数（去重）；养客 = 这几天关闭养客的会员数'
 const CLAIMED_TITLE = '按领取时间算：领取时间在所选范围内的已领取金额，前几天发、这几天领的也算；养客 = 这几天关闭的养客实际使用金额'
 </script>
 
@@ -53,18 +54,19 @@ const CLAIMED_TITLE = '按领取时间算：领取时间在所选范围内的已
           <tr>
             <th>优惠类型</th>
             <th class="text-right">总记录数</th>
-            <th class="text-right">已领取数</th>
+            <th class="text-right" title="按发布日期算：所选范围内发的记录里已经领了的条数">已领取数</th>
             <th class="text-right">领取率</th>
             <th class="text-right">独立用户数</th>
             <th class="text-right" title="按发布日期算，含未领取">赠送总额</th>
             <th class="text-right" :title="CLAIMED_TITLE">领取金额</th>
+            <th class="text-right" :title="CLAIMED_USERS_TITLE">领取人数</th>
             <th class="text-right">人均金额</th>
             <th class="text-right">占总赠送比例</th>
           </tr>
         </thead>
         <tbody>
           <tr v-if="!rows || rows.length === 0">
-            <td colspan="9" class="empty-cell">暂无优惠明细数据</td>
+            <td colspan="10" class="empty-cell">暂无优惠明细数据</td>
           </tr>
           <tr v-for="rw in rows || []" :key="`${rw.taskType}-${rw.taskSonType}`">
             <td class="font-bold">{{ rw.label }}</td>
@@ -78,6 +80,7 @@ const CLAIMED_TITLE = '按领取时间算：领取时间在所选范围内的已
             <td class="text-right mono highlight-purple">
               {{ rw.claimedAmount === undefined ? '-' : formatNumberWithCommas(rw.claimedAmount) }}
             </td>
+            <td class="text-right mono">{{ rw.claimedUsers === undefined ? '-' : formatNumberWithCommas(rw.claimedUsers) }}</td>
             <td class="text-right mono">{{ formatNumberWithCommas(rw.avgPerUser) }}</td>
             <td class="text-right mono">{{ formatRatioValue(rw.share) }}</td>
           </tr>
