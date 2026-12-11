@@ -22,10 +22,12 @@ export const REWARD_TASK_COLUMNS: RewardTaskColumn[] = [
 
 /** 活动领取（taskType=6）里单独拆出来的子类型 taskSonType；列的键 = 600 + taskSonType（和 652 / 653 同规则） */
 export const TAB5_ACTIVITY_SON_TYPES: { sonType: number; label: string }[] = [
+  { sonType: 8, label: '打码' },
   { sonType: 11, label: '自定义活动' },
   { sonType: 12, label: '抢红包活动' },
   { sonType: 13, label: '签到活动' },
   { sonType: 15, label: '救援金活动' },
+  { sonType: 16, label: '幸运注单活动' },
   { sonType: 17, label: '分享转盘活动' },
 ]
 /** 任务中心-每日（taskType=10）里单独拆出来的子类型；列的键 = 1000 + taskSonType，列名用库里实际的任务名 */
