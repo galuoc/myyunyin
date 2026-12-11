@@ -135,7 +135,8 @@ export class RechargeTierAnalytics {
       const out: (number | null)[] = []
       for (let k = 1; k <= RETENTION_DAYS; k++) {
         const target = addDays(date, k)
-        if (target > today) out.push(null)
+        // 今天还没过完，充值不全，和以后的天一样不算
+        if (target >= today) out.push(null)
         else if (skipD1 && k === 1) out.push(0)
         else out.push(list.filter((uid) => has(target, uid)).length)
       }
@@ -151,9 +152,9 @@ export class RechargeTierAnalytics {
       const fresh = payers.filter((uid) => !prev?.has(uid))
       retention.newId.push({ date: d, base: fresh.length, days: follow(d, fresh) })
 
-      // 次日没充值 = 隔天流失；次日还没到就没有流失可言
+      // 次日没充值 = 隔天流失；次日还没过完就没有流失可言
       const next = addDays(d, 1)
-      const lost = next > today ? [] : payers.filter((uid) => !has(next, uid))
+      const lost = next >= today ? [] : payers.filter((uid) => !has(next, uid))
       retention.lostBack.push({ date: d, base: lost.length, days: follow(d, lost, true) })
 
       const first = [...(firstByDay.get(d) ?? [])]
@@ -227,5 +228,102 @@ export class RechargeTierAnalytics {
       retention,
       today,
     }
+  }
+  /**
+   * 留存表点格子看会员：某天（date）某种基准的会员，D+k 那天有没有再充值，以及各自的充值情况
+   * 基准口径和 getRechargeTierReport 一致；k = 0 只看基准（点的是基准人数）
+   */
+  public getRetentionUsers(kind: RetentionKind, date: string, k: number) {
+    const today = utc7Today()
+    const dayK = Math.max(0, Math.min(RETENTION_DAYS, Math.floor(k) || 0))
+    // 会员 → 某天的成功充值（金额、笔数），口径同报表：测试号不算、没有会员 ID 的不算
+    const dayStmt = this.db.prepare(
+      `SELECT r.user_id AS uid, SUM(r.actual_money) AS amt, COUNT(*) AS cnt
+       FROM recharges r LEFT JOIN users u ON u.user_id = r.user_id
+       WHERE r.is_success = 1 AND r.event_date = ? AND r.user_id <> '' AND COALESCE(u.is_test, 0) = 0
+       GROUP BY r.user_id`
+    )
+    const payOn = (d: string) =>
+      new Map<string, { amt: number; cnt: number }>(
+        (dayStmt.all(d) as any[]).map((r) => [String(r.uid), { amt: Number(r.amt) || 0, cnt: Number(r.cnt) || 0 }])
+      )
+
+    const onDay = payOn(date)
+    let base: string[]
+    if (kind === 'firstDeposit') {
+      base = (
+        this.db
+          .prepare(
+            `SELECT user_id FROM users WHERE is_test = 0 AND first_recharge_time <> '' AND substr(first_recharge_time, 1, 10) = ?`
+          )
+          .all(date) as any[]
+      ).map((r) => String(r.user_id))
+    } else if (kind === 'newId') {
+      const prev = payOn(addDays(date, -1))
+      base = [...onDay.keys()].filter((uid) => !prev.has(uid))
+    } else if (kind === 'lostBack') {
+      const next = addDays(date, 1)
+      const nextPay = next >= today ? null : payOn(next)
+      base = nextPay ? [...onDay.keys()].filter((uid) => !nextPay.has(uid)) : []
+    } else {
+      base = [...onDay.keys()]
+    }
+
+    const target = dayK > 0 ? addDays(date, dayK) : ''
+    const targetArrived = !!target && target < today
+    const onTarget = targetArrived ? payOn(target) : new Map<string, { amt: number; cnt: number }>()
+
+    // D+1 ~ D+15（已过完的天）里有几天再充值、合计多少
+    const followEnd = addDays(date, RETENTION_DAYS)
+    const lastDay = followEnd < today ? followEnd : addDays(today, -1)
+    const followByUser = new Map<string, { days: number; amt: number }>()
+    if (lastDay > date) {
+      for (const r of this.db
+        .prepare(
+          `SELECT user_id AS uid, COUNT(DISTINCT event_date) AS days, SUM(actual_money) AS amt FROM recharges
+           WHERE is_success = 1 AND event_date > ? AND event_date <= ? AND user_id <> ''
+           GROUP BY user_id`
+        )
+        .all(date, lastDay) as any[]) {
+        followByUser.set(String(r.uid), { days: Number(r.days) || 0, amt: Number(r.amt) || 0 })
+      }
+    }
+
+    const infoStmt = this.db.prepare(
+      `SELECT user_id, account, register_source, register_channel, register_time, first_recharge_time, first_recharge_amount,
+              vip_level, total_recharge, total_withdraw, recharge_count, withdraw_count, balance, last_login_time
+       FROM users WHERE user_id = ?`
+    )
+    const users = base.map((uid) => {
+      const u: any = infoStmt.get(uid) ?? {}
+      const d0 = onDay.get(uid)
+      const dk = onTarget.get(uid)
+      const f = followByUser.get(uid)
+      return {
+        userId: uid,
+        account: String(u.account ?? ''),
+        registerSource: String(u.register_source ?? ''),
+        registerChannel: String(u.register_channel ?? ''),
+        registerTime: String(u.register_time ?? ''),
+        firstRechargeTime: String(u.first_recharge_time ?? ''),
+        firstRechargeAmount: Number(u.first_recharge_amount) || 0,
+        vipLevel: String(u.vip_level ?? ''),
+        baseAmount: d0?.amt ?? 0,
+        baseCount: d0?.cnt ?? 0,
+        retained: !!dk,
+        targetAmount: dk?.amt ?? 0,
+        targetCount: dk?.cnt ?? 0,
+        followDays: f?.days ?? 0,
+        followAmount: f?.amt ?? 0,
+        totalRecharge: Number(u.total_recharge) || 0,
+        totalWithdraw: Number(u.total_withdraw) || 0,
+        rechargeCount: Number(u.recharge_count) || 0,
+        withdrawCount: Number(u.withdraw_count) || 0,
+        balance: Number(u.balance) || 0,
+        lastLoginTime: String(u.last_login_time ?? ''),
+      }
+    })
+    users.sort((a, b) => Number(b.retained) - Number(a.retained) || b.targetAmount - a.targetAmount || b.baseAmount - a.baseAmount)
+    return { kind, date, k: dayK, target, targetArrived, followLastDay: lastDay > date ? lastDay : '', users }
   }
 }

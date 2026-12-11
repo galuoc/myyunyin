@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { formatNumberWithCommas } from '../tab3/utils/formatters'
 import { buildWorksheetXml, getExcelColName, triggerMultiSheetXlsxDownload, type ExcelCellItem } from '../tab3/utils/excelExport'
 import GiftLineChart from './giftCharts/GiftLineChart.vue'
+import Tab6RetentionUsersDialog from './Tab6RetentionUsersDialog.vue'
 import { SERIES_COLORS } from './giftCharts/chartUtils'
 
 /**
@@ -149,6 +150,22 @@ const RETENTION_TABS: { id: RetentionKind; label: string; baseLabel: string; des
   },
 ]
 const retentionTab = ref<RetentionKind>('base')
+// 留存的折线图 / 表格全屏查看（铺满窗口，Esc 退出）
+const retFullscreen = ref<'chart' | 'table' | null>(null)
+const winHeight = ref(window.innerHeight)
+const retChartHeight = computed(() => (retFullscreen.value === 'chart' ? Math.max(300, winHeight.value - 170) : 300))
+const onWinResize = () => (winHeight.value = window.innerHeight)
+const onRetKeydown = (e: KeyboardEvent) => {
+  if (e.key === 'Escape' && retFullscreen.value) retFullscreen.value = null
+}
+onMounted(() => {
+  window.addEventListener('resize', onWinResize)
+  window.addEventListener('keydown', onRetKeydown)
+})
+onUnmounted(() => {
+  window.removeEventListener('resize', onWinResize)
+  window.removeEventListener('keydown', onRetKeydown)
+})
 const retentionMeta = computed(() => RETENTION_TABS.find((t) => t.id === retentionTab.value) ?? RETENTION_TABS[0])
 const retentionRows = computed(() => report.value?.retention?.[retentionTab.value] ?? [])
 const showPct = ref(true)
@@ -205,8 +222,15 @@ function cellText(n: number | null, base: number) {
   return showPct.value ? pctText(ratio(n, base)) : formatNumberWithCommas(n)
 }
 function cellTitle(n: number | null, base: number, k: number) {
-  if (n === null) return `D+${k + 1} 还没到`
-  return `D+${k + 1}：${formatNumberWithCommas(n)} / ${formatNumberWithCommas(base)} 人（${pctText(ratio(n, base))}）`
+  if (n === null) return `D+${k + 1} 还没过完`
+  return `D+${k + 1}：${formatNumberWithCommas(n)} / ${formatNumberWithCommas(base)} 人（${pctText(ratio(n, base))}），点击看会员`
+}
+
+// 点格子看会员：k = 0 是基准人数，k ≥ 1 是 D+k
+const retUsersDialog = ref<{ date: string; k: number } | null>(null)
+function openRetUsers(date: string, k: number, n: number | null, base: number) {
+  if (base <= 0 || (k > 0 && n === null)) return
+  retUsersDialog.value = { date, k }
 }
 
 // ===== 导出 =====
@@ -357,8 +381,13 @@ function exportExcel() {
         </button>
       </div>
       <div class="ret-desc">{{ retentionMeta.desc }}</div>
-      <div v-if="retentionRows.length > 0" class="chart-block">
-        <div class="chart-title">{{ retentionMeta.label.slice(2).trim() }} · D+1 ~ D+{{ retDays }} 每日{{ showPct ? '留存率' : '再充值人数' }}</div>
+      <div v-if="retentionRows.length > 0" class="chart-block" :class="{ 'ret-fs': retFullscreen === 'chart' }">
+        <div class="chart-title ret-fs-head">
+          <span>{{ retentionMeta.label.slice(2).trim() }} · D+1 ~ D+{{ retDays }} 每日{{ showPct ? '留存率' : '再充值人数' }}</span>
+          <button class="fs-btn" @click="retFullscreen = retFullscreen === 'chart' ? null : 'chart'">
+            {{ retFullscreen === 'chart' ? '✕ 退出全屏（Esc）' : '⛶ 全屏' }}
+          </button>
+        </div>
         <div class="chart-sub">横轴是基准日期，每条线是这批人第 N 天的{{ showPct ? '再充值占比' : '再充值人数' }}；还没到的天不画<template v-if="retentionTab === 'lostBack'">；D+1 按定义都是 0，不画</template>。</div>
         <GiftLineChart
           :categories="retentionCategories"
@@ -367,8 +396,15 @@ function exportExcel() {
           :initial-hidden="retHiddenNames"
           :format="fmtRetention"
           :axis-format="axisRetention"
-          :height="300"
+          :height="retChartHeight"
         />
+      </div>
+      <div class="ret-table-box" :class="{ 'ret-fs': retFullscreen === 'table' }">
+      <div class="ret-fs-head ret-table-head">
+        <span v-if="retFullscreen === 'table'" class="chart-title">{{ retentionMeta.label.slice(2).trim() }} · D+1 ~ D+{{ retDays }} {{ showPct ? '留存率' : '再充值人数' }}</span>
+        <button class="fs-btn" @click="retFullscreen = retFullscreen === 'table' ? null : 'table'">
+          {{ retFullscreen === 'table' ? '✕ 退出全屏（Esc）' : '⛶ 全屏查看表格' }}
+        </button>
       </div>
       <div class="table-wrap">
         <table class="data-table ret-table">
@@ -385,12 +421,20 @@ function exportExcel() {
             </tr>
             <tr v-for="row in retentionRows" :key="row.date">
               <td class="mono">{{ row.date }}</td>
-              <td class="text-right mono font-bold">{{ formatNumberWithCommas(row.base) }}</td>
+              <td
+                class="text-right mono font-bold"
+                :class="{ clickable: row.base > 0 }"
+                :title="row.base > 0 ? '点击看这批会员' : ''"
+                @click="openRetUsers(row.date, 0, row.base, row.base)"
+              >
+                {{ formatNumberWithCommas(row.base) }}
+              </td>
               <td
                 v-for="(n, k) in row.days"
                 :key="k"
                 class="text-center mono heat"
-                :class="{ muted: n === null }"
+                :class="{ muted: n === null, clickable: n !== null && row.base > 0 }"
+                @click="openRetUsers(row.date, k + 1, n, row.base)"
                 :style="heatStyle(ratio(n, row.base))"
                 :title="cellTitle(n, row.base, k)"
               >
@@ -407,16 +451,76 @@ function exportExcel() {
           </tfoot>
         </table>
       </div>
+      </div>
       <div class="panel-note">
-        「-」= 那天还没到。加权平均 = 各天再充值人数合计 ÷ 各天基准人数合计（只算已经到了的日期）。充值按到账日期，测试号不算。
+        「-」= 那天还没过完（今天也算没过完）。加权平均 = 各天再充值人数合计 ÷ 各天基准人数合计（只算已经过完的日期）。充值按到账日期，测试号不算。点基准人数或 D+N 格子能看这批会员和充值情况。
       </div>
     </div>
+    <Tab6RetentionUsersDialog
+      v-if="retUsersDialog"
+      :key="`${retentionTab}-${retUsersDialog.date}-${retUsersDialog.k}`"
+      :kind="retentionTab"
+      :kind-label="retentionMeta.label.slice(2).trim()"
+      :base-label="retentionMeta.baseLabel"
+      :date="retUsersDialog.date"
+      :k="retUsersDialog.k"
+      @close="retUsersDialog = null"
+    />
   </div>
 </template>
 
 <style scoped src="../tab5/styles/tab5Shared.css"></style>
 
 <style scoped>
+.ret-fs-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.ret-table-head {
+  justify-content: flex-end;
+  padding: 6px 12px;
+}
+.ret-fs .ret-table-head {
+  justify-content: space-between;
+  padding: 0 0 10px;
+}
+.ret-table td.clickable {
+  cursor: pointer;
+}
+.ret-table td.clickable:hover {
+  outline: 2px solid #2563eb;
+  outline-offset: -2px;
+}
+.fs-btn {
+  padding: 3px 10px;
+  border-radius: 6px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #334155;
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.fs-btn:hover {
+  background: #f1f5f9;
+}
+/* 全屏：铺满窗口，浅色背景 */
+.ret-fs {
+  position: fixed;
+  inset: 0;
+  z-index: 3000;
+  background: #ffffff;
+  padding: 16px 20px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+}
+.ret-fs .table-wrap {
+  flex: 1;
+  max-height: none;
+}
 .tier-wrap {
   display: flex;
   flex-direction: column;

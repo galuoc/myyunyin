@@ -33,6 +33,7 @@ import { parseXlsxAllSheets } from '../tab2/ppBetLimitHelper'
 import { normalizeSource } from './db/repositories/recallDistributionRepository'
 import type { WithdrawFlowGame, WithdrawFlowStart } from './db/repositories/withdrawFlowRepository'
 import type { BetRatioSourceRow } from './db/analytics/betRatioAnalytics'
+import type { RetentionKind } from './db/analytics/rechargeTierAnalytics'
 import type { Tab5AiContext } from './aiAnalyst'
 
 export interface Tab5SyncLogItem {
@@ -4411,7 +4412,7 @@ export class Tab5Controller {
   }
 
   public async queryAnalytics(input: {
-    menu: 'overview' | 'daily' | 'sameTime' | 'channels' | 'rewards' | 'users' | 'orders' | 'compare' | 'recall' | 'abuse' | 'rechargeTier' | 'sourceMembers' | 'depositSeq' | 'betRatio' | 'sql' | 'ai' | 'local' | 'telegram'
+    menu: 'overview' | 'daily' | 'sameTime' | 'channels' | 'rewards' | 'users' | 'orders' | 'compare' | 'recall' | 'abuse' | 'rechargeTier' | 'retentionUsers' | 'sourceMembers' | 'depositSeq' | 'betRatio' | 'sql' | 'ai' | 'local' | 'telegram'
     startDate?: string
     endDate?: string
     sortBy?: 'recharge' | 'withdraw' | 'net' | 'reward'
@@ -4451,6 +4452,16 @@ export class Tab5Controller {
       case 'rechargeTier':
         data = this.db.rechargeTier.getRechargeTierReport(startDate, endDate)
         break
+      // 留存表点格子：那天那批基准会员 + D+k 有没有再充值
+      case 'retentionUsers': {
+        const kind = String(input.filters?.kind || 'base')
+        data = this.db.rechargeTier.getRetentionUsers(
+          (['base', 'newId', 'lostBack', 'firstDeposit'].includes(kind) ? kind : 'base') as RetentionKind,
+          startDate,
+          Number(input.filters?.k) || 0
+        )
+        break
+      }
       case 'channels':
         data = this.db.channels.getChannelAnalysis(startDate, endDate, getUtc7DateString(0))
         break
