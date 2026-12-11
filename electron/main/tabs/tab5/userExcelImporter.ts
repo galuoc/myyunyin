@@ -130,6 +130,17 @@ function parseSharedStrings(xml: string): string[] {
   return list
 }
 
+/**
+ * 会员 ID 在 Excel 里常是数字单元格，文件里存成 6.2106378E7 / 62106378.0 这样的写法，
+ * 原样当 ID 会和同步来的 62106378 变成两个会员；能还原成整数的就还原，其余原样返回
+ */
+export function normalizeNumericId(raw: string): string {
+  const s = raw.trim()
+  if (!/^\d+(\.\d+)?(e\+?\d+)?$/i.test(s) || /^\d+$/.test(s)) return s
+  const n = Number(s)
+  return Number.isSafeInteger(n) ? String(n) : s
+}
+
 function parseSingleRowCells(rowBody: string, sharedStrings: string[]): string[] {
   const rowCells: string[] = []
   let nextFallbackCol = 0
@@ -249,7 +260,7 @@ export async function streamParseUserReportExcel(
     const getCell = (idx: number) => (idx >= 0 && idx < cells.length ? (cells[idx] || '').trim() : '')
     // 测试层级会员也导入，标记 is_test = 1，统计时排除
     const isTest = getCell(colMap.userTier).includes('测试') ? 1 : 0
-    const userId = getCell(colMap.userId)
+    const userId = normalizeNumericId(getCell(colMap.userId))
     const account = getCell(colMap.account)
     if (!userId && !account) return
 

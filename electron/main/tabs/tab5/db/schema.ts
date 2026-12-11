@@ -339,6 +339,34 @@ function createTablesAndMigrate(db: DatabaseSync): void {
   try {
     db.exec(`ALTER TABLE users ADD COLUMN is_test INTEGER NOT NULL DEFAULT 0;`)
   } catch {}
+  // 以前导入会员报表时，Excel 数字单元格里的会员 ID 存成了 6.2106378E7 这种写法，和同步来的 62106378 成了两个会员：
+  // 已有正常 ID 的，把测试层级标记和空着的渠道补过去，再删掉这一行；没有的，把 ID 改回整数
+  try {
+    const bad = `user_id GLOB '[0-9]*' AND user_id NOT GLOB '*[^0-9.Ee+]*' AND user_id GLOB '*[.Ee]*'
+      AND CAST(user_id AS REAL) = CAST(CAST(user_id AS REAL) AS INTEGER)`
+    const fixedId = `CAST(CAST(user_id AS REAL) AS INTEGER)`
+    const hasBad = db.prepare(`SELECT 1 FROM users WHERE ${bad} LIMIT 1`).get()
+    if (hasBad) {
+      db.exec('BEGIN')
+      try {
+        db.exec(`
+          UPDATE users AS g SET
+            is_test = MAX(g.is_test, b.is_test),
+            channel_source = CASE WHEN g.channel_source = '' THEN b.channel_source ELSE g.channel_source END,
+            register_channel = CASE WHEN g.register_channel = '' THEN b.register_channel ELSE g.register_channel END
+          FROM (SELECT ${fixedId} AS gid, is_test, channel_source, register_channel FROM users WHERE ${bad}) AS b
+          WHERE g.user_id = CAST(b.gid AS TEXT);
+          DELETE FROM users WHERE ${bad}
+            AND EXISTS (SELECT 1 FROM users g WHERE g.user_id = CAST(${fixedId.replace(/user_id/g, 'users.user_id')} AS TEXT));
+          UPDATE users SET user_id = CAST(${fixedId} AS TEXT) WHERE ${bad};
+        `)
+        db.exec('COMMIT')
+      } catch (e) {
+        db.exec('ROLLBACK')
+        throw e
+      }
+    }
+  } catch {}
 }
 
 /**

@@ -2014,7 +2014,8 @@ export class Tab5Controller {
             tripartiteId: null,
             orderIndex: '',
             rechargeOrderMoney: '',
-            testTierFilter: '2',
+            // 0 = 全部会员（含测试层级）
+            testTierFilter: '0',
             pageNumber,
             pageSize,
           },
@@ -2033,7 +2034,7 @@ export class Tab5Controller {
           rangeStartText(startDate)
         )}&endTime=${encodeURIComponent(
           rangeEndText(endDate)
-        )}&timeSearchType=${orderTimeSearchType}&tripartiteId=&financeAuditWithdrawType=&withdrawOrderMoney=&testTierFilter=2&pageNumber=${pageNumber}&pageSize=${pageSize}&_=${Date.now()}`
+        )}&timeSearchType=${orderTimeSearchType}&tripartiteId=&financeAuditWithdrawType=&withdrawOrderMoney=&testTierFilter=0&pageNumber=${pageNumber}&pageSize=${pageSize}&_=${Date.now()}`
         const resp = await this.requestTab1Json({
           pathnameAndSearch: qs,
           method: 'GET',
@@ -2107,7 +2108,7 @@ export class Tab5Controller {
         taskTypeParam
       )}&currency=&taskSonType=${taskSonType}&isGet=${encodeURIComponent(
         isGetParam
-      )}&timeType=${rewardTimeType}&testTierFilter=2${
+      )}&timeType=${rewardTimeType}&testTierFilter=0${
         // 默认按记录 id 倒序；按领取时间倒序时新领取的记录（无论哪天创建）总在最前面，用于增量；'asc' 正序用于超过 offset 上限时从另一头补拉
         sortByGetTimeDesc
           ? `&sortField=getTime&sortDirection=${sortByGetTimeDesc === 'asc' ? 'asc' : 'desc'}`
@@ -3644,7 +3645,7 @@ export class Tab5Controller {
               tripartiteId: null,
               orderIndex: '',
               rechargeOrderMoney: '',
-              testTierFilter: '2',
+              testTierFilter: '0',
               pageNumber: 1,
               pageSize: 10,
             }
@@ -3669,11 +3670,11 @@ export class Tab5Controller {
             if (item.orderNo) {
               qs = `/withdraw/list?offset=0&limit=10&withdrawOrderNumber=${encodeURIComponent(
                 item.orderNo
-              )}&orderStatus=&startTime=&endTime=&timeSearchType=2&tripartiteId=&financeAuditWithdrawType=&withdrawOrderMoney=&testTierFilter=2&pageNumber=1&pageSize=10&_=${Date.now()}`
+              )}&orderStatus=&startTime=&endTime=&timeSearchType=2&tripartiteId=&financeAuditWithdrawType=&withdrawOrderMoney=&testTierFilter=0&pageNumber=1&pageSize=10&_=${Date.now()}`
             } else if (item.userAccount) {
               qs = `/withdraw/list?offset=0&limit=10&userAccount=${encodeURIComponent(
                 item.userAccount
-              )}&orderStatus=&startTime=&endTime=&timeSearchType=2&tripartiteId=&financeAuditWithdrawType=&withdrawOrderMoney=&testTierFilter=2&pageNumber=1&pageSize=10&_=${Date.now()}`
+              )}&orderStatus=&startTime=&endTime=&timeSearchType=2&tripartiteId=&financeAuditWithdrawType=&withdrawOrderMoney=&testTierFilter=0&pageNumber=1&pageSize=10&_=${Date.now()}`
             } else {
               this.db.orders.touchUpdatedAt(source, item.orderKey)
               continue
