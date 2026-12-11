@@ -1,5 +1,8 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
+import { ElConfigProvider, ElDatePicker } from 'element-plus'
+import zhCn from 'element-plus/es/locale/lang/zh-cn.mjs'
+import 'element-plus/es/components/date-picker/style/css'
 import type {
   Tab5AnalyticsMenu,
   Tab5SyncSource,
@@ -37,7 +40,21 @@ const MENU_ITEMS: { id: Tab5AnalyticsMenu; icon: string; label: string; desc: st
 const activeMenu = ref<Tab5AnalyticsMenu>('overview')
 const startDate = ref(getUtc7DateByOffset(-30))
 const endDate = ref(getUtc7DateByOffset(0))
-const activeQuickRange = ref<'today' | '7d' | '30d' | '90d' | 'custom'>('30d')
+const activeQuickRange = ref<'today' | 'yesterday' | '7d' | '30d' | '90d' | 'custom'>('30d')
+// element-plus 范围选择器绑定 [开始, 结束]（YYYY-MM-DD）
+const dateRange = computed({
+  get: (): [string, string] => [startDate.value, endDate.value],
+  set: (v: [string, string] | null) => {
+    if (!v || v.length !== 2) return
+    startDate.value = v[0]
+    endDate.value = v[1]
+  },
+})
+function onDateRangeChange() {
+  activeQuickRange.value = 'custom'
+  rawPage.value = 1
+  void loadAnalytics()
+}
 
 const warehouseState = ref<Tab5WarehouseState>({
   isAutoSyncEnabled: false,
@@ -121,10 +138,11 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
 }
 
-function applyQuickRange(range: 'today' | '7d' | '30d' | '90d') {
+function applyQuickRange(range: 'today' | 'yesterday' | '7d' | '30d' | '90d') {
   activeQuickRange.value = range
-  endDate.value = getUtc7DateByOffset(0)
+  endDate.value = getUtc7DateByOffset(range === 'yesterday' ? -1 : 0)
   if (range === 'today') startDate.value = getUtc7DateByOffset(0)
+  else if (range === 'yesterday') startDate.value = getUtc7DateByOffset(-1)
   else if (range === '7d') startDate.value = getUtc7DateByOffset(-6)
   else if (range === '30d') startDate.value = getUtc7DateByOffset(-29)
   else startDate.value = getUtc7DateByOffset(-89)
@@ -485,6 +503,13 @@ onUnmounted(() => {
             </button>
             <button
               class="range-btn"
+              :class="{ active: activeQuickRange === 'yesterday' }"
+              @click="applyQuickRange('yesterday')"
+            >
+              昨天
+            </button>
+            <button
+              class="range-btn"
               :class="{ active: activeQuickRange === '7d' }"
               @click="applyQuickRange('7d')"
             >
@@ -505,19 +530,22 @@ onUnmounted(() => {
               近3个月
             </button>
           </div>
-          <input
-            v-model="startDate"
-            type="date"
-            class="date-input"
-            @change="activeQuickRange = 'custom'; loadAnalytics()"
-          />
-          <span class="date-sep">~</span>
-          <input
-            v-model="endDate"
-            type="date"
-            class="date-input"
-            @change="activeQuickRange = 'custom'; loadAnalytics()"
-          />
+          <el-config-provider :locale="zhCn">
+            <el-date-picker
+              v-model="dateRange"
+              type="daterange"
+              value-format="YYYY-MM-DD"
+              format="YYYY-MM-DD"
+              range-separator="~"
+              start-placeholder="开始日期"
+              end-placeholder="结束日期"
+              :clearable="false"
+              :editable="false"
+              size="small"
+              class="tab5-date-range"
+              @change="onDateRangeChange"
+            />
+          </el-config-provider>
           <button
             class="btn-refresh"
             :class="{ 'has-new': hasPendingNewData }"

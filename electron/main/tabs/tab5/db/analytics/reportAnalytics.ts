@@ -5,8 +5,8 @@ import type { FirstDepositPatronSnapshotRepository } from '../repositories/first
 /**
  * 四表汇总报表与首充养客分析（依赖日运营报表）
  */
-/** 活动领取（taskType=6）里单独成列的子类型 taskSonType：52 超级加倍、53 天降宝箱，以及打码 / 自定义 / 抢红包 / 签到 / 救援金 / 幸运注单 / 分享转盘 */
-export const ACTIVITY_SPLIT_SON_TYPES = [8, 11, 12, 13, 15, 16, 17, 52, 53]
+/** 活动领取（taskType=6）里单独成列的子类型 taskSonType：52 超级加倍、53 天降宝箱，以及打码 / 自定义 / 抢红包 / 签到 / 救援金 / 幸运注单 / 分享转盘 / 回归彩金 */
+export const ACTIVITY_SPLIT_SON_TYPES = [8, 11, 12, 13, 15, 16, 17, 52, 53, 55]
 /** 任务中心-每日（taskType=10）里单独成列的子类型 taskSonType */
 export const DAILY_TASK_SPLIT_SON_TYPES = [29, 31, 36]
 /** 数据分类的列键：拆出来的子类型 = taskType × 100 + taskSonType（如 6-11 → 611、10-29 → 1029），其余 = taskType */

@@ -319,7 +319,7 @@ function createTablesAndMigrate(db: DatabaseSync): void {
       `UPDATE rewards SET task_son_type = 11 WHERE task_type = 6 AND task_son_type = 0 AND task_name LIKE '%自定义活动%';`
     )
   } catch {}
-  // 打码 / 抢红包 / 签到 / 救援金 / 幸运注单 / 分享转盘、每日累计充值 / 有效投注 / 亏损：后台只给中文小类名，以前没认出、存成了 x-0，按名字补上小类
+  // 打码 / 抢红包 / 签到 / 救援金 / 幸运注单 / 分享转盘 / 回归彩金、每日累计充值 / 有效投注 / 亏损：后台只给中文小类名，以前没认出、存成了 x-0，按名字补上小类
   try {
     const fixes: [number, string, number][] = [
       [6, '活动领取 / 打码 /%', 8],
@@ -328,6 +328,7 @@ function createTablesAndMigrate(db: DatabaseSync): void {
       [6, '活动领取 / 救援金活动%', 15],
       [6, '活动领取 / 幸运注单活动%', 16],
       [6, '活动领取 / 分享转盘活动%', 17],
+      [6, '活动领取 / 回归彩金%', 55],
       [10, '任务中心-每日 / 任务中心-每日累计充值%', 29],
       [10, '任务中心-每日 / 任务中心-每日累计有效投注%', 31],
       [10, '任务中心-每日 / 任务中心-每日累计亏损%', 36],

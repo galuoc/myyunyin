@@ -52,7 +52,7 @@ const channelStats = computed(() => props.warehouseState.channelStats)
 const showSyncDrawer = ref(false)
 
 // unclaimed：优惠明细所选时间段内本地未领取的记录，按会员 ID 一个一个查，刷新领取状态
-// sonTypes：按创建日期逐天同步小类（活动领取 6-8 / 11 / 12 / 13 / 15 / 16 / 17，每日任务 10-29 / 31 / 36）
+// sonTypes：按创建日期逐天同步小类（活动领取 6-8 / 11 / 12 / 13 / 15 / 16 / 17 / 55，每日任务 10-29 / 31 / 36）
 // sonTypesMissing：补缺小类，不用选日期，只同步本地还有小类没写上的那些创建日期
 const dateModalMode = ref<'check' | 'resync' | 'unclaimed' | 'sonTypes' | 'sonTypesMissing' | ''>('')
 /** 小类同步 / 补缺小类要同步哪几组：活动领取小类已经同步好了，默认只勾每日任务 */
@@ -519,7 +519,7 @@ const rebateSummary = computed(() => {
                         v-if="s.source === 'rewards' && !(warehouseState.isSyncing && warehouseState.resyncingSource === s.source)"
                         class="btn-mini btn-resync"
                         :disabled="Boolean(checkingSource) || warehouseState.isSyncing"
-                        title="按创建日期逐天同步小类：活动领取 6-8 / 6-11 / 6-12 / 6-13 / 6-15 / 6-16 / 6-17，每日任务 10-29 / 10-31 / 10-36（报表二拆分用）"
+                        title="按创建日期逐天同步小类：活动领取 6-8 / 6-11 / 6-12 / 6-13 / 6-15 / 6-16 / 6-17 / 6-55，每日任务 10-29 / 10-31 / 10-36（报表二拆分用）"
                         @click="openDateModal('sonTypes', s.source, '活动领取小类')"
                       >
                         ↻ 小类同步
@@ -707,7 +707,7 @@ const rebateSummary = computed(() => {
       </div>
       <div class="modal-body">
         <div v-if="isSonMode" class="son-group-row">
-          <label><input v-model="sonGroupActivity" type="checkbox" /> 活动领取小类（6-8 / 6-11 / 6-12 / 6-13 / 6-15 / 6-16 / 6-17）</label>
+          <label><input v-model="sonGroupActivity" type="checkbox" /> 活动领取小类（6-8 / 6-11 / 6-12 / 6-13 / 6-15 / 6-16 / 6-17 / 6-55）</label>
           <label><input v-model="sonGroupDaily" type="checkbox" /> 每日任务小类（10-29 / 10-31 / 10-36）</label>
         </div>
         <div v-if="dateModalMode !== 'sonTypesMissing'" class="modal-quick-row">

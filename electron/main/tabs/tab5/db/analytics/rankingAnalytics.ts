@@ -18,6 +18,7 @@ const ACTIVITY_SON_LABELS: Record<number, string> = {
   17: '分享转盘活动',
   52: '超级加倍',
   53: '天降宝箱',
+  55: '回归彩金',
 }
 
 /**

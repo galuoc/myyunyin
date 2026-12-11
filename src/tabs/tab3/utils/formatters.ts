@@ -29,6 +29,7 @@ export const TAB5_ACTIVITY_SON_TYPES: { sonType: number; label: string }[] = [
   { sonType: 15, label: '救援金活动' },
   { sonType: 16, label: '幸运注单活动' },
   { sonType: 17, label: '分享转盘活动' },
+  { sonType: 55, label: '回归彩金' },
 ]
 /** 任务中心-每日（taskType=10）里单独拆出来的子类型；列的键 = 1000 + taskSonType，列名用库里实际的任务名 */
 export const TAB5_DAILY_TASK_SON_TYPES = [29, 31, 36]

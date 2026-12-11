@@ -1,5 +1,8 @@
 <script setup lang="ts">
 import { ref, computed, watch, nextTick, onMounted, onUnmounted, type WritableComputedRef } from 'vue'
+import { ElConfigProvider, ElDatePicker } from 'element-plus'
+import zhCn from 'element-plus/es/locale/lang/zh-cn.mjs'
+import 'element-plus/es/components/date-picker/style/css'
 import type {
   Tab1SiteId,
   Tab5SyncSource,
@@ -164,7 +167,7 @@ interface OpenPage {
   remoteTab3: Tab6ReportHistories | null
   startDate: string
   endDate: string
-  quickRange: 'today' | '7d' | '30d' | '90d' | 'custom'
+  quickRange: 'today' | 'yesterday' | '7d' | '30d' | '90d' | 'custom'
   /** 运营数据分析的子菜单，决定查哪个数据 */
   opsSubTab: OpsSubTab
   rawSource: Tab5SyncSource
@@ -403,10 +406,26 @@ function onMenuHotkey(e: KeyboardEvent) {
   else handleSwitchMenu(item.id)
 }
 
-function applyQuickRange(range: 'today' | '7d' | '30d' | '90d') {
+// element-plus 范围选择器绑定 [开始, 结束]（YYYY-MM-DD）
+const dateRange = computed({
+  get: (): [string, string] => [startDate.value, endDate.value],
+  set: (v: [string, string] | null) => {
+    if (!v || v.length !== 2) return
+    startDate.value = v[0]
+    endDate.value = v[1]
+  },
+})
+function onDateRangeChange() {
+  activeQuickRange.value = 'custom'
+  rawPage.value = 1
+  void loadAnalytics()
+}
+
+function applyQuickRange(range: 'today' | 'yesterday' | '7d' | '30d' | '90d') {
   activeQuickRange.value = range
-  endDate.value = getUtc7DateByOffset(0)
+  endDate.value = getUtc7DateByOffset(range === 'yesterday' ? -1 : 0)
   if (range === 'today') startDate.value = getUtc7DateByOffset(0)
+  else if (range === 'yesterday') startDate.value = getUtc7DateByOffset(-1)
   else if (range === '7d') startDate.value = getUtc7DateByOffset(-6)
   else if (range === '30d') startDate.value = getUtc7DateByOffset(-29)
   else startDate.value = getUtc7DateByOffset(-89)
@@ -736,6 +755,9 @@ onMounted(async () => {
             <button class="range-btn" :class="{ active: activeQuickRange === 'today' }" @click="applyQuickRange('today')">
               今天
             </button>
+            <button class="range-btn" :class="{ active: activeQuickRange === 'yesterday' }" @click="applyQuickRange('yesterday')">
+              昨天
+            </button>
             <button class="range-btn" :class="{ active: activeQuickRange === '7d' }" @click="applyQuickRange('7d')">
               近7天
             </button>
@@ -746,19 +768,22 @@ onMounted(async () => {
               近3个月
             </button>
           </div>
-          <input
-            v-model="startDate"
-            type="date"
-            class="date-input"
-            @change="activeQuickRange = 'custom'; loadAnalytics()"
-          />
-          <span class="date-sep">~</span>
-          <input
-            v-model="endDate"
-            type="date"
-            class="date-input"
-            @change="activeQuickRange = 'custom'; loadAnalytics()"
-          />
+          <el-config-provider :locale="zhCn">
+            <el-date-picker
+              v-model="dateRange"
+              type="daterange"
+              value-format="YYYY-MM-DD"
+              format="YYYY-MM-DD"
+              range-separator="~"
+              start-placeholder="开始日期"
+              end-placeholder="结束日期"
+              :clearable="false"
+              :editable="false"
+              size="small"
+              class="tab5-date-range"
+              @change="onDateRangeChange"
+            />
+          </el-config-provider>
           <button class="btn-refresh" :disabled="isQuerying || !isConnected" @click="loadAnalytics">
             {{ isQuerying ? '查询中...' : '刷新分析' }}
           </button>

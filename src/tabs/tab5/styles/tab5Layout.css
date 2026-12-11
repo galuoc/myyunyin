@@ -219,16 +219,11 @@
   cursor: pointer;
 }
 .range-btn.active { background: #2563eb; color: #ffffff; font-weight: 600; }
-.date-input {
-  background: #f1f5f9;
-  border: 1px solid #cbd5e1;
-  color: #1e293b;
-  border-radius: 6px;
-  padding: 5px 8px;
-  font-size: 12px;
-  outline: none;
+/* element-plus 范围选择器（scoped 样式要用 :deep 才能改到组件内部） */
+:deep(.tab5-date-range.el-date-editor) {
+  width: 230px;
+  flex: none;
 }
-.date-sep { color: #64748b; }
 .btn-refresh {
   padding: 6px 12px;
   border-radius: 6px;
