@@ -135,8 +135,7 @@ export class RechargeTierAnalytics {
       const out: (number | null)[] = []
       for (let k = 1; k <= RETENTION_DAYS; k++) {
         const target = addDays(date, k)
-        // 今天还没过完，充值不全，和以后的天一样不算
-        if (target >= today) out.push(null)
+        if (target > today) out.push(null)
         else if (skipD1 && k === 1) out.push(0)
         else out.push(list.filter((uid) => has(target, uid)).length)
       }
@@ -152,9 +151,9 @@ export class RechargeTierAnalytics {
       const fresh = payers.filter((uid) => !prev?.has(uid))
       retention.newId.push({ date: d, base: fresh.length, days: follow(d, fresh) })
 
-      // 次日没充值 = 隔天流失；次日还没过完就没有流失可言
+      // 次日没充值 = 隔天流失；次日还没到就没有流失可言
       const next = addDays(d, 1)
-      const lost = next >= today ? [] : payers.filter((uid) => !has(next, uid))
+      const lost = next > today ? [] : payers.filter((uid) => !has(next, uid))
       retention.lostBack.push({ date: d, base: lost.length, days: follow(d, lost, true) })
 
       const first = [...(firstByDay.get(d) ?? [])]
@@ -263,19 +262,19 @@ export class RechargeTierAnalytics {
       base = [...onDay.keys()].filter((uid) => !prev.has(uid))
     } else if (kind === 'lostBack') {
       const next = addDays(date, 1)
-      const nextPay = next >= today ? null : payOn(next)
+      const nextPay = next > today ? null : payOn(next)
       base = nextPay ? [...onDay.keys()].filter((uid) => !nextPay.has(uid)) : []
     } else {
       base = [...onDay.keys()]
     }
 
     const target = dayK > 0 ? addDays(date, dayK) : ''
-    const targetArrived = !!target && target < today
+    const targetArrived = !!target && target <= today
     const onTarget = targetArrived ? payOn(target) : new Map<string, { amt: number; cnt: number }>()
 
-    // D+1 ~ D+15（已过完的天）里有几天再充值、合计多少
+    // D+1 ~ D+15（到今天为止）里有几天再充值、合计多少
     const followEnd = addDays(date, RETENTION_DAYS)
-    const lastDay = followEnd < today ? followEnd : addDays(today, -1)
+    const lastDay = followEnd < today ? followEnd : today
     const followByUser = new Map<string, { days: number; amt: number }>()
     if (lastDay > date) {
       for (const r of this.db

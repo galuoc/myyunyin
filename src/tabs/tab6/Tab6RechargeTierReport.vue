@@ -222,7 +222,7 @@ function cellText(n: number | null, base: number) {
   return showPct.value ? pctText(ratio(n, base)) : formatNumberWithCommas(n)
 }
 function cellTitle(n: number | null, base: number, k: number) {
-  if (n === null) return `D+${k + 1} 还没过完`
+  if (n === null) return `D+${k + 1} 还没到`
   return `D+${k + 1}：${formatNumberWithCommas(n)} / ${formatNumberWithCommas(base)} 人（${pctText(ratio(n, base))}），点击看会员`
 }
 
@@ -453,7 +453,7 @@ function exportExcel() {
       </div>
       </div>
       <div class="panel-note">
-        「-」= 那天还没过完（今天也算没过完）。加权平均 = 各天再充值人数合计 ÷ 各天基准人数合计（只算已经过完的日期）。充值按到账日期，测试号不算。点基准人数或 D+N 格子能看这批会员和充值情况。
+        「-」= 那天还没到。加权平均 = 各天再充值人数合计 ÷ 各天基准人数合计（只算已经到了的日期）。充值按到账日期，测试号不算。点基准人数或 D+N 格子能看这批会员和充值情况。
       </div>
     </div>
     <Tab6RetentionUsersDialog

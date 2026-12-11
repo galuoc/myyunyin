@@ -191,7 +191,7 @@ onMounted(load)
                 <th class="text-center">D+{{ k }}</th>
                 <th class="text-right">D+{{ k }} 充值</th>
               </template>
-              <th class="text-right" :title="`D+1 ~ D+15（只算已过完的天${followLastDay ? `，到 ${followLastDay}` : ''}）里有几天再充值`">15天内再充值天数</th>
+              <th class="text-right" :title="`D+1 ~ D+15（到今天为止${followLastDay ? `，到 ${followLastDay}` : ''}）里有几天再充值`">15天内再充值天数</th>
               <th class="text-right">15天内再充值金额</th>
               <th class="text-right">累计充值</th>
               <th class="text-right">累计提现</th>
@@ -232,7 +232,7 @@ onMounted(load)
         </table>
       </div>
       <div class="dialog-note">
-        实时查询，口径和留存表一致：充值按到账日期、只算成功充值、测试号不算 | 15天内再充值 = D+1 ~ D+15 里已经过完的天 |
+        实时查询，口径和留存表一致：充值按到账日期、只算成功充值、测试号不算 | 15天内再充值 = D+1 ~ D+15 里到今天为止的天 |
         累计充值 / 提现、余额是会员表里的最新值 | 鼠标放在注册来源上看注册渠道
       </div>
     </div>
