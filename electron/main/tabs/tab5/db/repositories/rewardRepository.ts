@@ -130,7 +130,7 @@ export class RewardRepository {
   /**
    * 还有小类没写上（task_son_type = 0）的记录（「补缺小类」用），按任务名认出应是哪个小类，
    * 再按「创建日期 + 会员 ID + 大类 + 小类」分组，每组查一次：
-   * - 活动领取 6：自定义 11 / 抢红包 12 / 签到 13 / 救援金 15 / 分享转盘 17
+   * - 活动领取 6：打码 8 / 自定义 11 / 抢红包 12 / 签到 13 / 救援金 15 / 幸运注单 16 / 分享转盘 17
    * - 任务中心-每日 10：每日累计充值 29 / 有效投注 31 / 亏损 36
    * task_name 形如「活动领取 / 抢红包活动 / 红包雨」；没有会员 ID 的记录查不了，计入 noUserRows
    */
@@ -143,10 +143,12 @@ export class RewardRepository {
     const useActivity = !groups || groups.includes('activity')
     const useDaily = !groups || groups.includes('daily')
     const sonCase = `CASE
+      WHEN task_type = 6 AND task_name LIKE '活动领取 / 打码 /%' THEN 8
       WHEN task_type = 6 AND task_name LIKE '活动领取 / 自定义活动%' THEN 11
       WHEN task_type = 6 AND task_name LIKE '活动领取 / 抢红包活动%' THEN 12
       WHEN task_type = 6 AND task_name LIKE '活动领取 / 签到活动%' THEN 13
       WHEN task_type = 6 AND task_name LIKE '活动领取 / 救援金活动%' THEN 15
+      WHEN task_type = 6 AND task_name LIKE '活动领取 / 幸运注单活动%' THEN 16
       WHEN task_type = 6 AND task_name LIKE '活动领取 / 分享转盘活动%' THEN 17
       WHEN task_type = 10 AND task_name LIKE '任务中心-每日 / 任务中心-每日累计充值%' THEN 29
       WHEN task_type = 10 AND task_name LIKE '任务中心-每日 / 任务中心-每日累计有效投注%' THEN 31
