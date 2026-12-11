@@ -3221,10 +3221,10 @@ export class Tab5Controller {
     if (!this.shouldStopCurrentCycle) {
       await this.autoReconcileRecent('rewards', endDate)
     }
-    // 4. 领取状态对账最近 3 个已结束的领取日：条数 + 金额都和后台对上（远端没变化时每天 1 次请求）
+    // 4. 领取状态对账只对昨天（今天由增量负责，更早的不在每轮同步里重拉）：条数 + 金额都和后台对上（远端没变化时 1 次请求）
     if (!this.shouldStopCurrentCycle) {
       try {
-        await this.reconcileRewardsClaimedRecent(label, endDate)
+        await this.reconcileRewardsClaimedRecent(label, endDate, 1)
       } catch (err: any) {
         this.pushLog(false, `[${label}] 领取状态对账失败: ${err?.message || err}`)
       }
