@@ -293,6 +293,7 @@ contextBridge.exposeInMainWorld('browserAPI', {
     getInfo: () => ipcRenderer.invoke('tab6:get-info'),
     queryAnalytics: (input: any) => ipcRenderer.invoke('tab6:query-analytics', input),
     getTab3Reports: () => ipcRenderer.invoke('tab6:get-tab3-reports'),
+    markTestUser: (keyword: string) => ipcRenderer.invoke('tab6:mark-test-user', keyword),
     getUsdRates: (force?: boolean) => ipcRenderer.invoke('tab6:usd-rates', force),
     pickSuperDoubleImport: () => ipcRenderer.invoke('tab6:super-double-pick-import'),
     pickGiftImport: () => ipcRenderer.invoke('tab6:gift-import-pick'),

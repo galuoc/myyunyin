@@ -543,6 +543,15 @@ export class Tab5Controller {
     }
   }
 
+  /** 手动把会员标成测试层级（只改本地库，不改后台）：之后优惠彩金拆解、报表二都排除他 */
+  public markUserAsTest(keyword: string) {
+    const res = this.db.users.markAsTest(keyword)
+    if (res.ok && res.user) {
+      this.pushLog(true, `[${this.siteProfile.id}站点] 已把会员 ${res.user.account || res.user.userId}（ID ${res.user.userId}）标为测试层级`)
+    }
+    return res
+  }
+
   public getSiteSummary(): Tab5SiteSyncSummary {
     const c = this.db.maintenance.getCounts()
     const totalRows =

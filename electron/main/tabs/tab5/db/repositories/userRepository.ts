@@ -60,7 +60,9 @@ export class UserRepository {
         base_first_recharge_time = excluded.base_first_recharge_time,
         base_first_recharge_ts = excluded.base_first_recharge_ts,
         updated_at = excluded.updated_at,
-        is_test = excluded.is_test
+        -- 手动标成测试的会员一直是测试
+        is_test = CASE WHEN EXISTS (SELECT 1 FROM manual_test_users m WHERE m.user_id = excluded.user_id)
+          THEN 1 ELSE excluded.is_test END
     `)
     // 快照里一笔充提都没有的会员：写入后立即用本地订单重算一次
     const emptySnapshotIds: string[] = []
@@ -306,6 +308,28 @@ export class UserRepository {
     `)
     const res = stmt.run()
     return Number(res.changes ?? 0)
+  }
+
+  /**
+   * 手动把会员标成测试（只改本地库）：按会员 ID 或账号找，is_test = 1，并记进 manual_test_users，以后同步也不变
+   */
+  public markAsTest(keyword: string): { ok: boolean; error?: string; user?: { userId: string; account: string; wasTest: boolean } } {
+    const kw = String(keyword || '').trim()
+    if (!kw) return { ok: false, error: '请填写会员账号或 ID' }
+    const u: any = this.db
+      .prepare(`SELECT user_id, account, is_test FROM users WHERE user_id = ? OR account = ? LIMIT 1`)
+      .get(kw, kw)
+    if (!u) return { ok: false, error: `本地库里没有会员「${kw}」，请先同步会员` }
+    const userId = String(u.user_id)
+    const account = String(u.account || '')
+    this.db.prepare(`UPDATE users SET is_test = 1 WHERE user_id = ?`).run(userId)
+    this.db
+      .prepare(
+        `INSERT INTO manual_test_users (user_id, account, created_at) VALUES (?, ?, ?)
+         ON CONFLICT(user_id) DO UPDATE SET account = excluded.account`
+      )
+      .run(userId, account, Date.now())
+    return { ok: true, user: { userId, account, wasTest: Number(u.is_test) === 1 } }
   }
 
   /**

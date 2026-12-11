@@ -106,6 +106,11 @@ const CLAIMED_TITLE = '按领取时间算：领取时间在所选范围内的已
   border-bottom: 1px solid #fde68a;
 }
 
+/* 拆分后行数多，按窗口高度显示（共用样式里固定 540px 只能看到一半） */
+.table-wrap {
+  max-height: max(540px, calc(100vh - 180px));
+}
+
 .bonus-summary {
   display: flex;
   gap: 16px;

@@ -3,6 +3,7 @@ import { getRewardTypeLabel } from '../types'
 import {
   ACTIVITY_COL_KEY_SQL,
   ACTIVITY_SPLIT_SON_TYPES,
+  REWARD_NOT_TEST_SQL,
   DAILY_TASK_SPLIT_SON_TYPES,
   RECHARGE_GIFT_COL_KEY,
 } from './reportAnalytics'
@@ -59,7 +60,7 @@ export class RankingAnalytics {
            COUNT(DISTINCT user_account) AS uniqueUsers,
            COALESCE(SUM(prize_amount), 0) AS totalAmount
          FROM rewards
-         WHERE event_date >= ? AND event_date <= ?
+         WHERE event_date >= ? AND event_date <= ? AND ${REWARD_NOT_TEST_SQL}
          GROUP BY colKey
          ORDER BY totalAmount DESC`
       )
@@ -88,6 +89,7 @@ export class RankingAnalytics {
                 COALESCE(SUM(prize_amount), 0) AS claimedAmount
          FROM rewards
          WHERE is_claimed = 1 AND get_time != '' AND substr(get_time, 1, 10) >= ? AND substr(get_time, 1, 10) <= ?
+           AND ${REWARD_NOT_TEST_SQL}
          GROUP BY colKey`
       )
       .all(startDate, endDate)

@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { ref, computed, watch, nextTick, onMounted, onUnmounted, type WritableComputedRef } from 'vue'
-import { ElConfigProvider, ElDatePicker } from 'element-plus'
+import { ElConfigProvider, ElDatePicker, ElMessage, ElMessageBox } from 'element-plus'
 import zhCn from 'element-plus/es/locale/lang/zh-cn.mjs'
 import 'element-plus/es/components/date-picker/style/css'
+import 'element-plus/es/components/message-box/style/css'
+import 'element-plus/es/components/message/style/css'
 import type {
   Tab1SiteId,
   Tab5SyncSource,
@@ -406,6 +408,30 @@ function onMenuHotkey(e: KeyboardEvent) {
   else handleSwitchMenu(item.id)
 }
 
+// 原始数据纵览：手动把会员标成测试层级（只改 Tab5 本地库，连远程时改对方电脑的库），之后优惠彩金拆解、报表二排除他
+async function handleMarkTestUser() {
+  let keyword = ''
+  try {
+    const r: any = await ElMessageBox.prompt('填会员账号或会员 ID，只改本地库，不改后台', '标为测试层级', {
+      confirmButtonText: '标为测试',
+      cancelButtonText: '取消',
+      inputPlaceholder: '会员账号 / ID',
+      inputValidator: (v: string) => (String(v || '').trim() ? true : '请填写会员账号或 ID'),
+    })
+    keyword = String(r?.value || '').trim()
+  } catch {
+    return
+  }
+  const res = await window.browserAPI.tab6.markTestUser(keyword)
+  if (!res.ok) {
+    ElMessage.error(res.error)
+    return
+  }
+  const name = res.user.account || res.user.userId
+  ElMessage.success(res.user.wasTest ? `${name} 本来就是测试层级，已记为手动标记` : `已把 ${name}（ID ${res.user.userId}）标为测试层级`)
+  void loadAnalytics()
+}
+
 // element-plus 范围选择器绑定 [开始, 结束]（YYYY-MM-DD）
 const dateRange = computed({
   get: (): [string, string] => [startDate.value, endDate.value],
@@ -787,6 +813,15 @@ onMounted(async () => {
           <button class="btn-refresh" :disabled="isQuerying || !isConnected" @click="loadAnalytics">
             {{ isQuerying ? '查询中...' : '刷新分析' }}
           </button>
+          <button
+            v-if="activeMenu === 'overview'"
+            class="btn-mark-test"
+            :disabled="!isConnected"
+            title="把某个会员标成测试层级（只改本地库，不改后台）；之后优惠彩金类型拆解、报表二都不算他"
+            @click="handleMarkTestUser"
+          >
+            🧪 标为测试层级
+          </button>
           <template v-if="activeMenu === 'compare' || activeMenu === 'overview'">
             <label class="usd-toggle" title="金额按 ExchangeRate-API 的汇率换算成美元展示，人数 / 笔数 / 比例不变">
               <input v-model="usdEnabled" type="checkbox" /> 换算为USD
@@ -911,6 +946,23 @@ onMounted(async () => {
 <style scoped src="../tab5/styles/tab5Layout.css"></style>
 
 <style scoped>
+.btn-mark-test {
+  padding: 6px 12px;
+  border-radius: 6px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #334155;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.btn-mark-test:hover:not(:disabled) {
+  background: #f1f5f9;
+}
+.btn-mark-test:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
 .page-tabs {
   display: flex;
   gap: 4px;

@@ -338,6 +338,14 @@ function createTablesAndMigrate(db: DatabaseSync): void {
     )
     for (const [t, like, son] of fixes) stmt.run(son, t, like)
   } catch {}
+  // 手动标成测试的会员（Tab6「标为测试」）：同步会员时也保持 is_test = 1，不被后台层级冲掉
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS manual_test_users (
+      user_id TEXT PRIMARY KEY,
+      account TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL DEFAULT 0
+    );
+  `)
   // 会员也存测试层级（is_test = 1），统计时排除；旧库补字段
   try {
     db.exec(`ALTER TABLE users ADD COLUMN is_test INTEGER NOT NULL DEFAULT 0;`)

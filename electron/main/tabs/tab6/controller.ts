@@ -129,6 +129,10 @@ export class Tab6Controller {
     return this.post('/api/query', { siteId: this.getConfig().siteId, input })
   }
 
+  public markUserAsTest(keyword: string): Promise<any> {
+    return this.post('/api/mark-test-user', { siteId: this.getConfig().siteId, keyword })
+  }
+
   public getTab3Reports(): Promise<any> {
     return this.post('/api/tab3-reports', { siteId: this.getConfig().siteId })
   }

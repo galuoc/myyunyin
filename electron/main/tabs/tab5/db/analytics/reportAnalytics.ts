@@ -15,6 +15,10 @@ export const ACTIVITY_COL_KEY_SQL = `CASE
   WHEN task_type = 10 AND task_son_type IN (${DAILY_TASK_SPLIT_SON_TYPES.join(',')}) THEN 1000 + task_son_type
   ELSE task_type END`
 
+/** rewards 排除测试会员（users.is_test = 1，含手动标的）；记录可能只有 ID 或只有账号，两个都比 */
+export const REWARD_NOT_TEST_SQL = `user_id NOT IN (SELECT user_id FROM users WHERE is_test = 1)
+  AND user_account NOT IN (SELECT account FROM users WHERE is_test = 1 AND account <> '')`
+
 /** 数据分类里「笔笔充值笔笔送」（日运营报表的充值优惠 rechargeGift）的列键 */
 export const RECHARGE_GIFT_COL_KEY = 900
 
@@ -153,7 +157,7 @@ export class ReportAnalytics {
                 COUNT(DISTINCT NULLIF(COALESCE(NULLIF(user_id, ''), user_account), '')) AS participantCount,
                 COALESCE(SUM(prize_amount), 0) AS prizeAmount
          FROM rewards
-         WHERE event_date >= ? AND event_date <= ?
+         WHERE event_date >= ? AND event_date <= ? AND ${REWARD_NOT_TEST_SQL}
          GROUP BY event_date, colKey`
       )
       .all(startDate, endDate)
@@ -184,6 +188,7 @@ export class ReportAnalytics {
                 COALESCE(SUM(prize_amount), 0) AS claimedAmount
          FROM rewards
          WHERE is_claimed = 1 AND get_time != '' AND substr(get_time, 1, 10) >= ? AND substr(get_time, 1, 10) <= ?
+           AND ${REWARD_NOT_TEST_SQL}
          GROUP BY d, colKey`
       )
       .all(startDate, endDate)

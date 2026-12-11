@@ -477,6 +477,10 @@ export interface BrowserAPI {
       filters?: Record<string, any>
     }) => Promise<{ ok: true; menu: string; startDate: string; endDate: string; queryMs: number; data: any } | Tab6Error>
     getTab3Reports: () => Promise<({ ok: true } & Tab6ReportHistories) | Tab6Error>
+    /** 手动把会员（账号或 ID）标成测试层级，只改 Tab5 本地库（连远程时改对方电脑的库） */
+    markTestUser: (
+      keyword: string
+    ) => Promise<{ ok: true; user: { userId: string; account: string; wasTest: boolean } } | { ok: false; error: string }>
     /** 1 USD = 多少印尼盾 / 越南盾（ExchangeRate-API，主进程缓存 1 小时） */
     getUsdRates: (
       force?: boolean

@@ -1670,6 +1670,13 @@ export class ViewManager {
       if (!controllers) return TAB6_LOCAL_DISABLED
       return controllers[this.tab6Controller.getConfig().siteId].queryAnalytics(input || {})
     })
+    // 手动把会员标成测试层级：连远程改对方电脑的库，断开远程改本机库
+    ipcMain.handle('tab6:mark-test-user', (_, keyword: string) => {
+      if (!this.tab6Controller.getConfig().useLocal) return this.tab6Controller.markUserAsTest(String(keyword || ''))
+      const controllers = tab6LocalControllers()
+      if (!controllers) return TAB6_LOCAL_DISABLED
+      return controllers[this.tab6Controller.getConfig().siteId].markUserAsTest(String(keyword || ''))
+    })
     // 导入超级加倍档次：不管窗口 6 连没连远程，都用本机窗口 1 的后台登录态写入（不经过共享服务）
     const tab6SuperDoubleController = () => {
       const siteId = this.tab6Controller.getConfig().siteId

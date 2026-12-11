@@ -351,6 +351,9 @@ export class Tab5ShareServer {
           const result = await controllers[siteId].queryAnalytics({ ...body.input, menu: menu as Tab5ShareMenu })
           return this.send(res, 200, result)
         }
+        // 窗口 6 手动把会员标成测试层级（只改对方本地库）
+        case '/api/mark-test-user':
+          return this.send(res, 200, controllers[siteId].markUserAsTest(String(body?.keyword || '')))
         case '/api/tab3-reports':
           return this.send(res, 200, { ok: true, ...this.deps.getTab3Reports(siteId) })
         // 整库同步：先 start 生成快照，轮询 status 等 ready，再 download
