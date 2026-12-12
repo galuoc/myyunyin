@@ -33,7 +33,7 @@ const CLAIMED_TITLE = '按领取时间算：领取时间在所选范围内的已
 <template>
   <div class="panel-card">
     <div class="panel-header">
-      <span>🎁 优惠彩金类型拆解（和报表二同样拆分：活动领取 6-xx、每日任务 10-xx、笔笔充值笔笔送、养客）</span>
+      <span>🎁 优惠彩金类型拆解</span>
       <div class="bonus-summary">
         <span title="按发布日期算：所选范围内发的全部彩金（含未领取）；养客 = 手动开启预设金额">总赠送 <b class="mono highlight-purple">{{ formatNumberWithCommas(totalBonus) }}</b></span>
         <span :title="CLAIMED_TITLE">总领取 <b class="mono highlight-purple">{{ totalClaimed === null ? '-' : formatNumberWithCommas(totalClaimed) }}</b></span>
@@ -68,7 +68,7 @@ const CLAIMED_TITLE = '按领取时间算：领取时间在所选范围内的已
           <tr v-if="!rows || rows.length === 0">
             <td colspan="10" class="empty-cell">暂无优惠明细数据</td>
           </tr>
-          <tr v-for="rw in rows || []" :key="`${rw.taskType}-${rw.taskSonType}`">
+          <tr v-for="rw in rows || []" :key="`${rw.taskType}-${rw.taskSonType}-${rw.label}`">
             <td class="font-bold">{{ rw.label }}</td>
             <td class="text-right mono">{{ rw.isRechargeGift ? '-' : formatNumberWithCommas(rw.totalCount) }}</td>
             <td class="text-right mono">{{ rw.isPatron || rw.isRechargeGift ? '-' : formatNumberWithCommas(rw.claimedCount) }}</td>

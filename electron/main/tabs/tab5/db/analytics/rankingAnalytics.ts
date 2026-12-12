@@ -22,6 +22,9 @@ const ACTIVITY_SON_LABELS: Record<number, string> = {
   55: '回归彩金',
 }
 
+/** VIP 领取（taskType=2）没有子类型，按来源文案（任务名，如「VIP领取 / VIP升级」）再拆成多行 */
+const VIP_SUB_SQL = `CASE WHEN task_type = 2 THEN task_name ELSE '' END`
+
 /**
  * 优惠类型分布与会员排行
  */
@@ -55,13 +58,14 @@ export class RankingAnalytics {
       .prepare(
         `SELECT
            ${ACTIVITY_COL_KEY_SQL} AS colKey,
+           ${VIP_SUB_SQL} AS sub,
            COUNT(*) AS totalCount,
            SUM(CASE WHEN is_claimed = 1 THEN 1 ELSE 0 END) AS claimedCount,
            COUNT(DISTINCT user_account) AS uniqueUsers,
            COALESCE(SUM(prize_amount), 0) AS totalAmount
          FROM rewards
          WHERE event_date >= ? AND event_date <= ? AND ${REWARD_NOT_TEST_SQL}
-         GROUP BY colKey
+         GROUP BY colKey, sub
          ORDER BY totalAmount DESC`
       )
       .all(startDate, endDate)
@@ -85,19 +89,21 @@ export class RankingAnalytics {
     const claimedRows: any[] = this.db
       .prepare(
         `SELECT ${ACTIVITY_COL_KEY_SQL} AS colKey,
+                ${VIP_SUB_SQL} AS sub,
                 COUNT(DISTINCT NULLIF(COALESCE(NULLIF(user_id, ''), user_account), '')) AS claimedUsers,
                 COALESCE(SUM(prize_amount), 0) AS claimedAmount
          FROM rewards
          WHERE is_claimed = 1 AND get_time != '' AND substr(get_time, 1, 10) >= ? AND substr(get_time, 1, 10) <= ?
            AND ${REWARD_NOT_TEST_SQL}
-         GROUP BY colKey`
+         GROUP BY colKey, sub`
       )
       .all(startDate, endDate)
-    const claimedByKey = new Map(claimedRows.map((r) => [Number(r.colKey), r]))
+    const keyOf = (r: any) => `${Number(r.colKey)}|${String(r.sub ?? '')}`
+    const claimedByKey = new Map(claimedRows.map((r) => [keyOf(r), r]))
     // 区间内没发、只有领取的类型也要列出来
     for (const c of claimedRows) {
-      if (!rows.some((r) => Number(r.colKey) === Number(c.colKey)))
-        rows.push({ colKey: c.colKey, totalCount: 0, claimedCount: 0, uniqueUsers: 0, totalAmount: 0 })
+      if (!rows.some((r) => keyOf(r) === keyOf(c)))
+        rows.push({ colKey: c.colKey, sub: c.sub, totalCount: 0, claimedCount: 0, uniqueUsers: 0, totalAmount: 0 })
     }
 
     // 没拆的「活动领取」/ 拆出来的每日任务，名字取库里实际的任务名（发放或领取在区间内）
@@ -118,7 +124,9 @@ export class RankingAnalytics {
       if (name && !list.includes(name)) list.push(name)
       namesByKey.set(Number(r.colKey), list)
     }
-    const labelOf = (colKey: number) => {
+    const labelOf = (colKey: number, sub: string) => {
+      // VIP 领取按来源文案拆：「VIP领取 / VIP升级」→「VIP领取 · VIP升级」
+      if (colKey === 2 && sub) return `VIP领取 · ${sub.split('/').pop()!.trim()} (2)`
       const names = namesByKey.get(colKey) || []
       if (colKey === 6) return `活动领取（${names.length ? names.join('、') : '其他'}） (6)`
       if (colKey === 10) return '任务中心-每日（其他） (10)'
@@ -135,11 +143,11 @@ export class RankingAnalytics {
       const claimedCount = Number(r.claimedCount ?? 0)
       const uniqueUsers = Number(r.uniqueUsers ?? 0)
       const totalAmount = Number(Number(r.totalAmount ?? 0).toFixed(2))
-      const c = claimedByKey.get(colKey)
+      const c = claimedByKey.get(keyOf(r))
       return {
         taskType,
         taskSonType,
-        label: labelOf(colKey),
+        label: labelOf(colKey, String(r.sub ?? '')),
         totalCount,
         claimedCount,
         claimRate: totalCount > 0 ? claimedCount / totalCount : 0,

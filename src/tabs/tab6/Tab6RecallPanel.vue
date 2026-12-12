@@ -78,6 +78,16 @@ interface Tier {
   seed: number
   /** 细分（未充值 / 未登录天数，或某天~某天有充值）：填了就按细分给金额，没命中任何一行的会员不送 */
   dayRules: DayRule[]
+  /**
+   * 盈余率分布：赠送金额在范围里抽到的位置，-100% = 最少、0 = 中间、100% = 最多；
+   * 每行一段和它的概率（按比例换算），先按概率抽中一段，再在这段里均匀随机。没填 = 整个范围均匀随机（旧方案没有这个字段）
+   */
+  bias?: BiasSeg[]
+}
+interface BiasSeg {
+  from: string
+  to: string
+  weight: string
 }
 interface DayRule {
   /** days：按未充值 / 未登录天数；date：某天~某天（含首尾）有成功充值；firstDeposit：某天~某天（含首尾）首充 */
@@ -142,6 +152,7 @@ const emptyTier = (): Tier => ({
   min: '', max: '', amountMin: '', amountMax: '', percent: '', cap: '', floor: '', randMin: '', randMax: '',
   ratioMin: '', ratioMax: '', timesMin: '', timesMax: '', dayRules: [], seed: newSeed(),
 })
+const emptyBiasSeg = (): BiasSeg => ({ from: '', to: '', weight: '' })
 const emptyDayRule = (): DayRule => ({ kind: 'days', dateStart: '', dateEnd: '', daysMin: '', daysMax: '', amountMin: '', amountMax: '', rechargePct: '', rechargePctMax: '' })
 const defaultPlan = (): Plan => ({
   inactiveType: 'recharge',
@@ -636,6 +647,46 @@ function calcBonus(r: RecallRow, t: Tier, amount: number): number {
   return Math.max(0, Math.floor(bonus / step) * step)
 }
 
+/** 有效的盈余率分段：区间夹到 -100~100、概率 > 0 */
+function biasSegs(t: Tier): { from: number; to: number; weight: number }[] {
+  return (t.bias || [])
+    .map((b) => {
+      let from = Math.min(100, Math.max(-100, toNum(b.from) ?? -100))
+      let to = Math.min(100, Math.max(-100, toNum(b.to) ?? 100))
+      if (from > to) [from, to] = [to, from]
+      return { from, to, weight: toNum(b.weight) ?? 0 }
+    })
+    .filter((b) => b.weight > 0)
+}
+
+/**
+ * 按盈余率分布抽金额在范围里的位置（0 = 最少，1 = 最多）：先按概率抽一段，再在段里均匀随机；
+ * 没设分布返回 null（调用方按原来的均匀随机）。r1、r2 是两个 32 位随机数
+ */
+function biasFraction(segs: { from: number; to: number; weight: number }[], r1: number, r2: number): number | null {
+  if (segs.length === 0) return null
+  const total = segs.reduce((sum, b) => sum + b.weight, 0)
+  let x = (r1 / 2 ** 32) * total
+  let seg = segs[segs.length - 1]
+  for (const b of segs) {
+    if (x < b.weight) {
+      seg = b
+      break
+    }
+    x -= b.weight
+  }
+  const rate = seg.from + (r2 / 2 ** 32) * (seg.to - seg.from)
+  return (rate + 100) / 200
+}
+
+/** 档位列表里的分布说明：-100~0% 占 20 / 0~100% 占 80 */
+const biasText = (t: Tier) => {
+  const segs = biasSegs(t)
+  if (segs.length === 0) return ''
+  const total = segs.reduce((sum, b) => sum + b.weight, 0)
+  return segs.map((b) => `${b.from}~${b.to}% 占 ${Number(((b.weight / total) * 100).toFixed(1))}%`).join(' / ')
+}
+
 /** 按种子给每个会员一个固定的随机数（同一种子结果不变） */
 function randKey(seed: number, userId: string): number {
   let h = (seed ^ 0x811c9dc5) >>> 0
@@ -732,16 +783,20 @@ const computedRows = computed(() => {
     const ratioLo = toNum(tier.ratioMin)
     const ratioHi = toNum(tier.ratioMax)
     const useRatio = !fixedMode && (ratioLo !== null || ratioHi !== null)
+    const segs = biasSegs(tier)
     const userRows: ListRow[] = []
     for (let k = 1; k <= times; k++) {
       const rand = (salt: number) => randKey((seed ^ tier.seed ^ Math.imul(k, salt)) >>> 0, r.userId)
-      // 赠送金额在范围里随机：范围够大时按取整单位抽（如取整 100 就抽 100 的倍数）
+      // 赠送金额在范围里随机：范围够大时按取整单位抽（如取整 100 就抽 100 的倍数）；设了盈余率分布就按分布偏向最少 / 最多
       let amount = 0
       if (r.amount) {
         const [lo, hi] = r.amount
         const a = Math.ceil(lo / step)
         const b = Math.floor(hi / step)
-        amount = a <= b ? (a + (rand(0x27d4eb2d) % (b - a + 1))) * step : Math.round(lo) + (rand(0x27d4eb2d) % (Math.round(hi) - Math.round(lo) + 1))
+        const [from, to, unit] = a <= b ? [a, b, step] : [Math.round(lo), Math.round(hi), 1]
+        const frac = biasFraction(segs, rand(0x27d4eb2d), rand(0x165667b1))
+        const idx = frac === null ? rand(0x27d4eb2d) % (to - from + 1) : Math.min(to - from, Math.floor(frac * (to - from + 1)))
+        amount = (from + idx) * unit
       }
       // 再随机加一个整数金额
       const extra = rr ? rr[0] + (randKey((seed ^ tier.seed ^ Math.imul(k, 0x85ebca6b) ^ 0x5bd1e995) >>> 0, r.userId) % (rr[1] - rr[0] + 1)) : 0
@@ -861,11 +916,16 @@ function openTierDialog(i = -1) {
   if (i < 0) draft.value.dayRules = [{ ...emptyDayRule(), kind: mode.value === 'recharge' ? 'date' : 'days' }]
   editingIdx.value = i
 }
+function addBiasSeg() {
+  if (!draft.value.bias) draft.value.bias = []
+  draft.value.bias.push(emptyBiasSeg())
+}
 function closeTierDialog() {
   editingIdx.value = null
 }
 function saveTier() {
   const t: Tier = JSON.parse(JSON.stringify(draft.value))
+  t.bias = (t.bias || []).filter((b) => b.from || b.to || b.weight)
   t.dayRules = t.dayRules.filter((d) =>
     d.kind === 'date' || d.kind === 'firstDeposit'
       ? d.dateStart || d.dateEnd || d.amountMin || d.amountMax || d.rechargePct || d.rechargePctMax
@@ -1143,6 +1203,7 @@ function exportExcel() {
                 {{ t.percent ? `+${t.percent}%` : '-' }} / {{ t.floor ? amountText(t.floor) : '-' }} /
                 {{ t.cap ? amountText(t.cap) : '不封顶' }} / {{ t.randMin || t.randMax ? `+${t.randMin || 0}~${t.randMax || t.randMin}` : '-' }}
                 <div class="text-muted text-xs">档次占比 {{ ratioRangeText(t) || '不分配档次' }}</div>
+                <div v-if="biasText(t)" class="text-muted text-xs">盈余率 {{ biasText(t) }}</div>
               </td>
               <td class="text-right mono">
                 {{ formatNumberWithCommas(tierSummary[i]?.users || 0) }} 人 / {{ formatNumberWithCommas(tierSummary[i]?.count || 0) }} 条
@@ -1291,6 +1352,58 @@ function exportExcel() {
             <span class="cond-sep">~</span>
             <input v-model="draft.amountMax" class="num-input wide" placeholder="最多" />
             <span class="text-muted text-xs">赠送金额范围</span>
+          </div>
+
+          <div class="form-section">
+            <div class="form-section-title">
+              盈余率分布
+              <span class="text-muted text-xs">
+                （赠送金额在范围里抽到的位置：-100% = 靠近最少，0 = 中间，100% = 靠近最多。先按概率抽中一段，再在这段里随机；
+                概率按比例换算，不用凑满 100；不填 = 整个范围平均随机）
+              </span>
+            </div>
+            <table v-if="draft.bias && draft.bias.length" class="data-table day-table">
+              <thead>
+                <tr>
+                  <th>盈余率区间</th>
+                  <th>概率</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="(b, j) in draft.bias" :key="j">
+                  <td class="times-cell">
+                    <input v-model="b.from" class="num-input short" placeholder="-100" />
+                    <span class="cond-sep">~</span>
+                    <input v-model="b.to" class="num-input short" placeholder="100" />
+                    <span class="cond-unit">%</span>
+                  </td>
+                  <td class="times-cell">
+                    <input v-model="b.weight" class="num-input short" placeholder="0" />
+                    <span class="cond-unit">%</span>
+                  </td>
+                  <td><button class="btn-mini" @click="draft.bias.splice(j, 1)">删除</button></td>
+                </tr>
+              </tbody>
+            </table>
+            <div class="add-day bias-actions">
+              <button class="btn-mini" @click="addBiasSeg">＋ 加一段</button>
+              <button
+                class="btn-mini"
+                title="-100%~0 占 20%，0~100% 占 80%"
+                @click="draft.bias = [{ from: '-100', to: '0', weight: '20' }, { from: '0', to: '100', weight: '80' }]"
+              >
+                偏向最多
+              </button>
+              <button
+                class="btn-mini"
+                title="-100%~0 占 80%，0~100% 占 20%"
+                @click="draft.bias = [{ from: '-100', to: '0', weight: '80' }, { from: '0', to: '100', weight: '20' }]"
+              >
+                偏向最少
+              </button>
+              <span v-if="draft.bias && draft.bias.length" class="text-muted text-xs">{{ biasText(draft) || '概率都是 0，按平均随机' }}</span>
+            </div>
           </div>
 
           <div class="form-row">
@@ -1715,6 +1828,13 @@ function exportExcel() {
 
 .add-day {
   margin-top: 8px;
+}
+
+.bias-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
 }
 
 .rule-select {
