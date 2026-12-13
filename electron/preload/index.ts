@@ -212,6 +212,7 @@ contextBridge.exposeInMainWorld('browserAPI', {
     syncDailyOpNow: (input?: { startDate?: string; endDate?: string }) =>
       ipcRenderer.invoke('tab5:sync-daily-op-now', input),
     importUsersExcel: () => ipcRenderer.invoke('tab5:import-users-excel'),
+    importRewardsExcel: () => ipcRenderer.invoke('tab5:import-rewards-excel'),
     checkMissing: (
       source: string,
       autoRepair = true,

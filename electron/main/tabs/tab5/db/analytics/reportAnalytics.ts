@@ -19,6 +19,13 @@ export const ACTIVITY_COL_KEY_SQL = `CASE
 export const REWARD_NOT_TEST_SQL = `user_id NOT IN (SELECT user_id FROM users WHERE is_test = 1)
   AND user_account NOT IN (SELECT account FROM users WHERE is_test = 1 AND account <> '')`
 
+/** recharges 排除测试会员：同样有 user_id / user_account 两列，口径同 rewards */
+export const RECHARGE_NOT_TEST_SQL = REWARD_NOT_TEST_SQL
+
+/** patrons 排除测试会员：会员 ID 在 account3d_id（patrons.user_id 不是会员 ID），账号有时也有，两个都比 */
+export const PATRON_NOT_TEST_SQL = `TRIM(account3d_id) NOT IN (SELECT user_id FROM users WHERE is_test = 1)
+  AND user_account NOT IN (SELECT account FROM users WHERE is_test = 1 AND account <> '')`
+
 /** 数据分类里「笔笔充值笔笔送」（日运营报表的充值优惠 rechargeGift）的列键 */
 export const RECHARGE_GIFT_COL_KEY = 900
 
@@ -207,7 +214,7 @@ export class ReportAnalytics {
                 COUNT(DISTINCT NULLIF(COALESCE(NULLIF(account3d_id, ''), NULLIF(user_id, ''), user_account), '')) AS cnt,
                 COALESCE(SUM(preset_amount), 0) AS presetTotal
          FROM patrons
-         WHERE op_type = 1 AND event_date >= ? AND event_date <= ?
+         WHERE op_type = 1 AND event_date >= ? AND event_date <= ? AND ${PATRON_NOT_TEST_SQL}
          GROUP BY event_date`
       )
       .all(startDate, endDate)
@@ -746,7 +753,8 @@ export class ReportAnalytics {
    * 养客实际使用金额按「关闭那天」汇总，再按配对的那次开启拆首存 / 二存 / 三存：
    * - 每个会员的第 n 次关闭（2 手动关闭 / 3 达成条件关闭 / 4 超时关闭）对应第 n 次手动开启，金额 = 关闭记录的 gift_amount
    * - 开启那天是该会员首充日、且是他第 1 次被开启 → 首存养客；第 3 次及以后 → 三存养客；其余 → 二存养客
-   * 返回 关闭日期 → { first, second, third, users（这天关闭过养客的会员） }。昨天开、今天关的算今天；一直没关的不算
+   * 返回 关闭日期 → { first, second, third, users（这天关闭过养客的会员） }。昨天开、今天关的算今天；一直没关的不算。
+   * 测试会员（users.is_test = 1，含手动标的）不算；第几次开启仍按全部记录排，排除只在最后一步
    * 注：养客记录从同步开始才有，更早被开启过的次数算不到
    */
   private getPatronUsedByCloseDate(startDate: string, endDate: string) {
@@ -758,12 +766,13 @@ export class ReportAnalytics {
            FROM patrons WHERE op_type = 1 AND TRIM(COALESCE(account3d_id, '')) != ''
          ), c AS (
            SELECT TRIM(account3d_id) AS uid, event_date AS d, gift_amount AS g,
-                  ROW_NUMBER() OVER (PARTITION BY TRIM(account3d_id) ORDER BY save_ts, record_key) AS k
+                  ROW_NUMBER() OVER (PARTITION BY TRIM(account3d_id) ORDER BY save_ts, record_key) AS k,
+                  (${PATRON_NOT_TEST_SQL}) AS notTest
            FROM patrons WHERE op_type IN (2, 3, 4) AND TRIM(COALESCE(account3d_id, '')) != ''
          )
          SELECT c.uid AS uid, c.d AS closeDate, c.g AS amount, o.k AS k, o.d AS openDate
          FROM c JOIN o ON o.uid = c.uid AND o.k = c.k
-         WHERE c.d >= ? AND c.d <= ?`
+         WHERE c.d >= ? AND c.d <= ? AND c.notTest = 1`
       )
       .all(startDate, endDate)
     // 只有第 1 次开启要看开启那天是不是首充日；按主键分批查，避免逐行扫 users

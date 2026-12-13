@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import zlib from 'node:zlib'
+import { StringDecoder } from 'node:string_decoder'
 import type { Tab5UserRecord } from './database'
 
 function unescapeXml(str: string): string {
@@ -187,19 +188,16 @@ export interface ImportUsersExcelProgress {
   parsedRows: number
 }
 
+/** 按表头正则找列，找不到为 -1 */
+export function findHeaderCol(headers: string[], regex: RegExp): number {
+  return headers.findIndex((h) => regex.test((h || '').trim()))
+}
+
 /**
- * 流式解压并分批解析会员报表 .xlsx（支持十万级大文件低内存快速导入）
+ * 流式解压 .xlsx 第一张工作表，逐行回调单元格（第一行表头也会回调）。十万级大表低内存，
+ * 解压出的数据按字节分块，用 StringDecoder 拼接，块边界切开的中文不会乱码
  */
-export async function streamParseUserReportExcel(
-  filePath: string,
-  onBatch: (records: Tab5UserRecord[]) => void,
-  onProgress?: (info: ImportUsersExcelProgress) => void
-): Promise<{
-  fileName: string
-  totalParsed: number
-  fileMtimeMs: number
-}> {
-  const stat = fs.statSync(filePath)
+export async function streamXlsxSheetRows(filePath: string, onRow: (cells: string[]) => void): Promise<void> {
   const fileName = path.basename(filePath)
   const zipBuf = fs.readFileSync(filePath)
   const entries = readZipCentralDirectory(zipBuf)
@@ -218,18 +216,86 @@ export async function streamParseUserReportExcel(
   }
 
   const rawSlice = extractZipEntryRawSlice(zipBuf, sheetEntry)
+  const decoder = new StringDecoder('utf8')
+  let carry = ''
+
+  const consumeChunk = (text: string) => {
+    const combined = carry + text
+    let searchFrom = 0
+    while (true) {
+      const openIdx = combined.indexOf('<row', searchFrom)
+      if (openIdx < 0) {
+        carry = combined.slice(Math.max(searchFrom, combined.length - 16))
+        break
+      }
+      const openEnd = combined.indexOf('>', openIdx)
+      if (openEnd < 0) {
+        carry = combined.slice(openIdx)
+        break
+      }
+      if (combined[openEnd - 1] === '/') {
+        searchFrom = openEnd + 1
+        continue
+      }
+      const closeIdx = combined.indexOf('</row>', openEnd + 1)
+      if (closeIdx < 0) {
+        carry = combined.slice(openIdx)
+        break
+      }
+      onRow(parseSingleRowCells(combined.slice(openEnd + 1, closeIdx), sharedStrings))
+      searchFrom = closeIdx + 6
+    }
+  }
+
+  if (sheetEntry.method === 0) {
+    const CHUNK_BYTES = 1024 * 1024
+    for (let off = 0; off < rawSlice.length; off += CHUNK_BYTES) {
+      consumeChunk(decoder.write(rawSlice.subarray(off, Math.min(rawSlice.length, off + CHUNK_BYTES))))
+    }
+  } else if (sheetEntry.method === 8) {
+    await new Promise<void>((resolve, reject) => {
+      const inflater = zlib.createInflateRaw()
+      inflater.on('data', (chunk: Buffer) => {
+        try {
+          consumeChunk(decoder.write(chunk))
+        } catch (err) {
+          inflater.destroy()
+          reject(err)
+        }
+      })
+      inflater.on('end', () => resolve())
+      inflater.on('error', (err) => reject(err))
+      inflater.end(rawSlice)
+    })
+  } else {
+    throw new Error(`不支持的 ZIP 压缩方式: ${sheetEntry.method}`)
+  }
+  consumeChunk(decoder.end())
+}
+
+/**
+ * 流式解压并分批解析会员报表 .xlsx（支持十万级大文件低内存快速导入）
+ */
+export async function streamParseUserReportExcel(
+  filePath: string,
+  onBatch: (records: Tab5UserRecord[]) => void,
+  onProgress?: (info: ImportUsersExcelProgress) => void
+): Promise<{
+  fileName: string
+  totalParsed: number
+  fileMtimeMs: number
+}> {
+  const stat = fs.statSync(filePath)
+  const fileName = path.basename(filePath)
   const BATCH_SIZE = 2000
 
   let colMap: Record<string, number> | null = null
   let pendingBatch: Tab5UserRecord[] = []
   let totalParsed = 0
-  let carry = ''
 
-  const findCol = (headers: string[], regex: RegExp): number =>
-    headers.findIndex((h) => regex.test((h || '').trim()))
+  const findCol = findHeaderCol
 
-  const processRowBody = (rowBody: string) => {
-    const cells = parseSingleRowCells(rowBody, sharedStrings)
+  const processRow = (cells: string[]) => {
     if (!colMap) {
       colMap = {
         currency: findCol(cells, /^币种$/),
@@ -315,57 +381,7 @@ export async function streamParseUserReportExcel(
     }
   }
 
-  const consumeChunk = (text: string) => {
-    const combined = carry + text
-    let searchFrom = 0
-    while (true) {
-      const openIdx = combined.indexOf('<row', searchFrom)
-      if (openIdx < 0) {
-        carry = combined.slice(Math.max(searchFrom, combined.length - 16))
-        break
-      }
-      const openEnd = combined.indexOf('>', openIdx)
-      if (openEnd < 0) {
-        carry = combined.slice(openIdx)
-        break
-      }
-      if (combined[openEnd - 1] === '/') {
-        searchFrom = openEnd + 1
-        continue
-      }
-      const closeIdx = combined.indexOf('</row>', openEnd + 1)
-      if (closeIdx < 0) {
-        carry = combined.slice(openIdx)
-        break
-      }
-      processRowBody(combined.slice(openEnd + 1, closeIdx))
-      searchFrom = closeIdx + 6
-    }
-  }
-
-  if (sheetEntry.method === 0) {
-    const CHUNK_BYTES = 1024 * 1024
-    for (let off = 0; off < rawSlice.length; off += CHUNK_BYTES) {
-      consumeChunk(rawSlice.subarray(off, Math.min(rawSlice.length, off + CHUNK_BYTES)).toString('utf8'))
-    }
-  } else if (sheetEntry.method === 8) {
-    await new Promise<void>((resolve, reject) => {
-      const inflater = zlib.createInflateRaw()
-      inflater.on('data', (chunk: Buffer) => {
-        try {
-          consumeChunk(chunk.toString('utf8'))
-        } catch (err) {
-          inflater.destroy()
-          reject(err)
-        }
-      })
-      inflater.on('end', () => resolve())
-      inflater.on('error', (err) => reject(err))
-      inflater.end(rawSlice)
-    })
-  } else {
-    throw new Error(`不支持的 ZIP 压缩方式: ${sheetEntry.method}`)
-  }
+  await streamXlsxSheetRows(filePath, processRow)
 
   if (pendingBatch.length > 0) {
     onBatch(pendingBatch)

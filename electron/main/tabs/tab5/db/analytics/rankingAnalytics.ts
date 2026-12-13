@@ -4,6 +4,8 @@ import {
   ACTIVITY_COL_KEY_SQL,
   ACTIVITY_SPLIT_SON_TYPES,
   REWARD_NOT_TEST_SQL,
+  RECHARGE_NOT_TEST_SQL,
+  PATRON_NOT_TEST_SQL,
   DAILY_TASK_SPLIT_SON_TYPES,
   RECHARGE_GIFT_COL_KEY,
 } from './reportAnalytics'
@@ -36,7 +38,7 @@ export class RankingAnalytics {
     const row: any = this.db
       .prepare(
         `SELECT COALESCE(SUM(actual_money), 0) AS total FROM recharges
-         WHERE is_success = 1 AND event_date >= ? AND event_date <= ?`
+         WHERE is_success = 1 AND event_date >= ? AND event_date <= ? AND ${RECHARGE_NOT_TEST_SQL}`
       )
       .get(startDate, endDate)
     return Number(Number(row?.total ?? 0).toFixed(2))
@@ -77,7 +79,7 @@ export class RankingAnalytics {
                 COUNT(DISTINCT NULLIF(COALESCE(NULLIF(account3d_id, ''), NULLIF(user_id, ''), user_account), '')) AS uniqueUsers,
                 COALESCE(SUM(preset_amount), 0) AS totalAmount
          FROM patrons
-         WHERE op_type = 1 AND event_date >= ? AND event_date <= ?`
+         WHERE op_type = 1 AND event_date >= ? AND event_date <= ? AND ${PATRON_NOT_TEST_SQL}`
       )
       .get(startDate, endDate)
     const patronTotal = Number(Number(patron?.totalAmount ?? 0).toFixed(2))

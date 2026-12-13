@@ -10,16 +10,23 @@ export class RewardRepository {
 
   /**
    * 写入并返回统计：inserted 本地原来没有的新记录；changed 已存在但领取状态/领取时间/金额发生变化的记录；
-   * changedKeys 为这两类记录的主键
+   * changedKeys 为这两类记录的主键。
+   * keepClaimed：本地已领取、新数据却是未领取的记录整条跳过（导入的表格是导出那一刻的旧状态，不能把后来的领取改回去），
+   * 跳过的条数放在 keptClaimed
    */
-  public upsert(records: Tab5RewardRecord[]): {
+  public upsert(
+    records: Tab5RewardRecord[],
+    opts: { keepClaimed?: boolean } = {}
+  ): {
     insertedOrUpdated: number
     inserted: number
     changed: number
     changedKeys: Set<string>
+    keptClaimed: number
   } {
     const changedKeys = new Set<string>()
-    if (records.length === 0) return { insertedOrUpdated: 0, inserted: 0, changed: 0, changedKeys }
+    let keptClaimed = 0
+    if (records.length === 0) return { insertedOrUpdated: 0, inserted: 0, changed: 0, changedKeys, keptClaimed }
     const now = Date.now()
     const findExisting = this.db.prepare(
       `SELECT is_claimed, get_time, prize_amount FROM rewards WHERE record_key = ?`
@@ -51,6 +58,10 @@ export class RewardRepository {
     withTransaction(this.db, () => {
       for (const r of records) {
         const old: any = findExisting.get(r.recordKey)
+        if (opts.keepClaimed && old && Number(old.is_claimed) === 1 && r.isClaimed === 0) {
+          keptClaimed++
+          continue
+        }
         if (!old) {
           inserted++
           changedKeys.add(r.recordKey)
@@ -81,7 +92,7 @@ export class RewardRepository {
         )
       }
     })
-    return { insertedOrUpdated: records.length, inserted, changed, changedKeys }
+    return { insertedOrUpdated: records.length - keptClaimed, inserted, changed, changedKeys, keptClaimed }
   }
 
   /**

@@ -335,6 +335,17 @@ export interface BrowserAPI {
       elapsedMs: number
       error?: string
     }>
+    importRewardsExcel: () => Promise<{
+      ok: boolean
+      canceled?: boolean
+      importedFiles: { fileName: string; rows: number }[]
+      totalImported: number
+      inserted: number
+      changed: number
+      keptClaimed: number
+      elapsedMs: number
+      error?: string
+    }>
     checkMissing: (
       source: Tab5SyncSource,
       autoRepair?: boolean,

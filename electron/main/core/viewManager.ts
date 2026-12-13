@@ -1564,6 +1564,9 @@ export class ViewManager {
     ipcMain.handle('tab5:import-users-excel', () =>
       this.tab5Controller?.importUsersExcelDialog() ?? null
     )
+    ipcMain.handle('tab5:import-rewards-excel', () =>
+      this.tab5Controller?.importRewardsExcelDialog() ?? null
+    )
     ipcMain.handle(
       'tab5:check-missing',
       (_, input: { source: any; autoRepair?: boolean; startDate?: string; endDate?: string }) =>

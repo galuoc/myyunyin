@@ -28,6 +28,7 @@ import {
   type Tab5WithdrawRecord,
 } from './database'
 import { streamParseUserReportExcel } from './userExcelImporter'
+import { streamParseRewardExcel } from './rewardExcelImporter'
 import { parseXlsxBufferToRows } from '../tab4/controller'
 import { parseXlsxAllSheets } from '../tab2/ppBetLimitHelper'
 import { normalizeSource } from './db/repositories/recallDistributionRepository'
@@ -1439,6 +1440,87 @@ export class Tab5Controller {
         importedFiles,
         totalImported,
         localTotalAfter: this.db.maintenance.getCounts().users,
+        elapsedMs: Date.now() - t0,
+        error: msg,
+      }
+    }
+  }
+
+  /**
+   * 导入后台导出的「优惠明细」.xlsx（可多选）：每行按同步的映射规则入库，本地没有的补进来、状态有变化的刷新；
+   * 本地已领取、表格里还是未领取的不覆盖（表格是导出那一刻的旧状态）
+   */
+  public async importRewardsExcelDialog(): Promise<{
+    ok: boolean
+    canceled?: boolean
+    importedFiles: { fileName: string; rows: number }[]
+    totalImported: number
+    inserted: number
+    changed: number
+    keptClaimed: number
+    elapsedMs: number
+    error?: string
+  }> {
+    const empty = { importedFiles: [], totalImported: 0, inserted: 0, changed: 0, keptClaimed: 0, elapsedMs: 0 }
+    const picked = await dialog.showOpenDialog({
+      title: '选择优惠明细 Excel 文件（支持同时多选）',
+      properties: ['openFile', 'multiSelections'],
+      filters: [{ name: 'Excel 文件', extensions: ['xlsx'] }],
+    })
+    if (picked.canceled || !picked.filePaths || picked.filePaths.length === 0) {
+      return { ok: true, canceled: true, ...empty }
+    }
+
+    const t0 = Date.now()
+    const importedFiles: { fileName: string; rows: number }[] = []
+    let totalImported = 0
+    let inserted = 0
+    let changed = 0
+    let keptClaimed = 0
+    const fileNotes: string[] = []
+    try {
+      for (let i = 0; i < picked.filePaths.length; i++) {
+        const res = await streamParseRewardExcel(
+          picked.filePaths[i],
+          (rawRows) => {
+            const diff = this.db.rewards.upsert(this.mapRewardRecords(rawRows), { keepClaimed: true })
+            inserted += diff.inserted
+            changed += diff.changed
+            keptClaimed += diff.keptClaimed
+          },
+          ({ fileName, parsedRows }) => {
+            this.statusText = `正在导入优惠明细 (${i + 1}/${picked.filePaths.length}) ${fileName}：已读 ${parsedRows.toLocaleString()} 条...`
+            this.broadcastState()
+          }
+        )
+        importedFiles.push({ fileName: res.fileName, rows: res.totalParsed })
+        totalImported += res.totalParsed
+        const range = res.minDate ? (res.minDate === res.maxDate ? res.minDate : `${res.minDate}~${res.maxDate}`) : '无日期'
+        fileNotes.push(`${res.fileName}(${range} ${res.totalParsed.toLocaleString()}条${res.skipped ? `，跳过汇总等 ${res.skipped} 行` : ''})`)
+      }
+
+      const elapsedMs = Date.now() - t0
+      const msg =
+        `[导入优惠明细Excel] 完成：${fileNotes.join(' + ')}，新增 ${inserted.toLocaleString()} 条、` +
+        `更新领取状态/金额 ${changed.toLocaleString()} 条` +
+        (keptClaimed > 0 ? `、本地已领取保留不覆盖 ${keptClaimed.toLocaleString()} 条` : '') +
+        `（耗时 ${(elapsedMs / 1000).toFixed(1)}s）`
+      this.statusText = msg
+      this.pushLog(true, msg)
+      this.broadcastState()
+      return { ok: true, importedFiles, totalImported, inserted, changed, keptClaimed, elapsedMs }
+    } catch (err: any) {
+      const msg = err?.message || '导入优惠明细 Excel 失败'
+      this.statusText = `[导入优惠明细Excel] 失败: ${msg}`
+      this.pushLog(false, this.statusText)
+      this.broadcastState()
+      return {
+        ok: false,
+        importedFiles,
+        totalImported,
+        inserted,
+        changed,
+        keptClaimed,
         elapsedMs: Date.now() - t0,
         error: msg,
       }

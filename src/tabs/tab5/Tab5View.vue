@@ -89,6 +89,7 @@ const missingCheckResult = ref<any>(null)
 const retentionInput = ref(0)
 const dailyOpTimeInput = ref('00:30')
 const isImportingUsersExcel = ref(false)
+const isImportingRewardsExcel = ref(false)
 
 const userSortBy = ref<'recharge' | 'withdraw' | 'net' | 'reward'>('recharge')
 const userKeyword = ref('')
@@ -227,6 +228,21 @@ async function handleImportUsersExcel() {
     }
   } finally {
     isImportingUsersExcel.value = false
+  }
+}
+
+async function handleImportRewardsExcel() {
+  if (isImportingRewardsExcel.value) return
+  isImportingRewardsExcel.value = true
+  try {
+    const res = await window.browserAPI.tab5.importRewardsExcel()
+    if (res && !res.canceled) {
+      const latest = await window.browserAPI.tab5.getState()
+      if (latest) warehouseState.value = latest
+      await loadAnalytics()
+    }
+  } finally {
+    isImportingRewardsExcel.value = false
   }
 }
 
@@ -740,6 +756,14 @@ onUnmounted(() => {
           @click="handleImportUsersExcel"
         >
           {{ isImportingUsersExcel ? '⏳ 正在导入会员报表...' : '📥 导入会员 Excel (.xlsx)' }}
+        </button>
+        <button
+          class="btn-mini import-btn"
+          :disabled="isImportingRewardsExcel"
+          title="后台「优惠明细」导出的 .xlsx，可多选；本地没有的补进来、领取状态有变化的刷新，本地已领取的不会被表格里的未领取覆盖"
+          @click="handleImportRewardsExcel"
+        >
+          {{ isImportingRewardsExcel ? '⏳ 正在导入优惠明细...' : '📥 导入优惠明细 Excel (.xlsx)' }}
         </button>
 
         <div
