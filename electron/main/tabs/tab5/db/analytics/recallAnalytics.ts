@@ -8,6 +8,7 @@ import type { DatabaseSync } from 'node:sqlite'
  * - 区间充值：填了 rechargeStartDate / rechargeEndDate 就只要这几天（UTC+7 充值日期，含首尾）有成功充值的会员，并给出区间内充值笔数和金额
  * - 充值日期：每个会员最近 RECHARGE_DATES_DAYS 天里每天的成功充值金额（UTC+7，日期:金额），给档位「按充值日期细分」用
  * - 近两天平均充值：最后一次充值那天和前一天（UTC+7 自然日）的成功充值，平均每笔金额；本地没有记录的用首充金额
+ * - 最后充值日总额：最后一次充值那天（UTC+7 自然日）的成功充值合计；本地没有记录的用首充金额
  * - 赠送金额方案在前端按档位计算，这里只负责筛人和给出指标
  */
 
@@ -126,7 +127,9 @@ export class RecallAnalytics {
         GROUP BY user_id
       ),
       ra AS (
-        SELECT r.user_id, SUM(r.actual_money) AS amt, COUNT(*) AS cnt
+        SELECT r.user_id, SUM(r.actual_money) AS amt, COUNT(*) AS cnt,
+               SUM(CASE WHEN CAST((COALESCE(NULLIF(r.complete_ts, 0), r.create_ts) + ${TZ_MS}) / ${DAY_MS} AS INTEGER)
+                             = CAST((lr.ts + ${TZ_MS}) / ${DAY_MS} AS INTEGER) THEN r.actual_money ELSE 0 END) AS last_day_amt
         FROM recharges r
         JOIN lr ON lr.user_id = r.user_id
         WHERE r.is_success = 1
@@ -146,7 +149,7 @@ export class RecallAnalytics {
           u.last_login_time,
           NULLIF(u.last_active_ts, 0) AS last_login_ts,
           CASE WHEN lr.ts IS NULL THEN 1 ELSE 0 END AS recharge_from_first,
-          ra.amt AS recent_amt, ra.cnt AS recent_cnt,
+          ra.amt AS recent_amt, ra.cnt AS recent_cnt, ra.last_day_amt,
           COALESCE(rr.amt, 0) AS range_amt, COALESCE(rr.cnt, 0) AS range_cnt,
           COALESCE(rd.dates, '') AS recharge_dates,
           COALESCE(wd.dates, '') AS withdraw_dates,
@@ -204,6 +207,9 @@ export class RecallAnalytics {
         recentAvgRecharge:
           recentCnt > 0 ? Number((Number(r.recent_amt) / recentCnt).toFixed(2)) : Number(r.first_recharge_amount ?? 0),
         recentRechargeCount: recentCnt > 0 ? recentCnt : 1,
+        /** 最后一次充值那天（UTC+7 自然日）的成功充值合计；本地没有充值记录时用首充金额 */
+        lastDayRecharge:
+          recentCnt > 0 ? Number(Number(r.last_day_amt ?? 0).toFixed(2)) : Number(r.first_recharge_amount ?? 0),
         /** 区间（rechargeStartDate ~ rechargeEndDate）内的成功充值；没填区间时为 0 */
         rangeRechargeCount: Number(r.range_cnt ?? 0),
         rangeRechargeAmount: Number(Number(r.range_amt ?? 0).toFixed(2)),

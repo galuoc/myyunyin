@@ -39,13 +39,15 @@ interface RecallRow {
   /** 最后充值那天 + 前一天的平均每笔充值（本地没有充值记录时是首充金额） */
   recentAvgRecharge: number
   recentRechargeCount: number
+  /** 最后一次充值那天（UTC+7 自然日）的充值合计（本地没有充值记录时是首充金额）；旧版本没有 */
+  lastDayRecharge?: number
   /** 最近一段时间每天的成功充值（UTC+7，日期:金额，逗号分隔；更旧的版本只有日期）；旧版本没有 */
   rechargeDates?: string
   /** 同期每天的成功提现（日期:金额）；旧版本没有 */
   withdrawDates?: string
 }
 
-type Basis = 'recharge' | 'net' | 'surplus' | 'days' | 'avgRecharge'
+type Basis = 'recharge' | 'net' | 'surplus' | 'days' | 'avgRecharge' | 'lastDayRecharge'
 type InactiveType = 'recharge' | 'login'
 /** 顶部菜单：召回（按距今未充值 / 未登录天数筛）；充值日期（最近有充值的会员，档位里按充值日期细分）；导入配送（导入表格名单） */
 type PanelMode = 'recall' | 'recharge' | 'import'
@@ -78,11 +80,26 @@ interface Tier {
   seed: number
   /** 细分（未充值 / 未登录天数，或某天~某天有充值）：填了就按细分给金额，没命中任何一行的会员不送 */
   dayRules: DayRule[]
+  /** 这一档筛哪些会员（每档自己的条件，保存档位后按它去查） */
+  filter: TierFilter
   /**
    * 盈余率分布：赠送金额在范围里抽到的位置，-100% = 最少、0 = 中间、100% = 最多；
    * 每行一段和它的概率（按比例换算），先按概率抽中一段，再在这段里均匀随机。没填 = 整个范围均匀随机（旧方案没有这个字段）
    */
   bias?: BiasSeg[]
+}
+interface TierFilter {
+  /** 按未充值还是未登录天数筛（二选一） */
+  inactiveType: InactiveType
+  minDays: string
+  maxDays: string
+  /** 天数算法：hours 满 24 小时算一天；calendar 按日历日（昨天充的今天算 1 天） */
+  dayMode: DayMode
+  minTotalRecharge: string
+  /** 只处理这段时间注册 / 首充的会员（空 = 不限） */
+  dateType: DateType
+  startDate: string
+  endDate: string
 }
 interface BiasSeg {
   from: string
@@ -114,17 +131,6 @@ interface SuperDoubleRule {
 type DayMode = 'hours' | 'calendar'
 
 interface Plan {
-  /** 按未充值还是未登录天数筛（二选一） */
-  inactiveType: InactiveType
-  minDays: string
-  maxDays: string
-  /** 天数算法：hours 满 24 小时算一天；calendar 按日历日（昨天充的今天算 1 天） */
-  dayMode: DayMode
-  minTotalRecharge: string
-  /** 只处理这段时间注册 / 首充的会员（空 = 不限） */
-  dateType: DateType
-  startDate: string
-  endDate: string
   tiers: Tier[]
   roundTo: number
   onlyHit: boolean
@@ -140,6 +146,8 @@ const BASIS_OPTIONS: { value: Basis; label: string; unit: string }[] = [
   { value: 'surplus', label: '盈余率', unit: '%' },
   // 最后充值那天和前一天的平均每笔充值
   { value: 'avgRecharge', label: '近两天平均充值', unit: '' },
+  // 最后一次充值那天（按日历）的充值合计；选它时「额外 %」也按它算
+  { value: 'lastDayRecharge', label: '最后充值日总额', unit: '' },
   // 跟着上面筛选选的「未充值 / 未登录」走
   { value: 'days', label: '天数', unit: '天' },
 ]
@@ -147,7 +155,11 @@ const BASIS_OPTIONS: { value: Basis; label: string; unit: string }[] = [
 const LIST_ROW_HEIGHT = 32
 
 const newSeed = () => Math.floor(Math.random() * 2 ** 31)
+const emptyFilter = (): TierFilter => ({
+  inactiveType: 'recharge', minDays: '', maxDays: '', dayMode: 'hours', minTotalRecharge: '', dateType: 'firstRecharge', startDate: '', endDate: '',
+})
 const emptyTier = (): Tier => ({
+  filter: emptyFilter(),
   basis: 'avgRecharge',
   min: '', max: '', amountMin: '', amountMax: '', percent: '', cap: '', floor: '', randMin: '', randMax: '',
   ratioMin: '', ratioMax: '', timesMin: '', timesMax: '', dayRules: [], seed: newSeed(),
@@ -155,14 +167,6 @@ const emptyTier = (): Tier => ({
 const emptyBiasSeg = (): BiasSeg => ({ from: '', to: '', weight: '' })
 const emptyDayRule = (): DayRule => ({ kind: 'days', dateStart: '', dateEnd: '', daysMin: '', daysMax: '', amountMin: '', amountMax: '', rechargePct: '', rechargePctMax: '' })
 const defaultPlan = (): Plan => ({
-  inactiveType: 'recharge',
-  dayMode: 'hours',
-  minDays: '7',
-  maxDays: '',
-  minTotalRecharge: '',
-  dateType: 'firstRecharge',
-  startDate: '',
-  endDate: '',
   tiers: [],
   roundTo: 1,
   onlyHit: true,
@@ -204,25 +208,29 @@ function loadPlan(): Plan {
     const raw = localStorage.getItem(storageKey())
     if (raw) {
       const saved = JSON.parse(raw)
-      const p = { ...defaultPlan(), ...saved }
-      // 旧版分开存的未充值 / 未登录天数
+      // 旧版整个方案共用一套顶部筛选条件：搬到每个档位里
+      const legacy: TierFilter = { ...emptyFilter() }
+      for (const k of Object.keys(legacy) as (keyof TierFilter)[]) if (typeof saved[k] === 'string') (legacy as any)[k] = saved[k]
+      // 更旧的版本分开存未充值 / 未登录天数
       if (saved.inactiveType === undefined && (saved.minNoRechargeDays !== undefined || saved.minNoLoginDays !== undefined)) {
         const useLogin = !saved.minNoRechargeDays && !saved.maxNoRechargeDays && (saved.minNoLoginDays || saved.maxNoLoginDays)
-        p.inactiveType = useLogin ? 'login' : 'recharge'
-        p.minDays = (useLogin ? saved.minNoLoginDays : saved.minNoRechargeDays) || ''
-        p.maxDays = (useLogin ? saved.maxNoLoginDays : saved.maxNoRechargeDays) || ''
+        legacy.inactiveType = useLogin ? 'login' : 'recharge'
+        legacy.minDays = (useLogin ? saved.minNoLoginDays : saved.minNoRechargeDays) || ''
+        legacy.maxDays = (useLogin ? saved.maxNoLoginDays : saved.maxNoRechargeDays) || ''
       }
-      // 上一版顶部的「某天~某天有充值」已去掉
-      if (p.inactiveType !== 'login') p.inactiveType = 'recharge'
-      delete p.rechargeStart
-      delete p.rechargeEnd
-      if (!Array.isArray(p.tiers)) p.tiers = []
+      if (legacy.inactiveType !== 'login') legacy.inactiveType = 'recharge'
+      if (legacy.dayMode !== 'calendar') legacy.dayMode = 'hours'
+      if (legacy.dateType !== 'register') legacy.dateType = 'firstRecharge'
+      const p: any = { ...defaultPlan() }
+      for (const k of ['roundTo', 'onlyHit', 'fixedRuleId', 'seed'] as const) if (saved[k] !== undefined) p[k] = saved[k]
+      p.tiers = Array.isArray(saved.tiers) ? saved.tiers : []
       p.tiers = p.tiers
         .map((t: any) => ({
           ...migrateAmount(t, emptyTier()),
           // 旧版整个方案共用一个分档依据
           basis: BASIS_OPTIONS.some((b) => b.value === t.basis) ? t.basis : BASIS_OPTIONS.some((b) => b.value === saved.basis) ? saved.basis : 'net',
           seed: Number(t.seed) || newSeed(),
+          filter: { ...emptyFilter(), ...(t.filter && typeof t.filter === 'object' ? t.filter : legacy) },
           dayRules: (Array.isArray(t.dayRules) ? t.dayRules : []).map((d: any) => migrateAmount(d, emptyDayRule())),
         }))
         // 旧版默认留的空白档位
@@ -230,8 +238,7 @@ function loadPlan(): Plan {
       return p
     }
   } catch {}
-  // 充值日期菜单不按未充值天数筛
-  return mode.value === 'recharge' ? { ...defaultPlan(), minDays: '' } : defaultPlan()
+  return defaultPlan()
 }
 
 const plan = ref<Plan>(loadPlan())
@@ -258,8 +265,8 @@ const toNum = (s: string): number | null => {
   return Number.isFinite(n) ? n : null
 }
 
-function conditionText(): string {
-  const p = plan.value
+/** 档位筛选条件的文字：首充 12-01~12-05，未充值 ≥3天，按日历，累计充值 ≥1,000 */
+function filterText(f: TierFilter): string {
   const range = (label: string, min: string, max: string, unit = '天') => {
     const a = toNum(min)
     const b = toNum(max)
@@ -267,24 +274,23 @@ function conditionText(): string {
     if (a !== null && b !== null) return `${label} ${a}~${b}${unit}`
     return a !== null ? `${label} ≥${a}${unit}` : `${label} ≤${b}${unit}`
   }
-  const dateLabel = p.dateType === 'register' ? '注册' : '首充'
+  if (mode.value === 'recharge') return `近 ${RECHARGE_LOOKBACK_DAYS} 天有充值，${f.dayMode === 'calendar' ? '天数按日历' : '天数满24小时'}`
+  const dateLabel = f.dateType === 'register' ? '注册' : '首充'
   const dateText =
-    p.startDate && p.endDate
-      ? `${dateLabel} ${p.startDate}~${p.endDate}`
-      : p.startDate
-        ? `${dateLabel} ${p.startDate} 起`
-        : p.endDate
-          ? `${dateLabel} ${p.endDate} 前`
+    f.startDate && f.endDate
+      ? `${dateLabel} ${f.startDate}~${f.endDate}`
+      : f.startDate
+        ? `${dateLabel} ${f.startDate} 起`
+        : f.endDate
+          ? `${dateLabel} ${f.endDate} 前`
           : ''
   const parts = [
     dateText,
-    mode.value === 'recharge'
-      ? `近 ${RECHARGE_LOOKBACK_DAYS} 天有充值`
-      : range(p.inactiveType === 'login' ? '未登录' : '未充值', p.minDays, p.maxDays),
-    p.dayMode === 'calendar' ? '天数按日历' : '',
-    toNum(p.minTotalRecharge) !== null ? `累计充值 ≥${formatNumberWithCommas(toNum(p.minTotalRecharge)!)}` : '',
+    range(f.inactiveType === 'login' ? '未登录' : '未充值', f.minDays, f.maxDays),
+    f.dayMode === 'calendar' ? '按日历' : '满24小时',
+    toNum(f.minTotalRecharge) !== null ? `累计充值 ≥${formatNumberWithCommas(toNum(f.minTotalRecharge)!)}` : '',
   ].filter(Boolean)
-  return parts.length ? parts.join('，') : '全部首充会员'
+  return parts.join('，')
 }
 
 /** 最近 RECHARGE_LOOKBACK_DAYS 天的第一天（UTC+7） */
@@ -292,87 +298,125 @@ function rechargeLookbackStart(): string {
   return new Date(Date.now() + 7 * 3_600_000 - (RECHARGE_LOOKBACK_DAYS - 1) * 86_400_000).toISOString().slice(0, 10)
 }
 
+/** 档位的筛选条件 → 查数据的参数（按充值日期菜单只要最近有充值的会员，具体哪几天在档位细分里选） */
+function queryFilters(f: TierFilter) {
+  const recallMode = mode.value === 'recall'
+  return {
+    minNoRechargeDays: recallMode && f.inactiveType === 'recharge' ? toNum(f.minDays) : null,
+    maxNoRechargeDays: recallMode && f.inactiveType === 'recharge' ? toNum(f.maxDays) : null,
+    minNoLoginDays: recallMode && f.inactiveType === 'login' ? toNum(f.minDays) : null,
+    maxNoLoginDays: recallMode && f.inactiveType === 'login' ? toNum(f.maxDays) : null,
+    rechargeStartDate: recallMode ? null : rechargeLookbackStart(),
+    dayMode: f.dayMode,
+    minTotalRecharge: recallMode ? toNum(f.minTotalRecharge) : null,
+    dateType: f.dateType,
+    startDate: recallMode ? f.startDate || null : null,
+    endDate: recallMode ? f.endDate || null : null,
+  }
+}
+
+/** 每一档查出来的会员（userId → 行；天数按这一档的算法），和 plan.tiers 一一对应 */
+const tierRows = ref<Map<string, RecallRow>[]>([])
+
+/**
+ * 按每个档位自己的筛选条件去查会员（条件一样的档位只查一次），合在一起是名单的候选人；
+ * 进页面不自动查，保存档位 / 点「查询」才查
+ */
 async function query() {
-  isLoading.value = true
-  error.value = ''
   const p = plan.value
   const recallMode = mode.value === 'recall'
+  if (p.tiers.length === 0) {
+    clearRows()
+    return
+  }
+  isLoading.value = true
+  error.value = ''
   try {
-    const res: any = await window.browserAPI.tab6.queryAnalytics({
-      menu: 'recall',
-      filters: {
-        minNoRechargeDays: recallMode && p.inactiveType === 'recharge' ? toNum(p.minDays) : null,
-        maxNoRechargeDays: recallMode && p.inactiveType === 'recharge' ? toNum(p.maxDays) : null,
-        minNoLoginDays: recallMode && p.inactiveType === 'login' ? toNum(p.minDays) : null,
-        maxNoLoginDays: recallMode && p.inactiveType === 'login' ? toNum(p.maxDays) : null,
-        // 充值日期菜单：只要最近有充值的会员，具体哪几天在档位里选
-        rechargeStartDate: recallMode ? null : rechargeLookbackStart(),
-        dayMode: p.dayMode,
-        // 按充值日期菜单没有顶部筛选，全靠档位筛
-        minTotalRecharge: recallMode ? toNum(p.minTotalRecharge) : null,
-        dateType: p.dateType,
-        startDate: recallMode ? p.startDate || null : null,
-        endDate: recallMode ? p.endDate || null : null,
-      },
-    })
-    if (!res?.ok) {
-      // 对方电脑还是旧版本：共享服务的菜单白名单里没有 recall
-      if (/不允许查询这个页面/.test(String(res?.error))) {
-        throw new Error('对方电脑的程序还是旧版本，不支持「召回赠送」。请对方更新程序并重启后再试（或断开远程，用本机数据）')
+    const cache = new Map<string, any>()
+    const datas: any[] = []
+    for (const t of p.tiers) {
+      const filters = queryFilters(t.filter)
+      const key = JSON.stringify(filters)
+      if (!cache.has(key)) {
+        const res: any = await window.browserAPI.tab6.queryAnalytics({ menu: 'recall', filters })
+        if (!res?.ok) {
+          // 对方电脑还是旧版本：共享服务的菜单白名单里没有 recall
+          if (/不允许查询这个页面/.test(String(res?.error))) {
+            throw new Error('对方电脑的程序还是旧版本，不支持「召回赠送」。请对方更新程序并重启后再试（或断开远程，用本机数据）')
+          }
+          throw new Error(res?.error || '查询失败')
+        }
+        if (!res.data || !Array.isArray(res.data.rows)) {
+          throw new Error('对方电脑的程序版本较旧，还不支持召回筛选，请先更新对方程序')
+        }
+        cache.set(key, res.data)
       }
-      throw new Error(res?.error || '查询失败')
+      datas.push(cache.get(key))
     }
-    if (!res.data || !Array.isArray(res.data.rows)) {
-      throw new Error('对方电脑的程序版本较旧，还不支持召回筛选，请先更新对方程序')
-    }
-    rows.value = res.data.rows
+    tierRows.value = datas.map((d) => new Map((d.rows as RecallRow[]).map((r) => [r.userId, r])))
+    // 名单候选人：各档查出来的会员合在一起（同一个会员取排在前面那档的数据）
+    const union = new Map<string, RecallRow>()
+    for (const d of datas) for (const r of d.rows as RecallRow[]) if (!union.has(r.userId)) union.set(r.userId, r)
+    rows.value = [...union.values()]
+    const all = rows.value
     // 查数据的那台电脑（本机主进程或远程对方）还是旧版本：没有近两天平均充值
-    if (res.data.rows.length > 0 && res.data.rows[0].recentAvgRecharge === undefined) {
+    if (all.length > 0 && all[0].recentAvgRecharge === undefined) {
       error.value = '查数据的程序还是旧版本，没有「近两天平均充值」，按它分档的档位都不会命中。本机请完全退出程序再打开；连远程的请对方更新程序并重启'
     }
+    // 旧版本没有最后充值日总额
+    else if (all.length > 0 && all[0].lastDayRecharge === undefined && p.tiers.some((t) => t.basis === 'lastDayRecharge')) {
+      error.value = '查数据的程序还是旧版本，没有「最后充值日总额」，按它分档的档位都不会命中。本机请完全退出程序再打开；连远程的请对方更新程序并重启'
+    }
     // 旧版本不认识「某天~某天有充值」，查出来的是没按充值日期筛的会员
-    else if (!recallMode && !res.data.rechargeRange) {
+    else if (!recallMode && !datas[0].rechargeRange) {
       rows.value = []
+      tierRows.value = []
       error.value = '查数据的程序还是旧版本，不支持「某天~某天有充值」筛选。本机请完全退出程序再打开；连远程的请对方更新程序并重启'
     }
     // 旧版本没有充值日期：按充值日期细分的都不会命中
-    else if (
-      res.data.rows.length > 0 &&
-      res.data.rows[0].rechargeDates === undefined &&
-      p.tiers.some((t) => t.dayRules.some((d) => d.kind === 'date'))
-    ) {
+    else if (all.length > 0 && all[0].rechargeDates === undefined && p.tiers.some((t) => t.dayRules.some((d) => d.kind === 'date'))) {
       error.value = '查数据的程序还是旧版本，没有会员的充值日期，按「充值日期」细分的行都不会命中。本机请完全退出程序再打开；连远程的请对方更新程序并重启'
     }
     // 旧版本充值日期不带金额：按充值总额百分比算出来都是 0
     else if (
       !recallMode &&
       // 看数据本身：有充值日期的会员里没有一条带金额（日期:金额）才算旧版本
-      !res.data.rows.some((r: RecallRow) => (r.rechargeDates ?? '').includes(':')) &&
-      res.data.rows.some((r: RecallRow) => !!r.rechargeDates) &&
+      !all.some((r) => (r.rechargeDates ?? '').includes(':')) &&
+      all.some((r) => !!r.rechargeDates) &&
       p.tiers.some((t) => t.dayRules.some((d) => d.kind === 'date' && amountRange(d.rechargePct, d.rechargePctMax ?? '') !== null))
     ) {
       error.value = '查数据的程序还是旧版本，没有每天的充值金额，按充值总额百分比算出来都是 0。本机请完全退出程序再打开；连远程的请对方更新程序并重启'
     }
     // 旧版本没有每天的提现：按日期算的充提差 / 盈余率会把提现当 0
     else if (
-      res.data.rows.length > 0 &&
-      res.data.rows[0].withdrawDates === undefined &&
+      all.length > 0 &&
+      all[0].withdrawDates === undefined &&
       p.tiers.some((t) => (t.basis === 'net' || t.basis === 'surplus') && t.dayRules.some(isDatedRule))
     ) {
       error.value = '查数据的程序还是旧版本，没有每天的提现，按日期算的充提差 / 盈余率会把提现当成 0。本机请完全退出程序再打开；连远程的请对方更新程序并重启'
     }
     // 旧版本不认识「按日历算」，天数还是满 24 小时算的
-    else if (p.dayMode === 'calendar' && res.data.dayMode !== 'calendar') {
+    else if (p.tiers.some((t, i) => t.filter.dayMode === 'calendar' && datas[i].dayMode !== 'calendar')) {
       error.value = '查数据的程序还是旧版本，不支持「按日历算」天数，现在显示的还是满 24 小时算的。本机请完全退出程序再打开；连远程的请对方更新程序并重启'
     }
-    truncated.value = !!res.data.truncated
-    queriedText.value = conditionText()
+    truncated.value = datas.some((d) => !!d.truncated)
+    queriedText.value = [...new Set(p.tiers.map((t) => filterText(t.filter)))].join('；')
   } catch (err: any) {
     error.value = err?.message || String(err)
     rows.value = []
+    tierRows.value = []
   } finally {
     isLoading.value = false
   }
+}
+
+/** 清空查过的会员（进页面 / 换菜单 / 换站点不自动查，等保存档位或点「查询」） */
+function clearRows() {
+  rows.value = []
+  tierRows.value = []
+  queriedText.value = ''
+  error.value = ''
+  truncated.value = false
 }
 
 // ===== 超级加倍档次（对方 Tab5 本地表；超过 10 分钟没同步会先从后台重拉） =====
@@ -449,10 +493,7 @@ function switchMode(m: PanelMode) {
   // 导入配送不用筛选和档位
   if (m === 'import') return
   plan.value = loadPlan()
-  rows.value = []
-  queriedText.value = ''
-  error.value = ''
-  void query()
+  clearRows()
 }
 
 watch(
@@ -460,34 +501,35 @@ watch(
   () => {
     mode.value = loadMode()
     plan.value = loadPlan()
-    rows.value = []
-    queriedText.value = ''
-    if (mode.value !== 'import') void query()
+    clearRows()
     void loadRules()
   },
   { immediate: true }
 )
 
 // ===== 赠送方案 =====
-const daysLabel = computed(() => (plan.value.inactiveType === 'login' ? '未登录天数' : '未充值天数'))
-function basisMeta(basis: Basis) {
-  const b = BASIS_OPTIONS.find((x) => x.value === basis) || BASIS_OPTIONS[0]
-  return b.value === 'days' ? { ...b, label: daysLabel.value } : b
+/** 这一档按未充值还是未登录天数 */
+const daysLabelOf = (t: Tier) => (t.filter.inactiveType === 'login' ? '未登录天数' : '未充值天数')
+function basisMeta(t: Tier) {
+  const b = BASIS_OPTIONS.find((x) => x.value === t.basis) || BASIS_OPTIONS[0]
+  return b.value === 'days' ? { ...b, label: daysLabelOf(t) } : b
 }
 
-function basisValue(r: RecallRow, basis: Basis): number {
+function basisValue(r: RecallRow, t: Tier): number {
+  const basis = t.basis
   if (basis === 'days') {
-    const d = plan.value.inactiveType === 'login' ? r.noLoginDays : r.noRechargeDays
+    const d = userDays(r, t)
     return d === null ? NaN : d
   }
   if (basis === 'recharge') return r.totalRecharge
   if (basis === 'surplus') return Number((r.surplusRate * 100).toFixed(4))
   if (basis === 'avgRecharge') return r.recentAvgRecharge ?? NaN
+  if (basis === 'lastDayRecharge') return r.lastDayRecharge ?? NaN
   return r.netDiff
 }
 
 function tierLabel(t: Tier): string {
-  const unit = basisMeta(t.basis).unit
+  const unit = basisMeta(t).unit
   const a = toNum(t.min)
   const b = toNum(t.max)
   const f = (n: number) => (unit ? `${n}${unit}` : formatNumberWithCommas(n))
@@ -508,9 +550,9 @@ const inDayRange = (v: number, min: string, max: string) => {
   return (a === null || v >= a) && (b === null || v <= b)
 }
 
-/** 会员的天数（跟着筛选选的未充值 / 未登录走） */
-function userDays(r: RecallRow): number | null {
-  return plan.value.inactiveType === 'login' ? r.noLoginDays : r.noRechargeDays
+/** 会员的天数（跟着这一档筛选选的未充值 / 未登录走） */
+function userDays(r: RecallRow, t: Tier): number | null {
+  return t.filter.inactiveType === 'login' ? r.noLoginDays : r.noRechargeDays
 }
 
 interface Resolved {
@@ -519,6 +561,8 @@ interface Resolved {
   dayIdx: number
   /** 赠送金额范围，没填 = null（只送比例 / 下限） */
   amount: [number, number] | null
+  /** 命中这一档用的会员数据（天数按这一档的算法） */
+  row: RecallRow
 }
 
 /** 金额范围：只填一个 = 固定金额，都没填 = null */
@@ -595,24 +639,27 @@ function pctRangeText(d: DayRule): string {
   return r[0] === r[1] ? `${r[0]}%` : `${r[0]}~${r[1]}%`
 }
 
-function resolveTier(r: RecallRow): Resolved | null {
-  const days = userDays(r)
+function resolveTier(userId: string): Resolved | null {
   for (let i = 0; i < plan.value.tiers.length; i++) {
     const t = plan.value.tiers[i]
+    // 不符合这一档的筛选条件（这一档没查到这个会员）
+    const r = tierRows.value[i]?.get(userId)
+    if (!r) continue
+    const days = userDays(r, t)
     const basisOk = (row: RecallRow) => {
-      const v = basisValue(row, t.basis)
+      const v = basisValue(row, t)
       return !Number.isNaN(v) && inRange(v, t.min, t.max)
     }
     if (t.dayRules.length > 0) {
       // 有日期的细分行：累计充值 / 充提差按这一行的日期算，再看在不在档位范围里
       const j = t.dayRules.findIndex((d) => dayRuleHit(r, d, days) && basisOk(scopedRow(r, d)) && dayRuleAmount(r, d) !== null)
       if (j < 0) continue
-      return { tierIdx: i, dayIdx: j, amount: dayRuleAmount(r, t.dayRules[j]) }
+      return { tierIdx: i, dayIdx: j, amount: dayRuleAmount(r, t.dayRules[j]), row: r }
     }
     if (!basisOk(r)) continue
     const amount = amountRange(t.amountMin, t.amountMax)
     if (amount !== null || toNum(t.percent) !== null || toNum(t.floor) !== null) {
-      return { tierIdx: i, dayIdx: -1, amount }
+      return { tierIdx: i, dayIdx: -1, amount, row: r }
     }
   }
   return null
@@ -636,8 +683,9 @@ function randRange(t: Tier): [number, number] | null {
 function calcBonus(r: RecallRow, t: Tier, amount: number): number {
   let bonus = amount
   const pct = toNum(t.percent)
-  // 比例按充提差算，会员赢钱（充提差 ≤ 0）时比例部分为 0
-  if (pct !== null && r.netDiff > 0) bonus += (r.netDiff * pct) / 100
+  // 比例按充提差算，会员赢钱（充提差 ≤ 0）时比例部分为 0；按最后充值日总额分档的按那天充值总额算
+  const pctBaseAmount = t.basis === 'lastDayRecharge' ? r.lastDayRecharge ?? 0 : r.netDiff
+  if (pct !== null && pctBaseAmount > 0) bonus += (pctBaseAmount * pct) / 100
   const floor = toNum(t.floor)
   if (floor !== null && bonus < floor) bonus = floor
   const cap = toNum(t.cap)
@@ -715,8 +763,9 @@ type MatchedRow = RecallRow & {
 
 /** 命中档位后的全部会员（抽次数、抽金额前） */
 const matchedRows = computed<MatchedRow[]>(() =>
-  rows.value.map((r) => {
-    const res = resolveTier(r)
+  rows.value.map((u) => {
+    const res = resolveTier(u.userId)
+    const r = res?.row ?? u
     const d = res && res.dayIdx >= 0 ? plan.value.tiers[res.tierIdx].dayRules[res.dayIdx] : null
     return {
       ...scopedRow(r, d),
@@ -913,6 +962,8 @@ function openTierDialog(i = -1) {
   const src = i >= 0 ? plan.value.tiers[i] : emptyTier()
   draft.value = JSON.parse(JSON.stringify(src))
   // 新档位默认带一行天数细分，方便直接填 1~3 天
+  // 新档位的筛选条件沿用上一档的
+  if (i < 0 && plan.value.tiers.length > 0) draft.value.filter = { ...plan.value.tiers[plan.value.tiers.length - 1].filter }
   if (i < 0) draft.value.dayRules = [{ ...emptyDayRule(), kind: mode.value === 'recharge' ? 'date' : 'days' }]
   editingIdx.value = i
 }
@@ -936,17 +987,22 @@ function saveTier() {
   if (editingIdx.value !== null && editingIdx.value >= 0) plan.value.tiers.splice(editingIdx.value, 1, t)
   else plan.value.tiers.push(t)
   closeTierDialog()
-  // 按充值日期菜单的会员全靠档位筛：保存后重新拉一次最新充值，名单马上按新档位出来
-  if (mode.value === 'recharge') void query()
+  // 会员按档位里的条件筛：保存后按新条件重新查，名单马上出来
+  void query()
 }
 function removeTier(i: number) {
   plan.value.tiers.splice(i, 1)
+  // 查过的会员跟着档位走，不用重查
+  if (tierRows.value.length > i) tierRows.value.splice(i, 1)
+  if (plan.value.tiers.length === 0) clearRows()
 }
 function moveTier(i: number, delta: number) {
   const j = i + delta
   if (j < 0 || j >= plan.value.tiers.length) return
   const list = plan.value.tiers
   ;[list[i], list[j]] = [list[j], list[i]]
+  const tr = tierRows.value
+  if (tr.length > Math.max(i, j)) [tr[i], tr[j]] = [tr[j], tr[i]]
 }
 
 const rangeText = (min: string, max: string, unit = '') => {
@@ -976,6 +1032,7 @@ const timesText = (t: Tier) =>
   !t.timesMin && !t.timesMax ? '1 次' : t.timesMin && t.timesMax && t.timesMin !== t.timesMax ? `${t.timesMin}~${t.timesMax} 次` : `${t.timesMin || t.timesMax} 次`
 function resetPlan() {
   plan.value = defaultPlan()
+  clearRows()
 }
 /** 细分行的条件文字：1~3天 / 12-01~12-02 充值 */
 const dayRuleText = (d: DayRule) =>
@@ -1011,7 +1068,7 @@ function exportExcel() {
   const withRange = mode.value === 'recharge'
   const headers = [
     '会员ID', '账号', '注册渠道', 'VIP', '注册时间', '首充时间', '首充金额', '累计充值', '累计提现', '充提差', '盈余率',
-    '余额', '充值笔数', '近两天平均充值', '最后充值时间', '未充值天数', '最后登录时间', '未登录天数', '命中档位', '档次ID', '档次名称', '档次占比', '第几次', ...(withRange ? ['区间充值 / 首充'] : []), '赠送金额',
+    '余额', '充值笔数', '近两天平均充值', '最后充值日总额', '最后充值时间', '未充值天数', '最后登录时间', '未登录天数', '命中档位', '档次ID', '档次名称', '档次占比', '第几次', ...(withRange ? ['区间充值 / 首充'] : []), '赠送金额',
   ]
   const title: ExcelCellItem[] = [
     {
@@ -1035,11 +1092,12 @@ function exportExcel() {
     r.balance,
     r.rechargeCount,
     r.recentAvgRecharge,
+    r.lastDayRecharge ?? '-',
     r.lastRechargeFromFirst ? `${r.lastRechargeTime}（早于本地记录）` : r.lastRechargeTime,
     r.noRechargeDays,
     r.lastLoginTime || '-',
     r.noLoginDays ?? '-',
-    r.tierIdx >= 0 ? `${tierText(r.tierIdx, r.dayIdx)}（${basisMeta(plan.value.tiers[r.tierIdx].basis).label} ${tierLabel(plan.value.tiers[r.tierIdx])}）` : '未命中',
+    r.tierIdx >= 0 ? `${tierText(r.tierIdx, r.dayIdx)}（${basisMeta(plan.value.tiers[r.tierIdx]).label} ${tierLabel(plan.value.tiers[r.tierIdx])}）` : '未命中',
     r.ruleId || '',
     ruleName(r.ruleId),
     ratiosText(r.ruleRatios),
@@ -1085,73 +1143,23 @@ function exportExcel() {
       :reload-stats="loadSentStats"
     />
     <template v-else>
-    <div v-if="mode === 'recharge'" class="mode-status">
+    <!-- 查询状态：会员按每个档位里的筛选条件查，进来不自动查 -->
+    <div class="mode-status">
       <template v-if="error"><span class="text-red">⚠️ {{ error }}</span></template>
-      <template v-else-if="isLoading">正在取近 {{ RECHARGE_LOOKBACK_DAYS }} 天有充值的会员...</template>
-      <template v-else>
-        近 {{ RECHARGE_LOOKBACK_DAYS }} 天有充值的会员 <b class="highlight-blue">{{ formatNumberWithCommas(rows.length) }}</b> 人，按下面档位里的充值日期筛
-        <span v-if="truncated" class="text-red">（人数太多只取了前 {{ formatNumberWithCommas(rows.length) }} 人）</span>
+      <template v-else-if="isLoading">正在按档位条件查会员...</template>
+      <template v-else-if="plan.tiers.length === 0">先「＋ 加档位」，在档位弹窗里填筛选条件，保存后按条件查会员</template>
+      <template v-else-if="queriedText">
+        符合档位条件的会员 <b class="highlight-blue">{{ formatNumberWithCommas(rows.length) }}</b> 人（只看首充过的会员；{{ queriedText }}）
+        <span v-if="truncated" class="text-red">，人数太多只取了前面一部分，请收紧条件</span>
       </template>
-      <button class="btn-mini" :disabled="isLoading" @click="query">🔄 刷新</button>
-    </div>
-    <!-- ① 筛选 -->
-    <div v-if="mode === 'recall'" class="panel-card">
-      <div class="panel-header">
-        <span>① 筛选用户（只看首充过的会员）</span>
-        <button class="btn-mini" :disabled="isLoading" @click="query">{{ isLoading ? '查询中...' : '🔍 查询' }}</button>
-      </div>
-      <div class="cond-grid">
-        <div class="cond">
-          <select v-model="plan.dateType" class="select-input">
-            <option value="firstRecharge">首充日期</option>
-            <option value="register">注册日期</option>
-          </select>
-          <input v-model="plan.startDate" type="date" class="date-input" />
-          <span class="cond-sep">~</span>
-          <input v-model="plan.endDate" type="date" class="date-input" />
-          <button v-if="plan.startDate || plan.endDate" class="btn-mini" @click="plan.startDate = ''; plan.endDate = ''">不限</button>
-        </div>
-        <div class="cond">
-          <template v-if="mode === 'recall'">
-            <select v-model="plan.inactiveType" class="select-input">
-              <option value="recharge">距今未充值</option>
-              <option value="login">距今未登录</option>
-            </select>
-            <input v-model="plan.minDays" class="num-input" placeholder="不限" @keydown.enter="query" />
-            <span class="cond-sep">~</span>
-            <input v-model="plan.maxDays" class="num-input" placeholder="不限" @keydown.enter="query" />
-            <span class="cond-unit">天</span>
-          </template>
-          <span v-else class="cond-label">未充值天数（档位细分用）</span>
-          <select
-            v-model="plan.dayMode"
-            class="select-input"
-            title="满24小时：最后时间到现在每满 24 小时算 1 天；按日历：按日期相差几天（UTC+7），昨天的今天就算 1 天"
-            @change="query"
-          >
-            <option value="hours">满24小时算1天</option>
-            <option value="calendar">按日历算</option>
-          </select>
-        </div>
-        <label class="cond">
-          <span class="cond-label">累计充值 ≥</span>
-          <input v-model="plan.minTotalRecharge" class="num-input wide" placeholder="不限" @keydown.enter="query" />
-        </label>
-      </div>
-      <div class="panel-note">
-        <template v-if="error"><span class="text-red">⚠️ {{ error }}</span></template>
-        <template v-else-if="queriedText">
-          符合条件 <b class="highlight-blue">{{ formatNumberWithCommas(rows.length) }}</b> 人（{{ queriedText }}）
-          <span v-if="truncated" class="text-red">，人数太多只取了前 {{ formatNumberWithCommas(rows.length) }} 人，请收紧条件</span>
-        </template>
-        <template v-else>改好条件后点「查询」</template>
-      </div>
+      <template v-else>还没查询：保存 / 编辑档位后会按档位条件查，或点右边「查询」</template>
+      <button class="btn-mini" :disabled="isLoading || plan.tiers.length === 0" @click="query">{{ isLoading ? '查询中...' : '🔍 查询' }}</button>
     </div>
 
     <!-- ② 赠送方案 -->
     <div class="panel-card">
       <div class="panel-header">
-        <span>② 赠送金额方案</span>
+        <span>① 赠送金额方案</span>
         <div class="header-tools">
           <span class="tool-label">金额取整到</span>
           <select v-model.number="plan.roundTo" class="select-input">
@@ -1171,7 +1179,7 @@ function exportExcel() {
             <tr>
               <th>档位</th>
               <th>分档条件</th>
-              <th>{{ daysLabel }} → 赠送金额</th>
+              <th>天数 / 日期细分 → 赠送金额</th>
               <th>赠送次数</th>
               <th>额外：比例 / 下限 / 封顶 / 随机加</th>
               <th class="text-right">人数 / 条数</th>
@@ -1185,7 +1193,10 @@ function exportExcel() {
             </tr>
             <tr v-for="(t, i) in plan.tiers" :key="i" class="tier-row">
               <td class="mono">第 {{ i + 1 }} 档</td>
-              <td class="mono">{{ basisMeta(t.basis).label }} {{ rangeText(t.min, t.max, basisMeta(t.basis).unit) }}</td>
+              <td class="mono">
+                {{ basisMeta(t).label }} {{ rangeText(t.min, t.max, basisMeta(t).unit) }}
+                <div class="text-muted text-xs">{{ filterText(t.filter) }}</div>
+              </td>
               <td>
                 <template v-if="t.dayRules.length > 0">
                   <div v-for="(d, j) in t.dayRules" :key="j" class="day-line">
@@ -1200,7 +1211,7 @@ function exportExcel() {
               </td>
               <td class="mono">{{ timesText(t) }}</td>
               <td class="mono">
-                {{ t.percent ? `+${t.percent}%` : '-' }} / {{ t.floor ? amountText(t.floor) : '-' }} /
+                {{ t.percent ? `+${t.percent}%${t.basis === 'lastDayRecharge' ? '（最后充值日总额）' : ''}` : '-' }} / {{ t.floor ? amountText(t.floor) : '-' }} /
                 {{ t.cap ? amountText(t.cap) : '不封顶' }} / {{ t.randMin || t.randMax ? `+${t.randMin || 0}~${t.randMax || t.randMin}` : '-' }}
                 <div class="text-muted text-xs">档次占比 {{ ratioRangeText(t) || '不分配档次' }}</div>
                 <div v-if="biasText(t)" class="text-muted text-xs">盈余率 {{ biasText(t) }}</div>
@@ -1222,7 +1233,7 @@ function exportExcel() {
       <div class="tier-actions">
         <button class="btn-mini" @click="openTierDialog()">＋ 加档位</button>
         <span class="text-muted text-xs">
-          从上往下命中第一个满足的档位（下限 ≤ 值 &lt; 上限，空 = 不限）；档位里按{{ daysLabel }}细分，如 1~1 天、2~3 天、4~7 天各送什么（天数两头都算）。
+          从上往下命中第一个满足的档位（下限 ≤ 值 &lt; 上限，空 = 不限）；档位里按未充值 / 未登录天数细分，如 1~1 天、2~3 天、4~7 天各送什么（天数两头都算）。
           赠送次数 1~2 = 每个会员随机送 1 或 2 次，名单出现对应条数，点「重新随机」重抽；盈余率 = 充提差 ÷ 累计充值。方案自动保存在这台电脑。
         </span>
       </div>
@@ -1276,16 +1287,61 @@ function exportExcel() {
           <button class="modal-close" @click="closeTierDialog">×</button>
         </div>
         <div class="modal-body">
+          <div class="form-section">
+            <div class="form-section-title">
+              筛选会员
+              <span class="text-muted text-xs">（只看首充过的会员；保存后按这里的条件去查，每档可以不一样）</span>
+            </div>
+            <div class="cond-grid">
+              <div v-if="mode === 'recall'" class="cond">
+                <select v-model="draft.filter.dateType" class="select-input">
+                  <option value="firstRecharge">首充日期</option>
+                  <option value="register">注册日期</option>
+                </select>
+                <input v-model="draft.filter.startDate" type="date" class="date-input" />
+                <span class="cond-sep">~</span>
+                <input v-model="draft.filter.endDate" type="date" class="date-input" />
+                <button v-if="draft.filter.startDate || draft.filter.endDate" class="btn-mini" @click="draft.filter.startDate = ''; draft.filter.endDate = ''">不限</button>
+              </div>
+              <div class="cond">
+                <template v-if="mode === 'recall'">
+                  <select v-model="draft.filter.inactiveType" class="select-input">
+                    <option value="recharge">距今未充值</option>
+                    <option value="login">距今未登录</option>
+                  </select>
+                  <input v-model="draft.filter.minDays" class="num-input" placeholder="不限" />
+                  <span class="cond-sep">~</span>
+                  <input v-model="draft.filter.maxDays" class="num-input" placeholder="不限" />
+                  <span class="cond-unit">天</span>
+                </template>
+                <span v-else class="cond-label">未充值天数（细分用）</span>
+                <select
+                  v-model="draft.filter.dayMode"
+                  class="select-input"
+                  title="满24小时：最后时间到现在每满 24 小时算 1 天；按日历：按日期相差几天（UTC+7），昨天的今天就算 1 天"
+                >
+                  <option value="hours">满24小时算1天</option>
+                  <option value="calendar">按日历算</option>
+                </select>
+              </div>
+              <label v-if="mode === 'recall'" class="cond">
+                <span class="cond-label">累计充值 ≥</span>
+                <input v-model="draft.filter.minTotalRecharge" class="num-input wide" placeholder="不限" />
+              </label>
+            </div>
+          </div>
+
           <div class="form-row">
             <select v-model="draft.basis" class="select-input">
-              <option v-for="b in BASIS_OPTIONS" :key="b.value" :value="b.value">{{ b.value === 'days' ? daysLabel : b.label }}</option>
+              <option v-for="b in BASIS_OPTIONS" :key="b.value" :value="b.value">{{ b.value === 'days' ? daysLabelOf(draft) : b.label }}</option>
             </select>
             <input v-model="draft.min" class="num-input wide" placeholder="不限" />
             <span class="cond-sep">≤ 值 &lt;</span>
             <input v-model="draft.max" class="num-input wide" placeholder="不限" />
-            <span class="cond-unit">{{ basisMeta(draft.basis).unit }}</span>
+            <span class="cond-unit">{{ basisMeta(draft).unit }}</span>
             <span class="text-muted text-xs">
-              都空 = 所有会员<template v-if="draft.basis === 'avgRecharge'">；近两天平均充值 = 最后一次充值那天和前一天的成功充值 ÷ 笔数</template>
+              都空 = 所有会员<template v-if="draft.basis === 'avgRecharge'">；近两天平均充值 = 最后一次充值那天和前一天的成功充值 ÷ 笔数</template
+              ><template v-else-if="draft.basis === 'lastDayRecharge'">；最后充值日总额 = 最后一次充值那天（按日历，UTC+7）的成功充值合计，下面「额外 %」按它算</template>
             </span>
           </div>
 
@@ -1308,7 +1364,7 @@ function exportExcel() {
                 <tr v-for="(d, j) in draft.dayRules" :key="j">
                   <td class="times-cell">
                     <select v-model="d.kind" class="select-input">
-                      <option value="days">{{ daysLabel }}</option>
+                      <option value="days">{{ daysLabelOf(draft) }}</option>
                       <option value="date">充值日期</option>
                       <option v-if="mode === 'recharge' || d.kind === 'firstDeposit'" value="firstDeposit">首充日期</option>
                     </select>
@@ -1417,7 +1473,7 @@ function exportExcel() {
 
           <div class="form-row">
             <span class="form-label">额外</span>
-            <span class="cond-unit">+ 充提差 ×</span>
+            <span class="cond-unit">+ {{ draft.basis === 'lastDayRecharge' ? '最后充值日总额' : '充提差' }} ×</span>
             <input v-model="draft.percent" class="num-input short" placeholder="不用" />
             <span class="cond-unit">%，封顶</span>
             <input v-model="draft.cap" class="num-input wide" placeholder="不封顶" />
@@ -1458,7 +1514,7 @@ function exportExcel() {
     <div class="panel-card">
       <div class="panel-header">
         <span>
-          ③ 赠送名单：<b class="highlight-blue">{{ formatNumberWithCommas(computedRows.length) }}</b> 条（{{ formatNumberWithCommas(userCount) }} 人），
+          ② 赠送名单：<b class="highlight-blue">{{ formatNumberWithCommas(computedRows.length) }}</b> 条（{{ formatNumberWithCommas(userCount) }} 人），
           赠送合计 <b class="text-emerald">{{ formatNumberWithCommas(totalBonus) }}</b>
         </span>
         <div class="header-tools">
@@ -1483,6 +1539,7 @@ function exportExcel() {
               <th class="text-right" :title="SCOPE_TH">盈余率</th>
               <th class="text-right">余额</th>
               <th class="text-right">近两天均充</th>
+              <th class="text-right" title="最后一次充值那天（按日历，UTC+7）的成功充值合计">最后充值日总额</th>
               <th>最后充值</th>
               <th class="text-right">未充值</th>
               <th>最后登录</th>
@@ -1499,15 +1556,15 @@ function exportExcel() {
           </thead>
           <tbody>
             <tr v-if="isLoading">
-              <td colspan="23" class="empty-cell">查询中...</td>
+              <td colspan="24" class="empty-cell">查询中...</td>
             </tr>
             <tr v-else-if="computedRows.length === 0">
-              <td colspan="23" class="empty-cell">
+              <td colspan="24" class="empty-cell">
                 {{ rows.length > 0 ? '没有会员命中赠送档位，请检查方案' : '没有符合条件的会员' }}
               </td>
             </tr>
             <template v-else>
-              <tr v-if="padTop > 0" class="pad-row" :style="{ height: `${padTop}px` }"><td colspan="23"></td></tr>
+              <tr v-if="padTop > 0" class="pad-row" :style="{ height: `${padTop}px` }"><td colspan="24"></td></tr>
               <tr v-for="{ row: r, index: i } in visibleRows" :key="r.rowKey" :style="{ height: `${LIST_ROW_HEIGHT}px` }">
                 <td class="mono">{{ i + 1 }}</td>
                 <td class="mono">{{ r.userId }}</td>
@@ -1527,6 +1584,7 @@ function exportExcel() {
                 >
                   {{ r.recentAvgRecharge === undefined ? "-" : formatNumberWithCommas(r.recentAvgRecharge) }}
                 </td>
+                <td class="text-right mono">{{ r.lastDayRecharge === undefined ? '-' : formatNumberWithCommas(r.lastDayRecharge) }}</td>
                 <td class="mono" :title="r.lastRechargeFromFirst ? '本地没有这个会员的充值记录（早于同步起点），按首充时间算' : ''">
                   {{ r.lastRechargeTime }}<span v-if="r.lastRechargeFromFirst" class="text-muted">*</span>
                 </td>
@@ -1544,7 +1602,7 @@ function exportExcel() {
                   <span v-if="sentText(r.account)" class="sent-badge">✔ {{ sentText(r.account) }}</span>
                 </td>
               </tr>
-              <tr v-if="padBottom > 0" class="pad-row" :style="{ height: `${padBottom}px` }"><td colspan="23"></td></tr>
+              <tr v-if="padBottom > 0" class="pad-row" :style="{ height: `${padBottom}px` }"><td colspan="24"></td></tr>
             </template>
           </tbody>
         </table>
