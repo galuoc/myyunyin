@@ -184,16 +184,17 @@ interface OpenPage {
   stale: boolean
 }
 let pageSeq = 0
-function newPage(menu: Tab6Menu, from?: OpenPage | null, sub?: OpsSubTab): OpenPage {
+function newPage(menu: Tab6Menu, sub?: OpsSubTab): OpenPage {
   return {
     id: ++pageSeq,
     menu,
     nonce: 0,
     data: null,
     remoteTab3: null,
-    startDate: from?.startDate ?? getUtc7DateByOffset(-29),
-    endDate: from?.endDate ?? getUtc7DateByOffset(0),
-    quickRange: from?.quickRange ?? '30d',
+    // 右上角日期默认今天
+    startDate: getUtc7DateByOffset(0),
+    endDate: getUtc7DateByOffset(0),
+    quickRange: 'today',
     opsSubTab: sub ?? 'abuse',
     rawSource: 'recharges',
     rawKeyword: '',
@@ -349,11 +350,10 @@ async function restoreScroll() {
   if (mainBodyRef.value) mainBodyRef.value.scrollTop = activePage.value.scrollTop
 }
 
-/** 左边菜单：重新打开（已经开着就整页重建、重查、回到顶部，日期跟当前页面走） */
+/** 左边菜单：重新打开（已经开着就整页重建、重查、回到顶部，日期回到默认的今天） */
 function handleSwitchMenu(menu: Tab6Menu, sub?: OpsSubTab) {
   saveScroll()
-  const cur = activePage.value
-  const fresh = newPage(menu, cur, sub)
+  const fresh = newPage(menu, sub)
   const idx = pages.value.findIndex((p) => p.menu === menu)
   if (idx >= 0) {
     fresh.id = pages.value[idx].id
@@ -461,6 +461,9 @@ function applyQuickRange(range: 'today' | 'yesterday' | '7d' | '30d' | '90d') {
 
 /** 「按注册来源查会员」表自己查 */
 const querySourceMembers = (input: { menu: 'sourceMembers'; startDate: string; endDate: string; filters: Record<string, any> }) =>
+  window.browserAPI.tab6.queryAnalytics(input)
+/** 优惠彩金结构「时段对比」自己查两段时间 */
+const queryRewards = (input: { menu: 'rewards'; startDate: string; endDate: string }) =>
   window.browserAPI.tab6.queryAnalytics(input)
 
 async function loadAnalytics() {
@@ -911,7 +914,13 @@ onMounted(async () => {
               :query="querySourceMembers"
             />
 
-            <Tab5RewardsPanel v-else-if="p.menu === 'rewards'" :data="p.data" />
+            <Tab5RewardsPanel
+              v-else-if="p.menu === 'rewards'"
+              :data="p.data"
+              :start-date="p.startDate"
+              :end-date="p.endDate"
+              :query="queryRewards"
+            />
 
             <Tab6RecallClaimsPanel
               v-else-if="p.menu === 'recallClaims'"

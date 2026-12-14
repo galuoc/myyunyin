@@ -27,6 +27,16 @@ const ACTIVITY_SON_LABELS: Record<number, string> = {
 /** VIP 领取（taskType=2）没有子类型，按来源文案（任务名，如「VIP领取 / VIP升级」）再拆成多行 */
 const VIP_SUB_SQL = `CASE WHEN task_type = 2 THEN task_name ELSE '' END`
 
+/** 没拆的「活动领取」/ 拆出来的每日任务：行名要列出实际任务名，分组时顺便收集（省掉单独扫一遍） */
+const NAMES_SQL = `json_group_array(DISTINCT CASE
+  WHEN task_type = 6 AND task_son_type NOT IN (${ACTIVITY_SPLIT_SON_TYPES.join(',')})
+    OR task_type = 10 AND task_son_type IN (${DAILY_TASK_SPLIT_SON_TYPES.join(',')})
+  THEN task_name END)`
+
+/** 领取时间落在 [startDate, endDate] 内：用字符串区间比较走 idx_rewards_cov_get（substr 会让索引失效） */
+const GET_TIME_RANGE_SQL = `get_time >= ? AND get_time < ?`
+const getTimeRangeArgs = (startDate: string, endDate: string) => [startDate, `${endDate}~`]
+
 /**
  * 优惠类型分布与会员排行
  */
@@ -64,7 +74,8 @@ export class RankingAnalytics {
            COUNT(*) AS totalCount,
            SUM(CASE WHEN is_claimed = 1 THEN 1 ELSE 0 END) AS claimedCount,
            COUNT(DISTINCT user_account) AS uniqueUsers,
-           COALESCE(SUM(prize_amount), 0) AS totalAmount
+           COALESCE(SUM(prize_amount), 0) AS totalAmount,
+           ${NAMES_SQL} AS names
          FROM rewards
          WHERE event_date >= ? AND event_date <= ? AND ${REWARD_NOT_TEST_SQL}
          GROUP BY colKey, sub
@@ -93,13 +104,13 @@ export class RankingAnalytics {
         `SELECT ${ACTIVITY_COL_KEY_SQL} AS colKey,
                 ${VIP_SUB_SQL} AS sub,
                 COUNT(DISTINCT NULLIF(COALESCE(NULLIF(user_id, ''), user_account), '')) AS claimedUsers,
-                COALESCE(SUM(prize_amount), 0) AS claimedAmount
+                COALESCE(SUM(prize_amount), 0) AS claimedAmount,
+                ${NAMES_SQL} AS names
          FROM rewards
-         WHERE is_claimed = 1 AND get_time != '' AND substr(get_time, 1, 10) >= ? AND substr(get_time, 1, 10) <= ?
-           AND ${REWARD_NOT_TEST_SQL}
+         WHERE is_claimed = 1 AND ${GET_TIME_RANGE_SQL} AND ${REWARD_NOT_TEST_SQL}
          GROUP BY colKey, sub`
       )
-      .all(startDate, endDate)
+      .all(...getTimeRangeArgs(startDate, endDate))
     const keyOf = (r: any) => `${Number(r.colKey)}|${String(r.sub ?? '')}`
     const claimedByKey = new Map(claimedRows.map((r) => [keyOf(r), r]))
     // 区间内没发、只有领取的类型也要列出来
@@ -108,23 +119,21 @@ export class RankingAnalytics {
         rows.push({ colKey: c.colKey, sub: c.sub, totalCount: 0, claimedCount: 0, uniqueUsers: 0, totalAmount: 0 })
     }
 
-    // 没拆的「活动领取」/ 拆出来的每日任务，名字取库里实际的任务名（发放或领取在区间内）
-    const nameRows: any[] = this.db
-      .prepare(
-        `SELECT DISTINCT ${ACTIVITY_COL_KEY_SQL} AS colKey, task_name AS name FROM rewards
-         WHERE (task_type = 6 AND task_son_type NOT IN (${ACTIVITY_SPLIT_SON_TYPES.join(',')})
-             OR task_type = 10 AND task_son_type IN (${DAILY_TASK_SPLIT_SON_TYPES.join(',')}))
-           AND ((event_date >= ? AND event_date <= ?)
-             OR (is_claimed = 1 AND get_time != '' AND substr(get_time, 1, 10) >= ? AND substr(get_time, 1, 10) <= ?))`
-      )
-      .all(startDate, endDate, startDate, endDate)
+    // 没拆的「活动领取」/ 拆出来的每日任务，名字取库里实际的任务名（发放或领取在区间内，两个查询分组时已收集）
     const namesByKey = new Map<number, string[]>()
-    for (const r of nameRows) {
-      // 「活动领取 / 幸运转盘活动 / 幸运转盘」取最后一段，去掉「任务中心-」
-      const name = String(r.name || '').split('/').pop()!.trim().replace(/^任务中心-/, '')
-      const list = namesByKey.get(Number(r.colKey)) ?? []
-      if (name && !list.includes(name)) list.push(name)
-      namesByKey.set(Number(r.colKey), list)
+    for (const r of [...rows, ...claimedRows]) {
+      let names: unknown[] = []
+      try {
+        names = r.names ? JSON.parse(String(r.names)) : []
+      } catch {}
+      for (const raw of names) {
+        // 「活动领取 / 幸运转盘活动 / 幸运转盘」取最后一段，去掉「任务中心-」
+        const name = String(raw ?? '').split('/').pop()!.trim().replace(/^任务中心-/, '')
+        if (!name) continue
+        const list = namesByKey.get(Number(r.colKey)) ?? []
+        if (!list.includes(name)) list.push(name)
+        namesByKey.set(Number(r.colKey), list)
+      }
     }
     const labelOf = (colKey: number, sub: string) => {
       // VIP 领取按来源文案拆：「VIP领取 / VIP升级」→「VIP领取 · VIP升级」
@@ -147,6 +156,8 @@ export class RankingAnalytics {
       const totalAmount = Number(Number(r.totalAmount ?? 0).toFixed(2))
       const c = claimedByKey.get(keyOf(r))
       return {
+        /** 行的稳定键（时段对比按它配对；活动名列在 label 里，两段时间可能不同） */
+        key: keyOf(r),
         taskType,
         taskSonType,
         label: labelOf(colKey, String(r.sub ?? '')),
@@ -167,6 +178,7 @@ export class RankingAnalytics {
     if (rechargeGift) {
       const users = rechargeGift.users
       result.push({
+        key: 'rechargeGift',
         taskType: RECHARGE_GIFT_COL_KEY,
         taskSonType: 0,
         label: '笔笔充值笔笔送 (充值优惠)',
@@ -188,6 +200,7 @@ export class RankingAnalytics {
     {
       const uniqueUsers = Number(patron?.uniqueUsers ?? 0)
       result.push({
+        key: 'patron',
         taskType: 15,
         taskSonType: 0,
         label: '养客（手动开启预设金额）',

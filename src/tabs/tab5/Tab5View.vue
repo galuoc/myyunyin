@@ -154,6 +154,9 @@ function applyQuickRange(range: 'today' | 'yesterday' | '7d' | '30d' | '90d') {
 /** 「按注册来源查会员」表自己查 */
 const querySourceMembers = (input: { menu: 'sourceMembers'; startDate: string; endDate: string; filters: Record<string, any> }) =>
   window.browserAPI.tab5.queryAnalytics(input)
+/** 优惠彩金结构「时段对比」自己查两段时间 */
+const queryRewards = (input: { menu: 'rewards'; startDate: string; endDate: string }) =>
+  window.browserAPI.tab5.queryAnalytics(input)
 
 async function loadAnalytics() {
   if (!window.browserAPI?.tab5) return
@@ -631,6 +634,9 @@ onUnmounted(() => {
         <Tab5RewardsPanel
           v-else-if="activeMenu === 'rewards'"
           :data="analyticsData"
+          :start-date="startDate"
+          :end-date="endDate"
+          :query="queryRewards"
         />
 
         <Tab5UsersRankPanel

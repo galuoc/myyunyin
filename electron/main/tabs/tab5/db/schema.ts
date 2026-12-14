@@ -120,7 +120,9 @@ function createTablesAndMigrate(db: DatabaseSync): void {
       currency TEXT NOT NULL DEFAULT '',
       updated_at INTEGER NOT NULL DEFAULT 0
     );
-    CREATE INDEX IF NOT EXISTS idx_rewards_event_date ON rewards(event_date, task_type, task_son_type);
+    -- 优惠彩金结构按发放日 / 领取时间分组汇总：两个覆盖索引，查询不用回表（索引前缀和原 idx_rewards_event_date 一样，旧索引在迁移里删掉）
+    CREATE INDEX IF NOT EXISTS idx_rewards_cov_date ON rewards(event_date, task_type, task_son_type, is_claimed, prize_amount, user_id, user_account, task_name);
+    CREATE INDEX IF NOT EXISTS idx_rewards_cov_get ON rewards(is_claimed, get_time, task_type, task_son_type, prize_amount, user_id, user_account, task_name);
     CREATE INDEX IF NOT EXISTS idx_rewards_event_ts ON rewards(event_ts);
     CREATE INDEX IF NOT EXISTS idx_rewards_user ON rewards(user_account, event_date);
     CREATE INDEX IF NOT EXISTS idx_rewards_get_time ON rewards(get_time);
@@ -350,6 +352,10 @@ function createTablesAndMigrate(db: DatabaseSync): void {
   try {
     db.exec(`ALTER TABLE users ADD COLUMN is_test INTEGER NOT NULL DEFAULT 0;`)
   } catch {}
+  // 排除测试会员的子查询（user_id / account NOT IN (... WHERE is_test = 1)）走这个索引，不再每次扫整张会员表
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_users_test ON users(is_test, user_id, account);`)
+  // idx_rewards_cov_date 已覆盖原来的 (event_date, task_type, task_son_type)
+  db.exec(`DROP INDEX IF EXISTS idx_rewards_event_date;`)
   // 以前导入会员报表时，Excel 数字单元格里的会员 ID 存成了 6.2106378E7 这种写法，和同步来的 62106378 成了两个会员：
   // 已有正常 ID 的，把测试层级标记和空着的渠道补过去，再删掉这一行；没有的，把 ID 改回整数
   try {

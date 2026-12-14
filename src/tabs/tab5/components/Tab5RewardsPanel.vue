@@ -1,11 +1,21 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { formatNumberWithCommas, formatRatioValue } from '../../tab3/utils/formatters'
+import Tab5RewardsComparePanel from './Tab5RewardsComparePanel.vue'
 
 const props = defineProps<{
   /** { rows, totalRecharge }；Tab6 连旧版本主机时可能只有 rows 数组 */
   data: any
+  /** 页面上选的日期（时段对比默认用它当「调整后」） */
+  startDate?: string
+  endDate?: string
+  /** 时段对比自己查另一段时间；不传就没有对比菜单 */
+  query?: (input: { menu: 'rewards'; startDate: string; endDate: string }) => Promise<any>
 }>()
+
+type RewardsView = 'breakdown' | 'compare'
+const view = ref<RewardsView>('breakdown')
+const canCompare = computed(() => !!props.query && !!props.startDate && !!props.endDate)
 
 const rows = computed<any[]>(() => (Array.isArray(props.data) ? props.data : props.data?.rows || []))
 const totalRecharge = computed<number | null>(() =>
@@ -32,6 +42,25 @@ const CLAIMED_TITLE = '按领取时间算：领取时间在所选范围内的已
 
 <template>
   <div class="panel-card">
+    <div v-if="canCompare" class="rw-menu">
+      <button class="rw-menu-item" :class="{ active: view === 'breakdown' }" @click="view = 'breakdown'">
+        📋 类型拆解
+      </button>
+      <button class="rw-menu-item" :class="{ active: view === 'compare' }" @click="view = 'compare'">
+        📈 时段对比
+        <span class="rw-menu-sub">活动调整前后</span>
+      </button>
+    </div>
+
+    <Tab5RewardsComparePanel
+      v-if="view === 'compare' && canCompare"
+      :key="`${startDate}~${endDate}`"
+      :start-date="startDate!"
+      :end-date="endDate!"
+      :query="query!"
+    />
+
+    <template v-else>
     <div class="panel-header">
       <span>🎁 优惠彩金类型拆解</span>
       <div class="bonus-summary">
@@ -87,6 +116,7 @@ const CLAIMED_TITLE = '按领取时间算：领取时间在所选范围内的已
         </tbody>
       </table>
     </div>
+    </template>
   </div>
 </template>
 
@@ -99,6 +129,41 @@ const CLAIMED_TITLE = '按领取时间算：领取时间在所选范围内的已
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px;
+}
+
+.rw-menu {
+  display: flex;
+  gap: 4px;
+  padding: 8px 12px 0;
+  border-bottom: 1px solid #e5e7eb;
+  background: #fafafa;
+}
+
+.rw-menu-item {
+  padding: 7px 14px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #6b7280;
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  cursor: pointer;
+}
+
+.rw-menu-item:hover {
+  color: #374151;
+}
+
+.rw-menu-item.active {
+  color: #7e22ce;
+  border-bottom-color: #7e22ce;
+}
+
+.rw-menu-sub {
+  margin-left: 4px;
+  font-size: 11px;
+  font-weight: 400;
+  color: #9ca3af;
 }
 
 .patron-warn {
