@@ -121,11 +121,14 @@ const userRows = computed<UserRow[]>(() =>
 
 const levelStats = computed(() => {
   const n = Math.max(rules.value.length, ...users.value.map((u) => u.vipLevel + 1), 0)
-  const out = Array.from({ length: n }, () => ({ users: 0, eligible: 0, capped: 0, payout: 0, bet: 0 }))
+  const out = Array.from({ length: n }, () => ({ users: 0, reached: 0, eligible: 0, capped: 0, payout: 0, bet: 0 }))
   for (const r of userRows.value) {
     const s = out[r.vipLevel]
     s.users++
     s.bet += r.betUsed
+    // 打码够门槛（不管比例 / 固定值有没有填）
+    const rule = rules.value[r.vipLevel]
+    if (rule && r.betUsed > 0 && r.betUsed >= rule.threshold) s.reached++
     if (r.salary > 0) {
       s.eligible++
       s.payout += r.salary
@@ -416,8 +419,9 @@ const pctText = (v: number | null) => (v === null ? '-' : `${(v * 100).toFixed(2
               <th class="text-right">比例</th>
               <th class="text-right">固定值</th>
               <th class="text-right">封顶（0 = 不封顶）</th>
+              <th class="text-right" title="封顶 ÷ 打码门槛：刚好达标的会员最多能拿打码的百分之几">封顶 / 打码</th>
               <th class="text-right">会员数</th>
-              <th class="text-right">达标</th>
+              <th class="text-right" title="这一级打码 ≥ 门槛的人数">打码达标</th>
               <th class="text-right">封顶人数</th>
               <th class="text-right">派发</th>
               <th class="text-right">人均</th>
@@ -434,10 +438,14 @@ const pctText = (v: number | null) => (v === null ? '-' : `${(v * 100).toFixed(2
                 </td>
                 <td><input v-model.lazy.number="act.rules[lv].fixed" type="number" min="0" class="fc-cell-input" /></td>
                 <td><input v-model.lazy.number="act.rules[lv].cap" type="number" min="0" class="fc-cell-input" /></td>
+                <td class="text-right mono">{{ rules[lv].threshold > 0 && rules[lv].cap > 0 ? pctText(rules[lv].cap / rules[lv].threshold) : '-' }}</td>
               </template>
-              <td v-else colspan="4" class="text-muted">没有规则（会员等级比规则多，点「加一级」）</td>
+              <td v-else colspan="5" class="text-muted">没有规则（会员等级比规则多，点「加一级」）</td>
               <td class="text-right mono">{{ formatNumberWithCommas(s.users) }}</td>
-              <td class="text-right mono">{{ formatNumberWithCommas(s.eligible) }}</td>
+              <td class="text-right mono" :title="`打码够门槛 ${s.reached} 人，有俸禄 ${s.eligible} 人`">
+                {{ formatNumberWithCommas(s.reached) }}
+                <span v-if="rules[lv] && lv > 0 && rules[lv].pct <= 0 && rules[lv].fixed <= 0 && (rules[lv].cap > 0 || rules[lv].threshold > 0)" class="fc-tag warn-tag">比例和固定值都是 0，不发</span>
+              </td>
               <td class="text-right mono">{{ formatNumberWithCommas(s.capped) }}</td>
               <td class="text-right mono font-bold">{{ money(s.payout) }}</td>
               <td class="text-right mono">{{ s.eligible ? money(s.payout / s.eligible) : '-' }}</td>
@@ -447,7 +455,7 @@ const pctText = (v: number | null) => (v === null ? '-' : `${(v * 100).toFixed(2
           <tfoot>
             <tr class="fc-total">
               <td>合计</td>
-              <td colspan="4"></td>
+              <td colspan="5"></td>
               <td class="text-right mono">{{ formatNumberWithCommas(users.length) }}</td>
               <td class="text-right mono">{{ formatNumberWithCommas(totalEligible) }}</td>
               <td class="text-right mono">{{ formatNumberWithCommas(totalCapped) }}</td>

@@ -20,6 +20,7 @@ import { WithdrawFlowRepository } from './db/repositories/withdrawFlowRepository
 import { OverviewAnalytics } from './db/analytics/overviewAnalytics'
 import { ChannelAnalytics } from './db/analytics/channelAnalytics'
 import { RecallAnalytics } from './db/analytics/recallAnalytics'
+import { PatronForecastAnalytics } from './db/analytics/patronForecastAnalytics'
 import { RankingAnalytics } from './db/analytics/rankingAnalytics'
 import { ReportAnalytics } from './db/analytics/reportAnalytics'
 import { AbuseAnalytics } from './db/analytics/abuseAnalytics'
@@ -73,6 +74,8 @@ export class Tab5Database {
   public readonly channels: ChannelAnalytics
   /** 召回赠送：长期未充值 / 未登录的首充会员 */
   public readonly recall: RecallAnalytics
+  /** 活动预测 · 养客 */
+  public readonly patronForecast: PatronForecastAnalytics
   /** 优惠分布与会员排行 */
   public readonly ranking: RankingAnalytics
   /** 四表汇总报表 */
@@ -113,6 +116,7 @@ export class Tab5Database {
     this.betRatio = new BetRatioAnalytics(this.db)
     this.channels = new ChannelAnalytics(this.db)
     this.recall = new RecallAnalytics(this.db)
+    this.patronForecast = new PatronForecastAnalytics(this.db)
     this.ranking = new RankingAnalytics(this.db)
     this.report = new ReportAnalytics(this.db, this.dailyOp, this.patronSnapshots)
     this.sql = new SqlQuery(this.db)

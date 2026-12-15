@@ -3,6 +3,7 @@ import { computed, ref } from 'vue'
 import { formatNumberWithCommas } from '../../tab3/utils/formatters'
 import Tab6VipSalaryTool from './Tab6VipSalaryTool.vue'
 import Tab6CheckinTool from './Tab6CheckinTool.vue'
+import Tab6PatronTool from './Tab6PatronTool.vue'
 import { ACTIVITY_DEFS, PERIOD_DAYS, activityDailyBudget, addDays, dailyBonusBudget, todayUtc7, useForecastConfig, type ActivityId } from './forecastStore'
 
 /**
@@ -132,6 +133,7 @@ const fmtTime = (ts: number) => {
     <template v-for="d in ACTIVITY_DEFS" :key="d.id">
       <template v-if="isOpened(d.id)">
         <Tab6CheckinTool v-if="d.id === 'checkin'" v-show="tab === d.id" :site-id="siteId" />
+        <Tab6PatronTool v-else-if="d.id === 'patron'" v-show="tab === d.id" :site-id="siteId" />
         <Tab6VipSalaryTool v-else v-show="tab === d.id" :site-id="siteId" :activity-id="d.id" />
       </template>
     </template>
@@ -208,7 +210,7 @@ const fmtTime = (ts: number) => {
       </div>
       <div class="fc-note">
         每天预算 = 平均日总充值 × 活动彩金占比 × 这个活动的占比；每期预算周按 7 天、月按 30 天算。
-        测算派发用的是各工具页最近一次打开的周期和规则（按历史打码算），折合每天 = 派发 ÷ 周期天数。养客等工具做好后也会列在这里。
+        测算派发用的是各工具页最近一次打开的周期和规则（按历史打码算），折合每天 = 派发 ÷ 周期天数。以后加的工具也会列在这里。
       </div>
     </div>
   </div>

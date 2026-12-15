@@ -63,21 +63,46 @@ export interface CheckinConfig {
   lastResult: ForecastResult | null
 }
 
+/** 养客某一笔存款（首存 / 二存 / 三存）的规则：赠送 = 存款 × 比例，不超过最高赠送 */
+export interface PatronTier {
+  enabled: boolean
+  /** 存款金额的百分之几 */
+  pct: number
+  max: number
+}
+
+export interface PatronConfig {
+  sharePct: number
+  /** 哪些注册来源能进养客（users.channel_source） */
+  sources: string[]
+  /** 首存 / 二存 / 三存 */
+  tiers: PatronTier[]
+  /** 二存 / 三存之前提现过就不进 */
+  excludeWithdrawn: boolean
+  /** 进入率（%）：来源 ID 用过等本地查不到的条件，按这个比例折算 */
+  entryRate: number
+  lastResult: ForecastResult | null
+}
+
+export const PATRON_TIER_LABELS = ['首存', '二存', '三存']
+export const defaultPatronTiers = (): PatronTier[] => PATRON_TIER_LABELS.map(() => ({ enabled: true, pct: 100, max: 25_000 }))
+
 export type VipActivityId = 'vipWeekly' | 'vipMonthly'
-export type ActivityId = VipActivityId | 'checkin'
+export type ActivityId = VipActivityId | 'checkin' | 'patron'
 
 export interface ForecastConfig {
   avgDailyRecharge: number | null
   /** 总充值的百分之多少做活动彩金 */
   bonusPct: number
-  activities: { vipWeekly: VipSalaryConfig; vipMonthly: VipSalaryConfig; checkin: CheckinConfig }
+  activities: { vipWeekly: VipSalaryConfig; vipMonthly: VipSalaryConfig; checkin: CheckinConfig; patron: PatronConfig }
 }
 
 /** 已做的活动工具；后面加养客等往这里加 */
-export const ACTIVITY_DEFS: { id: ActivityId; label: string; icon: string; period: 'week' | 'month'; kind: 'vip' | 'checkin' }[] = [
+export const ACTIVITY_DEFS: { id: ActivityId; label: string; icon: string; period: 'week' | 'month'; kind: 'vip' | 'checkin' | 'patron' }[] = [
   { id: 'vipWeekly', label: 'VIP周俸禄', icon: '📅', period: 'week', kind: 'vip' },
   { id: 'vipMonthly', label: 'VIP月俸禄', icon: '🗓️', period: 'month', kind: 'vip' },
   { id: 'checkin', label: '签到', icon: '✅', period: 'week', kind: 'checkin' },
+  { id: 'patron', label: '养客', icon: '🌱', period: 'week', kind: 'patron' },
 ]
 
 /** 预算按多少天算一个周期 */
@@ -131,6 +156,14 @@ const defaultConfig = (): ForecastConfig => ({
     vipWeekly: defaultActivity('vipWeekly', 10),
     vipMonthly: defaultActivity('vipMonthly', 10),
     checkin: { sharePct: 10, betField: 'bet', mode: 'streak', weeklyReset: true, days: defaultCheckinDays(), lastResult: null },
+    patron: {
+      sharePct: 10,
+      sources: ['Facebook', 'Instagram'],
+      tiers: defaultPatronTiers(),
+      excludeWithdrawn: true,
+      entryRate: 100,
+      lastResult: null,
+    },
   },
 })
 
@@ -171,6 +204,22 @@ function loadConfig(siteId: string): ForecastConfig {
         }))
       }
       c.lastResult = ck.lastResult && typeof ck.lastResult === 'object' ? ck.lastResult : null
+    }
+    const pt = saved.activities?.patron
+    if (pt) {
+      const c = cfg.activities.patron
+      c.sharePct = num(pt.sharePct, c.sharePct)
+      if (Array.isArray(pt.sources)) c.sources = pt.sources.filter((x: any) => typeof x === 'string')
+      if (Array.isArray(pt.tiers) && pt.tiers.length > 0) {
+        c.tiers = defaultPatronTiers().map((d, i) => ({
+          enabled: pt.tiers[i]?.enabled !== false,
+          pct: num(pt.tiers[i]?.pct, d.pct),
+          max: num(pt.tiers[i]?.max, d.max),
+        }))
+      }
+      c.excludeWithdrawn = pt.excludeWithdrawn !== false
+      c.entryRate = num(pt.entryRate, 100)
+      c.lastResult = pt.lastResult && typeof pt.lastResult === 'object' ? pt.lastResult : null
     }
   } catch {}
   return cfg

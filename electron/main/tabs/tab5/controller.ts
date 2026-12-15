@@ -906,11 +906,14 @@ export class Tab5Controller {
     endDate: string,
     sync: boolean,
     rechargeOnly = false,
-    checkin?: { minRecharge?: number; minBet?: number; betField?: string } | null
+    checkin?: { minRecharge?: number; minBet?: number; betField?: string } | null,
+    patron = false
   ) {
     const daily = this.db.dailyOp.getRange(startDate, endDate).map((r) => ({ date: r.reportDate, recharge: r.totalDeposit }))
     // 只要每天的总充值（算平均日充值用）
     if (rechargeOnly) return { daily }
+    // 养客：新会员首存 / 二存 / 三存（不用会员投注）
+    if (patron) return { ...this.db.patronForecast.getDeposits(startDate, endDate), daily }
     const synced = this.db.userDailyBets.syncedDays(startDate, endDate)
     const today = getUtc7DateString(0)
     const missingDays: string[] = []
@@ -4803,7 +4806,7 @@ export class Tab5Controller {
         break
       // 活动预测：会员打码量（VIP 周 / 月俸禄）、每天总充值
       case 'forecast':
-        data = this.getForecastData(startDate, endDate, !!input.filters?.sync, !!input.filters?.rechargeOnly, input.filters?.checkin)
+        data = this.getForecastData(startDate, endDate, !!input.filters?.sync, !!input.filters?.rechargeOnly, input.filters?.checkin, !!input.filters?.patron)
         break
     }
 

@@ -188,3 +188,9 @@
 .fc-new td {
   background: #fefce8;
 }
+
+.fc-tag.warn-tag {
+  margin-left: 4px;
+  background: #fef2f2;
+  color: #dc2626;
+}
