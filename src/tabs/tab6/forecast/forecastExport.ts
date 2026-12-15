@@ -1,5 +1,5 @@
 import { buildWorksheetXml, triggerMultiSheetXlsxDownload, type ExcelCellItem } from '../../tab3/utils/excelExport'
-import { ACTIVITY_DEFS, PATRON_TIER_LABELS, PERIOD_DAYS, activityDailyBudgetFor, dailyBonusBudget, type ForecastConfig } from './forecastStore'
+import { ACTIVITY_DEFS, NEWBIE_STAGE_LABELS, PATRON_TIER_LABELS, PERIOD_DAYS, activityDailyBudgetFor, dailyBonusBudget, type ForecastConfig } from './forecastStore'
 
 /**
  * 活动预测导出成一个 Excel：第一页「预测汇总」（总预算 + 各活动预算和测算），第二页「VIP」（升级 / 周俸禄 / 月俸禄按等级并排），
@@ -249,6 +249,73 @@ export function exportForecastExcel(cfg: ForecastConfig, siteId: string) {
         [H('合计'), null, null, null, pt.stdResult?.breakdown?.reduce((s, x) => s + x.count, 0) ?? null, pt.stdResult ? r2(pt.stdResult.payout) : null],
       ],
       [24, 8, 22, 18, 22, 18]
+    ),
+  })
+
+  // ===== 每日累计投注 / 亏损 =====
+  for (const id of ['dailyBet', 'dailyLoss'] as const) {
+    const db = cfg.activities[id]
+    const isLoss = id === 'dailyLoss'
+    const name = isLoss ? '每日累计亏损' : '每日累计投注'
+    const m = isLoss ? '亏损' : '打码'
+    sheets.push({
+      name,
+      xml: sheet(
+        `${name}规则`,
+        [
+          ['占活动彩金', P(db.sharePct / 100)],
+          [isLoss ? '亏损口径' : '打码口径', isLoss ? '当天输赢取负（会员输的钱）' : db.betField === 'validBet' ? '有效投注' : '打码量 (bet)'],
+          ['领取方式', `当天${m}够哪一档发哪一档，只发最高一档，第二天发`],
+          ['彩金流水倍数', `${db.turnover} 倍`],
+          ['测算', `${per(db.stdResult)}，${db.stdResult?.users ?? 0} 人领取`],
+        ],
+        ['档', `累计${m} ≥`, '奖励', '比例', '领取次数（昨天）', '派发（昨天）'],
+        [
+          ...db.tiers.map((t, i): Cell[] => [
+            `第 ${i + 1} 档`,
+            t.bet,
+            t.reward,
+            P(t.bet > 0 ? t.reward / t.bet : null),
+            db.stdResult?.breakdown?.[i]?.count ?? null,
+            db.stdResult?.breakdown?.[i]?.payout ?? null,
+          ]),
+          [H('合计'), null, null, null, db.stdResult?.breakdown?.reduce((s, x) => s + x.count, 0) ?? null, db.stdResult ? r2(db.stdResult.payout) : null],
+        ],
+        [10, 18, 14, 10, 18, 16]
+      ),
+    })
+  }
+
+  // ===== 新人存款 =====
+  const nb = cfg.activities.newbie
+  const nbRows: Cell[][] = []
+  nb.stages.forEach((st, si) => {
+    st.forEach((t, ti) => {
+      nbRows.push([
+        ti === 0 ? NEWBIE_STAGE_LABELS[si] ?? `第 ${si + 1} 笔` : '',
+        t.deposit,
+        t.reward,
+        P(t.deposit > 0 ? t.reward / t.deposit : null),
+        ti === 0 ? (nb.stdResult?.breakdown?.[si]?.count ?? null) : null,
+        ti === 0 ? (nb.stdResult?.breakdown?.[si]?.payout ?? null) : null,
+      ])
+    })
+  })
+  nbRows.push([H('合计'), null, null, null, nb.stdResult?.breakdown?.reduce((s, x) => s + x.count, 0) ?? null, nb.stdResult ? r2(nb.stdResult.payout) : null])
+  sheets.push({
+    name: '新人存款',
+    xml: sheet(
+      '新人存款规则',
+      [
+        ['占活动彩金', P(nb.sharePct / 100)],
+        ['领取方式', '会员第 1 ~ 5 笔充值，这一笔够哪一档发哪一档，只发最高一档，充值时发'],
+        ['流水', `${nb.turnoverMode === 'bonusPrincipal' ? '彩金 + 本金' : '彩金'} ${nb.turnover} 倍`],
+        ['领取率', P(nb.claimRate / 100)],
+        ['测算', `${per(nb.stdResult)}，${nb.stdResult?.users ?? 0} 人（已乘领取率）`],
+      ],
+      ['第几笔', '充值 ≥', '奖励', '比例', '领取笔数（昨天）', '派发（昨天）'],
+      nbRows,
+      [10, 16, 14, 10, 18, 16]
     ),
   })
 

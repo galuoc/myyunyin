@@ -63,4 +63,50 @@ export class PatronForecastAnalytics {
     const actualBySource = actualRows.map((r) => ({ source: String(r.source), count: Number(r.n), amount: Number(Number(r.amt).toFixed(2)) }))
     return { deposits, actualBySource }
   }
+
+  /**
+   * 活动预测 · 新人存款：日期段内每一笔成功充值是会员的第几笔（按充值完成时间排，只要前 maxNth 笔）；
+   * 只算首存也在本地充值记录里的会员（第几笔才数得准），测试会员不算。
+   * 另外给出同期实际发的新人福利充值（优惠明细 9-0，充值时马上发，按发放日期 + 金额分组）
+   */
+  public getNthDeposits(startDate: string, endDate: string, maxNth: number) {
+    const TS = `COALESCE(NULLIF(r.complete_ts, 0), r.create_ts)`
+    const rows: any[] = this.db
+      .prepare(
+        `WITH p AS (
+           SELECT DISTINCT r.user_id FROM recharges r
+           WHERE r.is_success = 1 AND r.event_date >= ? AND r.event_date <= ?
+             AND r.user_id NOT IN (SELECT user_id FROM users WHERE is_test = 1)
+         ),
+         dep AS (
+           SELECT r.user_id, r.actual_money AS amt, r.event_date AS d,
+                  ROW_NUMBER() OVER (PARTITION BY r.user_id ORDER BY ${TS}) AS nth,
+                  MIN(r.event_date) OVER (PARTITION BY r.user_id) AS firstLocal
+           FROM recharges r JOIN p ON p.user_id = r.user_id
+           WHERE r.is_success = 1
+         )
+         SELECT dep.user_id AS userId, u.account, dep.nth, dep.amt, dep.d AS date
+         FROM dep JOIN users u ON u.user_id = dep.user_id
+         WHERE dep.nth <= ? AND dep.d >= ? AND dep.d <= ?
+           AND dep.firstLocal = substr(u.first_recharge_time, 1, 10)`
+      )
+      .all(startDate, endDate, maxNth, startDate, endDate)
+    const deposits = rows.map((r) => ({
+      userId: String(r.userId),
+      account: String(r.account ?? ''),
+      nth: Number(r.nth),
+      amount: Number(Number(r.amt ?? 0).toFixed(2)),
+      date: String(r.date),
+    }))
+    const actualRows: any[] = this.db
+      .prepare(
+        `SELECT event_date AS d, prize_amount AS amt, COUNT(*) AS n FROM rewards
+         WHERE task_type = 9 AND prize_amount > 0 AND event_date >= ? AND event_date <= ?
+           AND user_id NOT IN (SELECT user_id FROM users WHERE is_test = 1)
+         GROUP BY 1, 2`
+      )
+      .all(startDate, endDate)
+    const actual = actualRows.map((r) => ({ date: String(r.d), amount: Number(r.amt), count: Number(r.n) }))
+    return { deposits, actual }
+  }
 }

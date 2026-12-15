@@ -122,6 +122,32 @@ export class UserDailyBetRepository {
   }
 
   /**
+   * 每日累计亏损测算用：日期段内每个会员每天的亏损（= −输赢，只要亏损 ≥ minLoss 的天），
+   * days = 「日期:0:亏损,…」（和 getPeriodDaily 一样的格式）；排除测试会员
+   */
+  public getPeriodDailyLoss(startDate: string, endDate: string, minLoss: number) {
+    const rows: any[] = this.db
+      .prepare(
+        `SELECT user_id AS userId, MAX(account) AS account, MAX(vip_level) AS vipLevel,
+                GROUP_CONCAT(date || ':0:' || ROUND(-win_lose, 2)) AS days
+         FROM (
+           SELECT * FROM user_daily_bets
+           WHERE date >= ? AND date <= ? AND -win_lose >= ?
+             AND user_id NOT IN (SELECT user_id FROM users WHERE is_test = 1)
+           ORDER BY user_id, date
+         )
+         GROUP BY user_id`
+      )
+      .all(startDate, endDate, minLoss)
+    return rows.map((r) => ({
+      userId: String(r.userId),
+      account: String(r.account ?? ''),
+      vipLevel: Number(r.vipLevel ?? 0),
+      days: String(r.days ?? ''),
+    }))
+  }
+
+  /**
    * 签到测算用：日期段内每个会员每天的充值和打码（只要充值 ≥ minRecharge 且打码 ≥ minBet 的天，达不到最低要求的天签不了到），
    * days = 「日期:充值:打码,…」从早到晚；排除测试会员
    */

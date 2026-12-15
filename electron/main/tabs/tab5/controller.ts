@@ -1009,11 +1009,14 @@ export class Tab5Controller {
     checkin?: { minRecharge?: number; minBet?: number; betField?: string } | null,
     patron = false,
     vipUpgrade?: { betField?: string } | boolean | null,
-    salaryActual?: 'week' | 'month' | null
+    dailyBet?: { minBet?: number; betField?: string; metric?: string } | null,
+    newbie = false
   ) {
     const daily = this.db.dailyOp.getRange(startDate, endDate).map((r) => ({ date: r.reportDate, recharge: r.totalDeposit }))
     // 只要每天的总充值（算平均日充值用）
     if (rechargeOnly) return { daily }
+    // 新人存款：每一笔是会员第几笔充值（前 5 笔）+ 同期实际发的新人福利充值
+    if (newbie) return { ...this.db.patronForecast.getNthDeposits(startDate, endDate, 5), daily }
     // 养客：新会员首存 / 二存 / 三存（不用会员投注）
     if (patron) return { ...this.db.patronForecast.getDeposits(startDate, endDate), daily }
     const synced = this.db.userDailyBets.syncedDays(startDate, endDate)
@@ -1022,6 +1025,24 @@ export class Tab5Controller {
     for (let d = startDate; d <= endDate && d <= today; d = addDaysToDate(d, 1)) if (!synced.has(d)) missingDays.push(d)
     // 补拉：没拉的天 + 最近 3 天（后台还会更新）都重拉
     if (sync) void this.syncUserDailyBets(startDate, endDate > today ? today : endDate, 'Tab6 同步')
+    // 每日累计投注 / 亏损：每个会员每天的打码或亏损（只要够最低一档的天）+ 同期实际发放（任务中心 10-31 / 10-36，按投注日期）
+    if (dailyBet) {
+      const isLoss = dailyBet.metric === 'loss'
+      const min = Math.max(0.01, Number(dailyBet.minBet) || 0)
+      return {
+        users: [],
+        dailyUsers: isLoss
+          ? this.db.userDailyBets.getPeriodDailyLoss(startDate, endDate, min)
+          : this.db.userDailyBets.getPeriodDaily(startDate, endDate, 0, min, dailyBet.betField === 'bet' ? 'bet' : 'validBet'),
+        actualDailyBet: this.db.rewards.dailyTaskActual(isLoss ? 36 : 31, startDate, endDate),
+        syncedDays: synced.size,
+        missingDays,
+        syncing: !!this.userBetSyncing,
+        syncText: this.userBetSyncText,
+        maxDays: USER_BET_MAX_DAYS,
+        daily,
+      }
+    }
     // 签到：每个会员每天的充值 / 打码（前端按签到规则模拟），再带上这段时间实际发的签到奖励（优惠明细 6-13）对照
     if (checkin) {
       const actual = this.db.rewards.sumByTypeAndDate(6, 13, startDate, endDate)
@@ -1067,16 +1088,6 @@ export class Tab5Controller {
               0,
               0.01,
               typeof vipUpgrade === 'object' && vipUpgrade.betField === 'validBet' ? 'validBet' : 'bet'
-            ),
-          }
-        : {}),
-      // 周 / 月俸禄：这段时间结束后几天里实际发的俸禄（优惠明细 VIP每周 / VIP每月），和测算逐人比
-      ...(salaryActual
-        ? {
-            actualSalary: this.db.rewards.salaryPaidAfter(
-              salaryActual === 'week' ? 'VIP每周' : 'VIP每月',
-              addDaysToDate(endDate, 1),
-              addDaysToDate(endDate, 3)
             ),
           }
         : {}),
@@ -4961,7 +4972,7 @@ export class Tab5Controller {
         break
       // 活动预测：会员打码量（VIP 周 / 月俸禄）、每天总充值
       case 'forecast':
-        data = this.getForecastData(startDate, endDate, !!input.filters?.sync, !!input.filters?.rechargeOnly, input.filters?.checkin, !!input.filters?.patron, input.filters?.vipUpgrade, input.filters?.salaryActual === 'week' || input.filters?.salaryActual === 'month' ? input.filters.salaryActual : null)
+        data = this.getForecastData(startDate, endDate, !!input.filters?.sync, !!input.filters?.rechargeOnly, input.filters?.checkin, !!input.filters?.patron, input.filters?.vipUpgrade, input.filters?.dailyBet && typeof input.filters.dailyBet === 'object' ? input.filters.dailyBet : null, !!input.filters?.newbie)
         break
     }
 

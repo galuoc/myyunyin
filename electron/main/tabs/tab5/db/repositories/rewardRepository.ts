@@ -265,39 +265,27 @@ export class RewardRepository {
            AND user_id NOT IN (SELECT user_id FROM users WHERE is_test = 1)`
       )
       .get(startDate, endDate)
-    // 这段时间每个会员实际领到的升级奖励金额（按时间先后），前端按金额对回等级，和测算逐人比
-    const byUser: any[] = this.db
-      .prepare(
-        `SELECT user_id AS u, GROUP_CONCAT(prize_amount) AS a FROM (
-           SELECT user_id, prize_amount FROM rewards
-           WHERE ${UPGRADE} AND event_date >= ? AND event_date <= ? AND user_id <> ''
-             AND user_id NOT IN (SELECT user_id FROM users WHERE is_test = 1)
-           ORDER BY event_ts
-         ) GROUP BY user_id`
-      )
-      .all(startDate, endDate)
     return {
-      actualByUser: Object.fromEntries(byUser.map((r) => [String(r.u), String(r.a ?? '').split(',').map(Number)])) as Record<string, number[]>,
       upgradesSince: Object.fromEntries(since.map((r) => [String(r.u), Number(r.n)])) as Record<string, number>,
       actual: { records: Number(actual?.n ?? 0), users: Number(actual?.u ?? 0), amount: Number(Number(actual?.amt ?? 0).toFixed(2)) },
     }
   }
 
-  /** 日期段内发的某种 VIP 俸禄（VIP每周 / VIP每月），每个会员的金额（排除测试会员） */
-  public salaryPaidAfter(nameLike: string, startDate: string, endDate: string) {
+  /**
+   * 任务中心每日任务（10-31 每日累计有效投注 / 10-36 每日累计亏损）实际发放：第二天 00:15 左右发前一天的，
+   * 所以按「发放日期 − 1 天」= 投注日期算；投注日期 startDate ~ endDate，按投注日期 + 金额分组（排除测试会员）
+   */
+  public dailyTaskActual(taskSonType: number, startDate: string, endDate: string) {
     const rows: any[] = this.db
       .prepare(
-        `SELECT user_id AS u, SUM(prize_amount) AS amt, MIN(event_date) AS d FROM rewards
-         WHERE task_type = 2 AND task_name LIKE ? AND prize_amount > 0 AND event_date >= ? AND event_date <= ? AND user_id <> ''
+        `SELECT date(event_date, '-1 day') AS d, prize_amount AS amt, COUNT(*) AS n, COUNT(DISTINCT user_id) AS u FROM rewards
+         WHERE task_type = 10 AND task_son_type = ? AND prize_amount > 0
+           AND event_date >= date(?, '+1 day') AND event_date <= date(?, '+1 day')
            AND user_id NOT IN (SELECT user_id FROM users WHERE is_test = 1)
-         GROUP BY user_id`
+         GROUP BY 1, 2`
       )
-      .all(`%${nameLike}%`, startDate, endDate)
-    return {
-      startDate,
-      endDate,
-      byUser: Object.fromEntries(rows.map((r) => [String(r.u), Number(Number(r.amt ?? 0).toFixed(2))])) as Record<string, number>,
-    }
+      .all(taskSonType, startDate, endDate)
+    return rows.map((r) => ({ date: String(r.d), amount: Number(r.amt), count: Number(r.n), users: Number(r.u) }))
   }
 
   /** 某个大类 / 小类在创建日期段内的条数、会员数、金额（排除测试会员） */

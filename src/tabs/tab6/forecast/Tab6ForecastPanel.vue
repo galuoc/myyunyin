@@ -7,6 +7,8 @@ import { exportForecastExcel } from './forecastExport'
 import Tab6PatronTool from './Tab6PatronTool.vue'
 import Tab6VipUpgradeTool from './Tab6VipUpgradeTool.vue'
 import Tab6VipOverview from './Tab6VipOverview.vue'
+import Tab6DailyBetTool from './Tab6DailyBetTool.vue'
+import Tab6NewbieTool from './Tab6NewbieTool.vue'
 import { ACTIVITY_DEFS, PERIOD_DAYS, activityDailyBudgetFor, addDays, dailyBonusBudget, todayUtc7, useForecastConfig, type ActivityId } from './forecastStore'
 
 /**
@@ -148,7 +150,9 @@ const fmtTime = (ts: number) => {
         <Tab6CheckinTool v-if="d.id === 'checkin'" v-show="tab === d.id" :site-id="siteId" />
         <Tab6PatronTool v-else-if="d.id === 'patron'" v-show="tab === d.id" :site-id="siteId" />
         <Tab6VipUpgradeTool v-else-if="d.id === 'vipUpgrade'" v-show="tab === d.id" :site-id="siteId" />
-        <Tab6VipSalaryTool v-else v-show="tab === d.id" :site-id="siteId" :activity-id="d.id" />
+        <Tab6DailyBetTool v-else-if="d.id === 'dailyBet' || d.id === 'dailyLoss'" v-show="tab === d.id" :site-id="siteId" :activity-id="d.id" />
+        <Tab6NewbieTool v-else-if="d.id === 'newbie'" v-show="tab === d.id" :site-id="siteId" />
+        <Tab6VipSalaryTool v-else-if="d.id === 'vipWeekly' || d.id === 'vipMonthly'" v-show="tab === d.id" :site-id="siteId" :activity-id="d.id" />
       </template>
     </template>
 
@@ -159,6 +163,9 @@ const fmtTime = (ts: number) => {
       <Tab6VipSalaryTool std :site-id="siteId" activity-id="vipMonthly" />
       <Tab6CheckinTool std :site-id="siteId" />
       <Tab6PatronTool std :site-id="siteId" />
+      <Tab6DailyBetTool std :site-id="siteId" activity-id="dailyBet" />
+      <Tab6DailyBetTool std :site-id="siteId" activity-id="dailyLoss" />
+      <Tab6NewbieTool std :site-id="siteId" />
     </template>
     <Tab6VipOverview v-if="stdOn" v-show="tab === 'vip'" :site-id="siteId" />
 

@@ -43,7 +43,7 @@ interface UpgradeData {
   baselineSyncing?: boolean
   baselineText?: string
   baselineError?: string
-  vipUpgrade?: { actualByUser?: Record<string, number[]>; upgradesSince: Record<string, number>; actual: { records: number; users: number; amount: number } }
+  vipUpgrade?: { upgradesSince: Record<string, number>; actual: { records: number; users: number; amount: number } }
   syncedDays: number
   missingDays: string[]
   syncing: boolean
@@ -322,97 +322,6 @@ const listRows = computed(() => {
 const ROW_H = 32
 const { containerRef, onScroll, visibleRows, padTop, padBottom } = useVirtualRows(listRows, ROW_H)
 
-// ===== 测算 vs 实际：逐级、逐人对一下差在哪 =====
-type CmpKind = 'simOnly' | 'actOnly' | 'simMore' | 'simLess'
-const CMP_LABEL: Record<CmpKind, string> = { simOnly: '测算升了、实际没升', actOnly: '实际升了、测算没升', simMore: '都升了、测算多', simLess: '都升了、测算少' }
-interface CmpRow {
-  userId: string
-  account: string
-  kind: CmpKind
-  /** 开始前历史总打码（没有底数是 null） */
-  before: number | null
-  bet: number
-  curLevel: number
-  /** 这段时间开始后实际领到的升级条数 */
-  since: number
-  /** 历史总打码够到的等级 */
-  byTotal: number | null
-  simFrom: number | null
-  simTo: number | null
-  actLevels: string
-  simBonus: number
-  actBonus: number
-}
-/** 实际奖励金额 → 等级（按现在规则表里的晋级奖金对；对不上显示金额） */
-const bonusLevel = computed(() => {
-  const m = new Map<number, number>()
-  levels.value.forEach((l, i) => {
-    if (i > 0 && l.bonus > 0 && !m.has(l.bonus)) m.set(l.bonus, i)
-  })
-  return m
-})
-const compare = computed(() => {
-  const actualBy = data.value?.vipUpgrade?.actualByUser
-  if (!data.value || !actualBy) return null
-  const perLevel = levels.value.map((_, i) => ({ sim: sim.value.perLevel[i]?.count ?? 0, simBonus: sim.value.perLevel[i]?.bonus ?? 0, act: 0, actBonus: 0 }))
-  let unknownAct = 0
-  for (const list of Object.values(actualBy)) {
-    for (const a of list) {
-      const lv = bonusLevel.value.get(a)
-      if (lv === undefined) unknownAct++
-      else {
-        perLevel[lv].act++
-        perLevel[lv].actBonus += a
-      }
-    }
-  }
-  const simBy = new Map(sim.value.rows.map((r) => [r.userId, r]))
-  const userBy = new Map(users.value.map((u) => [u.userId, u]))
-  const cum = cumNeeds(levels.value)
-  const lt = lifetime.value
-  const rows: CmpRow[] = []
-  const sum: Record<CmpKind, { users: number; diff: number }> = { simOnly: { users: 0, diff: 0 }, actOnly: { users: 0, diff: 0 }, simMore: { users: 0, diff: 0 }, simLess: { users: 0, diff: 0 } }
-  let matched = 0
-  for (const id of new Set([...simBy.keys(), ...Object.keys(actualBy)])) {
-    const sr = simBy.get(id)
-    const al = actualBy[id] ?? []
-    const simBonus = sr?.bonus ?? 0
-    const actBonus = al.reduce((t, x) => t + x, 0)
-    if (Math.abs(simBonus - actBonus) < 0.01) {
-      matched++
-      continue
-    }
-    const kind: CmpKind = !sr ? 'actOnly' : al.length === 0 ? 'simOnly' : simBonus > actBonus ? 'simMore' : 'simLess'
-    const u = userBy.get(id)
-    const before = lt ? (lt.before[id] ?? 0) : null
-    sum[kind].users++
-    sum[kind].diff += simBonus - actBonus
-    rows.push({
-      userId: id,
-      account: u?.account ?? sr?.account ?? '',
-      kind,
-      before,
-      bet: u ? betOf(u) : 0,
-      curLevel: u?.curLevel ?? 0,
-      since: data.value.vipUpgrade?.upgradesSince[id] ?? 0,
-      byTotal: before === null ? null : levelByTotal(cum, levels.value, before),
-      simFrom: sr?.from ?? (u ? startLevelOf(u) : null),
-      simTo: sr?.to ?? null,
-      actLevels: al.map((a) => (bonusLevel.value.has(a) ? `VIP${bonusLevel.value.get(a)}` : money(a))).join('、'),
-      simBonus,
-      actBonus,
-    })
-  }
-  return { perLevel, unknownAct, rows, sum, matched }
-})
-const cmpKind = ref<CmpKind>('simMore')
-const cmpRows = computed(() =>
-  (compare.value?.rows ?? []).filter((r) => r.kind === cmpKind.value).sort((a, b) => Math.abs(b.simBonus - b.actBonus) - Math.abs(a.simBonus - a.actBonus))
-)
-const CMP_ROW_H = 32
-const cmpVirtual = useVirtualRows(cmpRows, CMP_ROW_H)
-const cmpRef = cmpVirtual.containerRef
-
 const money = (v: number) => formatNumberWithCommas(Number(v.toFixed(2)))
 const pctText = (v: number | null) => (v === null || !Number.isFinite(v) ? '-' : `${(v * 100).toFixed(2)}%`)
 </script>
@@ -517,87 +426,6 @@ const pctText = (v: number | null) => (v === null || !Number.isFinite(v) ? '-' :
           <span>有打码的会员</span><b class="mono">{{ formatNumberWithCommas(users.length) }}</b>
           <small>已拉 {{ data.syncedDays }} / {{ periodDays }} 天，测试会员不算</small>
         </div>
-      </div>
-    </div>
-
-    <div v-if="compare" class="panel-card">
-      <div class="panel-header">
-        <span>🔍 测算 vs 实际（差 {{ money(sim.payout - actual.amount) }}：对上 {{ formatNumberWithCommas(compare.matched) }} 人，下面是对不上的）</span>
-      </div>
-      <div class="table-wrap fc-rules">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>升到</th>
-              <th class="text-right">测算次数</th>
-              <th class="text-right">实际次数</th>
-              <th class="text-right">次数差</th>
-              <th class="text-right">测算奖金</th>
-              <th class="text-right">实际奖金</th>
-              <th class="text-right">奖金差</th>
-            </tr>
-          </thead>
-          <tbody>
-            <template v-for="(x, lv) in compare.perLevel" :key="lv">
-              <tr v-if="x.sim || x.act">
-                <td class="mono font-bold">VIP{{ lv }}</td>
-                <td class="text-right mono">{{ formatNumberWithCommas(x.sim) }}</td>
-                <td class="text-right mono">{{ formatNumberWithCommas(x.act) }}</td>
-                <td class="text-right mono" :class="{ 'fc-bad': x.sim !== x.act }">{{ x.sim - x.act > 0 ? '+' : '' }}{{ formatNumberWithCommas(x.sim - x.act) }}</td>
-                <td class="text-right mono">{{ money(x.simBonus) }}</td>
-                <td class="text-right mono">{{ money(x.actBonus) }}</td>
-                <td class="text-right mono font-bold" :class="{ 'fc-bad': Math.abs(x.simBonus - x.actBonus) > 0.01 }">{{ x.simBonus - x.actBonus > 0 ? '+' : '' }}{{ money(x.simBonus - x.actBonus) }}</td>
-              </tr>
-            </template>
-          </tbody>
-        </table>
-      </div>
-      <div v-if="compare.unknownAct > 0" class="fc-note">另有 {{ formatNumberWithCommas(compare.unknownAct) }} 次实际奖励金额和规则表里的晋级奖金对不上（规则表可能和后台不一样）</div>
-      <div class="fc-bar">
-        <div class="fc-seg">
-          <button v-for="k in (Object.keys(CMP_LABEL) as CmpKind[])" :key="k" :class="{ active: cmpKind === k }" @click="cmpKind = k">
-            {{ CMP_LABEL[k] }} {{ formatNumberWithCommas(compare.sum[k].users) }} 人 · {{ compare.sum[k].diff > 0 ? '+' : '' }}{{ money(compare.sum[k].diff) }}
-          </button>
-        </div>
-      </div>
-      <div ref="cmpRef" class="table-wrap fc-list" @scroll="cmpVirtual.onScroll">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>会员ID</th>
-              <th>账号</th>
-              <th class="text-right" title="开始前的历史总打码（底数 + 每日投注）">开始前历史打码</th>
-              <th class="text-right" title="历史总打码够到的等级">打码够到</th>
-              <th class="text-right" title="会员表现在的等级 − 这段时间开始后领到的升级奖励条数">会员表等级 − 已领</th>
-              <th class="text-right">本期打码</th>
-              <th>测算</th>
-              <th>实际领到</th>
-              <th class="text-right">测算奖金</th>
-              <th class="text-right">实际奖金</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-if="cmpRows.length === 0">
-              <td colspan="10" class="empty-cell">没有</td>
-            </tr>
-            <template v-else>
-              <tr v-if="cmpVirtual.padTop.value > 0" :style="{ height: `${cmpVirtual.padTop.value}px` }"><td colspan="10"></td></tr>
-              <tr v-for="{ row: r } in cmpVirtual.visibleRows.value" :key="r.userId" :style="{ height: `${CMP_ROW_H}px` }">
-                <td class="mono">{{ r.userId }}</td>
-                <td>{{ r.account }}</td>
-                <td class="text-right mono">{{ r.before === null ? '-' : money(r.before) }}</td>
-                <td class="text-right mono">{{ r.byTotal === null ? '-' : `VIP${r.byTotal}` }}</td>
-                <td class="text-right mono">VIP{{ r.curLevel }} − {{ r.since }}</td>
-                <td class="text-right mono">{{ money(r.bet) }}</td>
-                <td class="mono">{{ r.simTo === null ? (r.simFrom === null ? '没打码' : `VIP${r.simFrom} 没升`) : `VIP${r.simFrom} → VIP${r.simTo}` }}</td>
-                <td class="mono">{{ r.actLevels || '-' }}</td>
-                <td class="text-right mono">{{ money(r.simBonus) }}</td>
-                <td class="text-right mono">{{ money(r.actBonus) }}</td>
-              </tr>
-              <tr v-if="cmpVirtual.padBottom.value > 0" :style="{ height: `${cmpVirtual.padBottom.value}px` }"><td colspan="10"></td></tr>
-            </template>
-          </tbody>
-        </table>
       </div>
     </div>
 
