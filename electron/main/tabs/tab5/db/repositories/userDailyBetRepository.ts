@@ -43,6 +43,12 @@ export class UserDailyBetRepository {
     return records.length
   }
 
+  /** 拉过多少天 */
+  public countDays(): number {
+    const row: any = this.db.prepare(`SELECT COUNT(*) AS c FROM user_daily_bet_days`).get()
+    return Number(row?.c ?? 0)
+  }
+
   /** 日期段内拉过的日期 → 拉的时间 */
   public syncedDays(startDate: string, endDate: string): Map<string, number> {
     const rows: any[] = this.db

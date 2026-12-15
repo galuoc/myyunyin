@@ -376,6 +376,8 @@ export interface BrowserAPI {
     resyncChannelStats: (startDate?: string, endDate?: string) => Promise<Tab5WarehouseState | null>
     clearChannelStats: () => Promise<Tab5WarehouseState | null>
     /** 按本地优惠明细的 VIP 升级奖励更新会员 VIP 等级（只往上调），返回调高了几个会员 */
+    /** 立即同步会员当日投注（活动预测用），后台跑，进度看 state.userBetSyncText */
+    syncUserBetsNow: () => Promise<Tab5WarehouseState | null>
     refreshVipLevels: () => Promise<{ ok: boolean; changed: number; error?: string } | null>
     queryAnalytics: (input: {
       menu: Tab5AnalyticsMenu

@@ -219,6 +219,11 @@ async function handleSyncDailyOpNow() {
   if (res?.ok) await loadAnalytics()
 }
 
+async function handleSyncUserBetsNow() {
+  const updated = await window.browserAPI.tab5.syncUserBetsNow()
+  if (updated) warehouseState.value = updated
+}
+
 async function handleImportUsersExcel() {
   if (isImportingUsersExcel.value) return
   isImportingUsersExcel.value = true
@@ -831,6 +836,15 @@ onUnmounted(() => {
         <div class="retention-hint">
           每日 {{ warehouseState.dailyOpSyncTime || '00:30' }} · {{ warehouseState.dailyOpLastSyncText || '尚未同步' }}
         </div>
+        <button
+          class="btn-mini"
+          style="width: 100%; margin-top: 6px"
+          :disabled="Boolean(warehouseState.userBetSyncText)"
+          title="按天拉后台会员综合报表，存每个会员当天的打码量 / 有效投注（窗口 6 活动预测用）：近 62 天没拉过的天 + 最近 3 天重拉；同步日运营报表时也会自动拉"
+          @click="handleSyncUserBetsNow"
+        >
+          {{ warehouseState.userBetSyncText ? `⏳ ${warehouseState.userBetSyncText}` : `↻ 立即同步会员当日投注 (${warehouseState.userBetDays || 0}天)` }}
+        </button>
       </div>
     </div>
   </div>

@@ -272,7 +272,17 @@ const pctText = (v: number | null) => (v === null ? '-' : `${(v * 100).toFixed(2
     <div class="panel-card">
       <div class="panel-header">
         <span>{{ def.icon }} {{ def.label }} · 按历史打码测算</span>
-        <button class="btn-mini" :disabled="loading" @click="load()">{{ loading ? '查询中...' : '🔄 刷新' }}</button>
+        <div class="header-tools">
+          <button
+            class="btn-mini"
+            :disabled="loading || data?.syncing"
+            title="让数据端马上从后台拉这段时间每天的会员投注（没拉过的天 + 最近 3 天），拉完自动刷新"
+            @click="load(true)"
+          >
+            {{ data?.syncing ? '⏳ 同步中...' : '⬇️ 同步本期投注' }}
+          </button>
+          <button class="btn-mini" :disabled="loading" @click="load()">{{ loading ? '查询中...' : '🔄 刷新' }}</button>
+        </div>
       </div>
       <div class="fc-bar">
         <span class="fc-label">测算周期</span>

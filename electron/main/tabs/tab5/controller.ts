@@ -87,6 +87,9 @@ export interface Tab5StatePayload {
   dailyOpSyncTime: string
   dailyOpLastSyncText: string
   isSyncingDailyOp: boolean
+  /** 会员当日投注：拉过多少天、正在拉的进度（空 = 没在拉） */
+  userBetDays: number
+  userBetSyncText: string
   syncStates: Record<Tab5SyncSource, Tab5SyncStateRow>
   // 未完成的按日期段重同步（停止/报错/关闭应用时保留）
   pendingResyncs: Partial<Record<Tab5SyncSource, Tab5ResyncTask>>
@@ -605,6 +608,8 @@ export class Tab5Controller {
       dailyOpSyncTime: this.dailyOpSyncTime,
       dailyOpLastSyncText: this.dailyOpLastSyncText,
       isSyncingDailyOp: this.isSyncingDailyOp,
+      userBetDays: this.db.userDailyBets.countDays(),
+      userBetSyncText: this.userBetSyncing ? this.userBetSyncText || '正在拉会员当日投注' : '',
       syncStates: this.db.syncState.getAll(),
       pendingResyncs: this.db.resyncTasks.getAll(),
       logs: this.logs,
@@ -830,6 +835,7 @@ export class Tab5Controller {
       try {
         for (const d of days) {
           this.userBetSyncText = `正在拉会员当日投注 ${d}（${done + 1}/${days.length}）`
+          this.broadcastState()
           rowsTotal += await this.fetchUserDailyBetsOfDay(d)
           done++
         }
@@ -841,6 +847,7 @@ export class Tab5Controller {
     this.userBetSyncing = run().finally(() => {
       this.userBetSyncing = null
       this.userBetSyncText = ''
+      this.broadcastState()
     })
     return this.userBetSyncing
   }
@@ -902,7 +909,8 @@ export class Tab5Controller {
     const today = getUtc7DateString(0)
     const missingDays: string[] = []
     for (let d = startDate; d <= endDate && d <= today; d = addDaysToDate(d, 1)) if (!synced.has(d)) missingDays.push(d)
-    if (sync && missingDays.length > 0) void this.syncUserDailyBets(missingDays[0], missingDays[missingDays.length - 1], 'Tab6 补拉')
+    // 补拉：没拉的天 + 最近 3 天（后台还会更新）都重拉
+    if (sync) void this.syncUserDailyBets(startDate, endDate > today ? today : endDate, 'Tab6 同步')
     return {
       users: this.db.userDailyBets.getPeriodUsers(startDate, endDate),
       syncedDays: synced.size,
@@ -4593,6 +4601,12 @@ export class Tab5Controller {
       this.stopChannelStats = false
       this.broadcastState()
     }
+    return this.getPayload()
+  }
+
+  /** 窗口 5 手动「立即同步会员当日投注」：近 USER_BET_MAX_DAYS 天里没拉过的天 + 最近 3 天，后台跑 */
+  public syncUserDailyBetsNow(): Tab5StatePayload {
+    void this.syncUserDailyBets(getUtc7DateString(-USER_BET_MAX_DAYS), getUtc7DateString(0), '手动同步')
     return this.getPayload()
   }
 

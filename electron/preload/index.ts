@@ -224,6 +224,7 @@ contextBridge.exposeInMainWorld('browserAPI', {
       ipcRenderer.invoke('tab5:resync-channel-stats', { startDate, endDate }),
     clearChannelStats: () => ipcRenderer.invoke('tab5:clear-channel-stats'),
     refreshVipLevels: () => ipcRenderer.invoke('tab5:refresh-vip-levels'),
+    syncUserBetsNow: () => ipcRenderer.invoke('tab5:sync-user-bets-now'),
     executeSql: (sql: string, maxRows = 1000) =>
       ipcRenderer.invoke('tab5:execute-sql', { sql, maxRows }),
     aiGetConfig: () => ipcRenderer.invoke('tab5:ai-get-config'),

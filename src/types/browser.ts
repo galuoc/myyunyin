@@ -851,6 +851,9 @@ export interface Tab5WarehouseState {
   dailyOpSyncTime?: string
   dailyOpLastSyncText?: string
   isSyncingDailyOp?: boolean
+  /** 会员当日投注（活动预测用）：拉过多少天、正在拉的进度 */
+  userBetDays?: number
+  userBetSyncText?: string
   syncStates: Record<Tab5SyncSource, Tab5SyncStateRow>
   pendingResyncs?: Partial<Record<Tab5SyncSource, Tab5ResyncTask>>
   logs: Tab5SyncLogItem[]
