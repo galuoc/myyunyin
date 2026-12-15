@@ -95,7 +95,8 @@ export class UserDailyBetRepository {
                 (SELECT x.vip_level FROM user_daily_bets x
                   WHERE x.user_id = b.user_id AND x.date >= ? AND x.date <= ? ORDER BY x.date DESC LIMIT 1) AS vipLevel,
                 SUM(b.bet) AS bet, SUM(b.valid_bet) AS validBet, SUM(b.recharge) AS recharge,
-                SUM(b.vip_reward) AS vipReward, COUNT(*) AS days
+                SUM(b.vip_reward) AS vipReward, COUNT(*) AS days,
+                (SELECT u.vip_level FROM users u WHERE u.user_id = b.user_id) AS curLevel
          FROM user_daily_bets b
          WHERE b.date >= ? AND b.date <= ?
            AND b.user_id NOT IN (SELECT user_id FROM users WHERE is_test = 1)
@@ -112,6 +113,8 @@ export class UserDailyBetRepository {
       recharge: Number(Number(r.recharge ?? 0).toFixed(2)),
       vipReward: Number(Number(r.vipReward ?? 0).toFixed(2)),
       days: Number(r.days ?? 0),
+      /** 会员表里现在的 VIP 等级（没有这个会员时用这段时间最后一天的） */
+      curLevel: r.curLevel === null || r.curLevel === undefined ? Number(r.vipLevel ?? 0) : Number(r.curLevel),
     }))
   }
 }

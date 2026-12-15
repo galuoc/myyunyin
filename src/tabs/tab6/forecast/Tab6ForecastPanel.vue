@@ -4,6 +4,7 @@ import { formatNumberWithCommas } from '../../tab3/utils/formatters'
 import Tab6VipSalaryTool from './Tab6VipSalaryTool.vue'
 import Tab6CheckinTool from './Tab6CheckinTool.vue'
 import Tab6PatronTool from './Tab6PatronTool.vue'
+import Tab6VipUpgradeTool from './Tab6VipUpgradeTool.vue'
 import { ACTIVITY_DEFS, PERIOD_DAYS, activityDailyBudget, addDays, dailyBonusBudget, todayUtc7, useForecastConfig, type ActivityId } from './forecastStore'
 
 /**
@@ -134,6 +135,7 @@ const fmtTime = (ts: number) => {
       <template v-if="isOpened(d.id)">
         <Tab6CheckinTool v-if="d.id === 'checkin'" v-show="tab === d.id" :site-id="siteId" />
         <Tab6PatronTool v-else-if="d.id === 'patron'" v-show="tab === d.id" :site-id="siteId" />
+        <Tab6VipUpgradeTool v-else-if="d.id === 'vipUpgrade'" v-show="tab === d.id" :site-id="siteId" />
         <Tab6VipSalaryTool v-else v-show="tab === d.id" :site-id="siteId" :activity-id="d.id" />
       </template>
     </template>

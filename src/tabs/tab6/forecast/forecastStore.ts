@@ -87,18 +87,50 @@ export interface PatronConfig {
 export const PATRON_TIER_LABELS = ['首存', '二存', '三存']
 export const defaultPatronTiers = (): PatronTier[] => PATRON_TIER_LABELS.map(() => ({ enabled: true, pct: 100, max: 25_000 }))
 
+/** VIP 升级一级的规则：打码够了升到这一级，发晋级奖金 */
+export interface VipUpgradeLevel {
+  /** 晋级需（再）打码 */
+  need: number
+  bonus: number
+}
+
+export interface VipUpgradeConfig {
+  sharePct: number
+  betField: BetField
+  /** incremental：每一级要从上一级起再打这么多码；cumulative：表里是累计打码 */
+  needMode: 'incremental' | 'cumulative'
+  /** 周期开始时离下一级已经打了百分之几（本地不知道，默认 0，可以按实际校准） */
+  startProgress: number
+  /** 下标 = VIP 等级 */
+  levels: VipUpgradeLevel[]
+  lastResult: ForecastResult | null
+}
+
+const UPGRADE_NEED = [
+  0, 1e6, 3e6, 5e6, 8e6, 1e7, 3e7, 5e7, 8e7, 1e8, 3e8, 5e8, 8e8, 1e9, 3e9, 5e9, 8e9, 1e10, 3e10, 5e10, 8e10, 1e11, 2e11, 3e11, 4e11, 5e11,
+  6e11, 7e11, 8e11, 9e11, 1e12,
+]
+const UPGRADE_BONUS = [
+  0, 3_000, 8_000, 12_000, 18_000, 28_000, 38_000, 58_000, 78_000, 98_000, 128_000, 158_000, 188_000, 258_000, 388_000, 588_000, 888_000,
+  1_288_000, 3_888_000, 6_888_000, 12_888_000, 25_888_000, 58_888_000, 128_888_000, 258_888_000, 588_888_000, 1_288_888_000,
+  2_588_888_000, 5_888_888_000, 12_888_888_000, 25_888_888_000,
+]
+/** 后台当前的 VIP 晋级规则（VIP0 ~ VIP30） */
+export const defaultUpgradeLevels = (): VipUpgradeLevel[] => UPGRADE_NEED.map((need, i) => ({ need, bonus: UPGRADE_BONUS[i] }))
+
 export type VipActivityId = 'vipWeekly' | 'vipMonthly'
-export type ActivityId = VipActivityId | 'checkin' | 'patron'
+export type ActivityId = VipActivityId | 'checkin' | 'patron' | 'vipUpgrade'
 
 export interface ForecastConfig {
   avgDailyRecharge: number | null
   /** 总充值的百分之多少做活动彩金 */
   bonusPct: number
-  activities: { vipWeekly: VipSalaryConfig; vipMonthly: VipSalaryConfig; checkin: CheckinConfig; patron: PatronConfig }
+  activities: { vipWeekly: VipSalaryConfig; vipMonthly: VipSalaryConfig; checkin: CheckinConfig; patron: PatronConfig; vipUpgrade: VipUpgradeConfig }
 }
 
 /** 已做的活动工具；后面加养客等往这里加 */
-export const ACTIVITY_DEFS: { id: ActivityId; label: string; icon: string; period: 'week' | 'month'; kind: 'vip' | 'checkin' | 'patron' }[] = [
+export const ACTIVITY_DEFS: { id: ActivityId; label: string; icon: string; period: 'week' | 'month'; kind: 'vip' | 'checkin' | 'patron' | 'vipUpgrade' }[] = [
+  { id: 'vipUpgrade', label: 'VIP升级', icon: '⬆️', period: 'week', kind: 'vipUpgrade' },
   { id: 'vipWeekly', label: 'VIP周俸禄', icon: '📅', period: 'week', kind: 'vip' },
   { id: 'vipMonthly', label: 'VIP月俸禄', icon: '🗓️', period: 'month', kind: 'vip' },
   { id: 'checkin', label: '签到', icon: '✅', period: 'week', kind: 'checkin' },
@@ -164,6 +196,7 @@ const defaultConfig = (): ForecastConfig => ({
       entryRate: 100,
       lastResult: null,
     },
+    vipUpgrade: { sharePct: 10, betField: 'bet', needMode: 'incremental', startProgress: 0, levels: defaultUpgradeLevels(), lastResult: null },
   },
 })
 
@@ -220,6 +253,16 @@ function loadConfig(siteId: string): ForecastConfig {
       c.excludeWithdrawn = pt.excludeWithdrawn !== false
       c.entryRate = num(pt.entryRate, 100)
       c.lastResult = pt.lastResult && typeof pt.lastResult === 'object' ? pt.lastResult : null
+    }
+    const vu = saved.activities?.vipUpgrade
+    if (vu) {
+      const c = cfg.activities.vipUpgrade
+      c.sharePct = num(vu.sharePct, c.sharePct)
+      c.betField = vu.betField === 'validBet' ? 'validBet' : 'bet'
+      c.needMode = vu.needMode === 'cumulative' ? 'cumulative' : 'incremental'
+      c.startProgress = num(vu.startProgress, 0)
+      if (Array.isArray(vu.levels) && vu.levels.length > 0) c.levels = vu.levels.map((x: any) => ({ need: num(x?.need, 0), bonus: num(x?.bonus, 0) }))
+      c.lastResult = vu.lastResult && typeof vu.lastResult === 'object' ? vu.lastResult : null
     }
   } catch {}
   return cfg

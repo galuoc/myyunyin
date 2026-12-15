@@ -907,7 +907,8 @@ export class Tab5Controller {
     sync: boolean,
     rechargeOnly = false,
     checkin?: { minRecharge?: number; minBet?: number; betField?: string } | null,
-    patron = false
+    patron = false,
+    vipUpgrade = false
   ) {
     const daily = this.db.dailyOp.getRange(startDate, endDate).map((r) => ({ date: r.reportDate, recharge: r.totalDeposit }))
     // 只要每天的总充值（算平均日充值用）
@@ -943,6 +944,8 @@ export class Tab5Controller {
     }
     return {
       users: this.db.userDailyBets.getPeriodUsers(startDate, endDate),
+      // VIP升级：这段时间开始后每人领了几条升级奖励（推算开始时的等级）+ 同期实际发的升级奖励
+      ...(vipUpgrade ? { vipUpgrade: this.db.rewards.vipUpgradeStats(startDate, endDate) } : {}),
       syncedDays: synced.size,
       missingDays,
       syncing: !!this.userBetSyncing,
@@ -4806,7 +4809,7 @@ export class Tab5Controller {
         break
       // 活动预测：会员打码量（VIP 周 / 月俸禄）、每天总充值
       case 'forecast':
-        data = this.getForecastData(startDate, endDate, !!input.filters?.sync, !!input.filters?.rechargeOnly, input.filters?.checkin, !!input.filters?.patron)
+        data = this.getForecastData(startDate, endDate, !!input.filters?.sync, !!input.filters?.rechargeOnly, input.filters?.checkin, !!input.filters?.patron, !!input.filters?.vipUpgrade)
         break
     }
 

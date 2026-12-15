@@ -249,6 +249,28 @@ export class RewardRepository {
     }
   }
 
+  /**
+   * VIP 升级奖励（活动预测 · VIP升级用）：start 之后（含）每个会员领到几条升级奖励（推算这段时间开始时的等级），
+   * 以及 start ~ end 实际发的升级奖励（排除测试会员）
+   */
+  public vipUpgradeStats(startDate: string, endDate: string) {
+    const UPGRADE = `task_type = 2 AND task_name LIKE '%VIP升级%' AND prize_amount > 0`
+    const since: any[] = this.db
+      .prepare(`SELECT user_id AS u, COUNT(*) AS n FROM rewards WHERE ${UPGRADE} AND event_date >= ? AND user_id <> '' GROUP BY user_id`)
+      .all(startDate)
+    const actual: any = this.db
+      .prepare(
+        `SELECT COUNT(*) AS n, COUNT(DISTINCT user_id) AS u, COALESCE(SUM(prize_amount), 0) AS amt FROM rewards
+         WHERE ${UPGRADE} AND event_date >= ? AND event_date <= ?
+           AND user_id NOT IN (SELECT user_id FROM users WHERE is_test = 1)`
+      )
+      .get(startDate, endDate)
+    return {
+      upgradesSince: Object.fromEntries(since.map((r) => [String(r.u), Number(r.n)])) as Record<string, number>,
+      actual: { records: Number(actual?.n ?? 0), users: Number(actual?.u ?? 0), amount: Number(Number(actual?.amt ?? 0).toFixed(2)) },
+    }
+  }
+
   /** 某个大类 / 小类在创建日期段内的条数、会员数、金额（排除测试会员） */
   public sumByTypeAndDate(taskType: number, taskSonType: number, startDate: string, endDate: string) {
     const row: any = this.db
