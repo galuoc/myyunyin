@@ -13,7 +13,7 @@ import {
   todayUtc7,
   useForecastConfig,
   weekOf,
-  type ActivityId,
+  type VipActivityId,
   type VipRule,
 } from './forecastStore'
 
@@ -23,7 +23,7 @@ import {
  * 规则可以直接改着试，也可以按「目标总额」或「某一级的比例 / 封顶」让程序建议整套规则
  */
 
-const props = defineProps<{ siteId: string; activityId: ActivityId }>()
+const props = defineProps<{ siteId: string; activityId: VipActivityId }>()
 
 const cfg = useForecastConfig(props.siteId)
 const act = computed(() => cfg.value.activities[props.activityId])
@@ -184,8 +184,55 @@ const sugMode = ref<SugMode>('total')
 /** 按总额：目标派发；空 = 用本期预算 */
 const sugTarget = ref<number | null>(null)
 const sugTargetValue = computed(() => (sugTarget.value && sugTarget.value > 0 ? sugTarget.value : periodBudget.value))
+const roundPct = (p: number) => Number(p.toFixed(6))
+const roundMoney = (v: number) => (v >= 10_000 ? Math.round(v / 100) * 100 : Math.round(v))
+// 没配置的等级（比例和固定值都是 0，如周俸禄的 VIP1）按倍数怎么调都还是 0：可以先在建议里补上，再一起算
+const isPaid = (r: VipRule | undefined) => !!r && (r.pct > 0 || r.fixed > 0)
+/** 比最高的有俸禄等级低、自己没配置的等级（VIP0 不算） */
+const unpaidLevels = computed(() => {
+  const top = rules.value.reduce((m, r, i) => (isPaid(r) ? i : m), -1)
+  return rules.value.map((_, i) => i).filter((i) => i >= 1 && i < top && !isPaid(rules.value[i]))
+})
+interface FillLevel {
+  on: boolean
+  threshold: number
+  pct: number
+  cap: number
+}
+/** 补上的等级：默认参照上面最近的两级（门槛、封顶按它们之间的倍数往下推，比例同上一级），可以改 */
+const fills = ref<Record<number, FillLevel>>({})
+function defaultFill(lv: number): FillLevel {
+  const above = rules.value.map((r, i) => ({ r, i })).filter((x) => x.i > lv && isPaid(x.r))
+  const a = above[0]?.r
+  const b = above[1]?.r
+  const ratio = (x?: number, y?: number) => (x && y && y > x ? x / y : 0.6)
+  return {
+    on: false,
+    threshold: a ? roundMoney(a.threshold * ratio(a.threshold, b?.threshold)) : 0,
+    pct: a?.pct ?? 0,
+    cap: a ? roundMoney(a.cap * ratio(a.cap, b?.cap)) : 0,
+  }
+}
+watch(
+  unpaidLevels,
+  (list) => {
+    const next: Record<number, FillLevel> = {}
+    for (const lv of list) next[lv] = fills.value[lv] ?? defaultFill(lv)
+    fills.value = next
+  },
+  { immediate: true }
+)
+/** 建议从这套规则出发：现在的规则 + 勾选补上的等级 */
+const baseRules = computed<VipRule[]>(() =>
+  rules.value.map((r, i) => {
+    const f = fills.value[i]
+    return f?.on ? { threshold: Number(f.threshold) || 0, pct: Number(f.pct) || 0, fixed: r.fixed, cap: Number(f.cap) || 0 } : r
+  })
+)
+const filledCount = computed(() => Object.values(fills.value).filter((f) => f.on).length)
+
 /** 按某一级：哪一级、调比例还是封顶、设成多少 */
-const firstPaidLevel = computed(() => Math.max(0, rules.value.findIndex((r) => r.pct > 0 || r.fixed > 0)))
+const firstPaidLevel = computed(() => Math.max(0, baseRules.value.findIndex((r) => isPaid(r))))
 const sugLevel = ref<number | null>(null)
 const sugLevelValue = computed(() => sugLevel.value ?? firstPaidLevel.value)
 const sugField = ref<'pct' | 'cap'>('pct')
@@ -195,10 +242,8 @@ const scalePct = ref(true)
 const scaleCap = ref(true)
 const scaleFixed = ref(false)
 
-const roundPct = (p: number) => Number(p.toFixed(6))
-const roundMoney = (v: number) => (v >= 10_000 ? Math.round(v / 100) * 100 : Math.round(v))
 function scaled(k: number): VipRule[] {
-  return rules.value.map((r) => ({
+  return baseRules.value.map((r) => ({
     threshold: r.threshold,
     pct: scalePct.value ? roundPct(r.pct * k) : r.pct,
     fixed: scaleFixed.value ? roundMoney(r.fixed * k) : r.fixed,
@@ -209,7 +254,7 @@ function scaled(k: number): VipRule[] {
 function payoutAt(k: number): number {
   let sum = 0
   for (const u of users.value) {
-    const r = rules.value[u.vipLevel]
+    const r = baseRules.value[u.vipLevel]
     if (!r) continue
     sum += salaryOf(
       { threshold: r.threshold, pct: scalePct.value ? r.pct * k : r.pct, fixed: scaleFixed.value ? r.fixed * k : r.fixed, cap: scaleCap.value ? r.cap * k : r.cap },
@@ -219,9 +264,17 @@ function payoutAt(k: number): number {
   return sum
 }
 
+/** 算不出建议的原因（显示给用户） */
+const sugReason = computed(() => {
+  if (!data.value || users.value.length === 0) return '这段时间还没有会员打码数据，先点右上角「同步本期投注」'
+  if (!scalePct.value && !scaleCap.value && !scaleFixed.value) return '「一起调整」至少勾一项'
+  if (sugMode.value === 'total') return sugTargetValue.value > 0 ? '' : '先填目标派发（或填上面的平均日总充值得到预算）'
+  const base = baseRules.value[sugLevelValue.value]?.[sugField.value] ?? 0
+  if (base <= 0) return `VIP${sugLevelValue.value} 现在的${sugField.value === 'pct' ? '比例' : '封顶'}是 0（没配置），没法按倍数算：先在下面「补上没配置的等级」勾上它`
+  return sugValue.value && sugValue.value > 0 ? '' : '填这一级要设成多少'
+})
 const suggestion = computed<{ k: number; rules: VipRule[]; payout: number; note: string } | null>(() => {
-  if (!data.value || users.value.length === 0) return null
-  if (!scalePct.value && !scaleCap.value && !scaleFixed.value) return null
+  if (sugReason.value) return null
   let k: number
   let note = ''
   if (sugMode.value === 'total') {
@@ -238,16 +291,16 @@ const suggestion = computed<{ k: number; rules: VipRule[]; payout: number; note:
     }
     k = hi
   } else {
-    const base = rules.value[sugLevelValue.value]?.[sugField.value] ?? 0
-    if (!sugValue.value || sugValue.value <= 0 || base <= 0) return null
-    k = sugValue.value / base
+    const base = baseRules.value[sugLevelValue.value]?.[sugField.value] ?? 0
+    k = (sugValue.value as number) / base
   }
   const list = scaled(k)
   return { k, rules: list, payout: payoutWith(list), note }
 })
 function applySuggestion() {
   if (!suggestion.value) return
-  if (!confirm(`按建议把规则整体 × ${suggestion.value.k.toFixed(4)}？（改了还可以「恢复后台规则」）`)) return
+  const added = filledCount.value > 0 ? `，并补上 ${Object.keys(fills.value).filter((k) => fills.value[Number(k)].on).map((k) => `VIP${k}`).join('、')}` : ''
+  if (!confirm(`按建议把规则整体 × ${suggestion.value.k.toFixed(4)}${added}？（改了还可以「恢复后台规则」）`)) return
   act.value.rules = suggestion.value.rules.map((r) => ({ ...r }))
 }
 
@@ -300,7 +353,7 @@ const pctText = (v: number | null) => (v === null ? '-' : `${(v * 100).toFixed(2
       </div>
       <div class="fc-bar">
         <span class="fc-label">占活动彩金</span>
-        <input v-model.number="act.sharePct" type="number" min="0" step="0.5" class="fc-input fc-num" />
+        <input v-model.lazy.number="act.sharePct" type="number" min="0" step="0.5" class="fc-input fc-num" />
         <span class="fc-hint">%</span>
         <span class="fc-hint">
           → 每天预算 <b class="mono">{{ money(dailyBudget) }}</b>，本期 {{ periodDays }} 天预算
@@ -375,12 +428,12 @@ const pctText = (v: number | null) => (v === null ? '-' : `${(v * 100).toFixed(2
             <tr v-for="(s, lv) in levelStats" :key="lv" :class="{ 'fc-dim': !rules[lv] || (rules[lv].pct <= 0 && rules[lv].fixed <= 0) }">
               <td class="mono font-bold">VIP{{ lv }}</td>
               <template v-if="rules[lv]">
-                <td><input v-model.number="act.rules[lv].threshold" type="number" min="0" class="fc-cell-input" /></td>
+                <td><input v-model.lazy.number="act.rules[lv].threshold" type="number" min="0" class="fc-cell-input" /></td>
                 <td :title="pctLabel(rules[lv].pct)">
-                  <input v-model.number="act.rules[lv].pct" type="number" min="0" step="0.0001" class="fc-cell-input" />
+                  <input v-model.lazy.number="act.rules[lv].pct" type="number" min="0" step="0.0001" class="fc-cell-input" />
                 </td>
-                <td><input v-model.number="act.rules[lv].fixed" type="number" min="0" class="fc-cell-input" /></td>
-                <td><input v-model.number="act.rules[lv].cap" type="number" min="0" class="fc-cell-input" /></td>
+                <td><input v-model.lazy.number="act.rules[lv].fixed" type="number" min="0" class="fc-cell-input" /></td>
+                <td><input v-model.lazy.number="act.rules[lv].cap" type="number" min="0" class="fc-cell-input" /></td>
               </template>
               <td v-else colspan="4" class="text-muted">没有规则（会员等级比规则多，点「加一级」）</td>
               <td class="text-right mono">{{ formatNumberWithCommas(s.users) }}</td>
@@ -422,20 +475,20 @@ const pctText = (v: number | null) => (v === null ? '-' : `${(v * 100).toFixed(2
         </div>
         <template v-if="sugMode === 'total'">
           <span class="fc-label">目标派发</span>
-          <input v-model.number="sugTarget" type="number" min="0" class="fc-input fc-wide" :placeholder="`本期预算 ${money(periodBudget)}`" />
+          <input v-model.lazy.number="sugTarget" type="number" min="0" class="fc-input fc-wide" :placeholder="`本期预算 ${money(periodBudget)}`" />
           <span class="fc-hint">空 = 用本期预算；程序把规则整体按同一个倍数放大 / 缩小，让派发刚好到这个数</span>
         </template>
         <template v-else>
           <select v-model.number="sugLevel" class="fc-input">
             <option :value="null">VIP{{ firstPaidLevel }}（最低有俸禄的一级）</option>
-            <option v-for="(_, lv) in rules" :key="lv" :value="lv">VIP{{ lv }}</option>
+            <option v-for="(r, lv) in baseRules" :key="lv" :value="lv">VIP{{ lv }}{{ isPaid(r) ? '' : '（没配置）' }}</option>
           </select>
           <select v-model="sugField" class="fc-input">
             <option value="pct">比例</option>
             <option value="cap">封顶</option>
           </select>
           <span class="fc-label">设成</span>
-          <input v-model.number="sugValue" type="number" min="0" class="fc-input fc-wide" :placeholder="String(rules[sugLevelValue]?.[sugField] ?? '')" />
+          <input v-model.lazy.number="sugValue" type="number" min="0" class="fc-input fc-wide" :placeholder="String(baseRules[sugLevelValue]?.[sugField] ?? '')" />
           <span class="fc-hint">其他等级按同样倍数跟着调，保持原来的梯度</span>
         </template>
       </div>
@@ -446,10 +499,36 @@ const pctText = (v: number | null) => (v === null ? '-' : `${(v * 100).toFixed(2
         <label class="fc-hint"><input v-model="scaleFixed" type="checkbox" /> 固定值</label>
         <span class="fc-hint">（打码门槛不变）</span>
       </div>
+      <div v-if="unpaidLevels.length > 0" class="fc-bar">
+        <span class="fc-label">补上没配置的等级</span>
+        <span class="fc-hint">勾上后按下面的设置加进规则一起算（默认参照上面两级往下推，可以改）</span>
+      </div>
+      <div v-if="unpaidLevels.length > 0" class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>补上</th>
+              <th>VIP</th>
+              <th class="text-right">当{{ unitLabel }}打码 ≥</th>
+              <th class="text-right">比例</th>
+              <th class="text-right">封顶</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="lv in unpaidLevels" :key="lv">
+              <td><input v-model="fills[lv].on" type="checkbox" /></td>
+              <td class="mono font-bold">VIP{{ lv }}</td>
+              <td><input v-model.lazy.number="fills[lv].threshold" type="number" min="0" class="fc-cell-input" /></td>
+              <td><input v-model.lazy.number="fills[lv].pct" type="number" min="0" step="0.0001" class="fc-cell-input" /></td>
+              <td><input v-model.lazy.number="fills[lv].cap" type="number" min="0" class="fc-cell-input" /></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
       <template v-if="suggestion">
         <div class="fc-bar">
           <span>
-            建议整体 × <b class="mono highlight-blue">{{ suggestion.k.toFixed(4) }}</b>，派发
+            <template v-if="filledCount > 0">补上 {{ filledCount }} 个等级，</template>建议整体 × <b class="mono highlight-blue">{{ suggestion.k.toFixed(4) }}</b>，派发
             <b class="mono">{{ money(suggestion.payout) }}</b>（现在 {{ money(totalPayout) }}，
             <span :class="suggestion.payout > totalPayout ? 'fc-up' : 'fc-down'">{{ suggestion.payout >= totalPayout ? '+' : '' }}{{ money(suggestion.payout - totalPayout) }}</span>），
             占本期预算 {{ pctText(periodBudget > 0 ? suggestion.payout / periodBudget : null) }}，占本期总充值
@@ -470,9 +549,12 @@ const pctText = (v: number | null) => (v === null ? '-' : `${(v * 100).toFixed(2
               </tr>
             </thead>
             <tbody>
-              <tr v-for="(r, lv) in suggestion.rules" :key="lv" :class="{ 'fc-dim': r.pct <= 0 && r.fixed <= 0 }">
+              <tr v-for="(r, lv) in suggestion.rules" :key="lv" :class="{ 'fc-dim': r.pct <= 0 && r.fixed <= 0, 'fc-new': fills[lv]?.on }">
                 <td class="mono font-bold">VIP{{ lv }}</td>
-                <td class="text-right mono">{{ formatNumberWithCommas(r.threshold) }}</td>
+                <td class="text-right mono">
+                  <template v-if="rules[lv].threshold !== r.threshold">{{ formatNumberWithCommas(rules[lv].threshold) }} → <b>{{ formatNumberWithCommas(r.threshold) }}</b></template>
+                  <template v-else>{{ formatNumberWithCommas(r.threshold) }}</template>
+                </td>
                 <td class="text-right mono">{{ rules[lv].pct }} → <b>{{ r.pct }}</b></td>
                 <td class="text-right mono">{{ formatNumberWithCommas(rules[lv].fixed) }} → <b>{{ formatNumberWithCommas(r.fixed) }}</b></td>
                 <td class="text-right mono">{{ formatNumberWithCommas(rules[lv].cap) }} → <b>{{ formatNumberWithCommas(r.cap) }}</b></td>
@@ -481,16 +563,14 @@ const pctText = (v: number | null) => (v === null ? '-' : `${(v * 100).toFixed(2
           </table>
         </div>
       </template>
-      <div v-else class="fc-note">
-        {{ !data || users.length === 0 ? '这段时间还没有会员打码数据' : sugMode === 'total' ? '先填目标派发（或填上面的平均日总充值得到预算）' : '填这一级要设成多少' }}
-      </div>
+      <div v-else class="fc-note">{{ sugReason }}</div>
     </div>
 
     <div v-if="data" class="panel-card">
       <div class="panel-header">
         <span>👤 会员明细（{{ formatNumberWithCommas(listRows.length) }} 人）</span>
         <div class="header-tools">
-          <input v-model="keyword" class="fc-input" placeholder="搜会员ID / 账号" />
+          <input v-model.lazy="keyword" class="fc-input" placeholder="搜会员ID / 账号，回车搜" />
           <label class="fc-hint"><input v-model="onlyPaid" type="checkbox" /> 只看有俸禄的</label>
         </div>
       </div>

@@ -37,19 +37,47 @@ export interface VipSalaryConfig {
   lastResult: ForecastResult | null
 }
 
-export type ActivityId = 'vipWeekly' | 'vipMonthly'
+/** 签到某一天的规则：当天充值 ≥ 充值要求且打码 ≥ 打码要求才能签，奖励 = 固定金额（或当天充值 × 百分比）+ 额外奖励 */
+export interface CheckinDay {
+  rewardType: 'fixed' | 'percent'
+  /** 固定金额；百分比时是百分之几 */
+  amount: number
+  recharge: number
+  bet: number
+  extra: number
+}
+
+/**
+ * 签到方式：streak 连续签到（断一天回到第 1 天）；cumulative 累计签到（不用连续，签一次往后一天）；
+ * weekday 按星期（周一 = 第 1 天 … 周日 = 第 7 天）
+ */
+export type CheckinMode = 'streak' | 'cumulative' | 'weekday'
+
+export interface CheckinConfig {
+  sharePct: number
+  betField: BetField
+  mode: CheckinMode
+  /** 每周一从第 1 天重新开始 */
+  weeklyReset: boolean
+  days: CheckinDay[]
+  lastResult: ForecastResult | null
+}
+
+export type VipActivityId = 'vipWeekly' | 'vipMonthly'
+export type ActivityId = VipActivityId | 'checkin'
 
 export interface ForecastConfig {
   avgDailyRecharge: number | null
   /** 总充值的百分之多少做活动彩金 */
   bonusPct: number
-  activities: Record<ActivityId, VipSalaryConfig>
+  activities: { vipWeekly: VipSalaryConfig; vipMonthly: VipSalaryConfig; checkin: CheckinConfig }
 }
 
-/** 已做的活动工具；后面加签到、养客等往这里加 */
-export const ACTIVITY_DEFS: { id: ActivityId; label: string; icon: string; period: 'week' | 'month' }[] = [
-  { id: 'vipWeekly', label: 'VIP周俸禄', icon: '📅', period: 'week' },
-  { id: 'vipMonthly', label: 'VIP月俸禄', icon: '🗓️', period: 'month' },
+/** 已做的活动工具；后面加养客等往这里加 */
+export const ACTIVITY_DEFS: { id: ActivityId; label: string; icon: string; period: 'week' | 'month'; kind: 'vip' | 'checkin' }[] = [
+  { id: 'vipWeekly', label: 'VIP周俸禄', icon: '📅', period: 'week', kind: 'vip' },
+  { id: 'vipMonthly', label: 'VIP月俸禄', icon: '🗓️', period: 'month', kind: 'vip' },
+  { id: 'checkin', label: '签到', icon: '✅', period: 'week', kind: 'checkin' },
 ]
 
 /** 预算按多少天算一个周期 */
@@ -75,9 +103,21 @@ export const DEFAULT_WEEKLY_RULES: VipRule[] = [
   r(8e8, 0.0015, 1.5e8), r(1e9, 0.0015, 3e8), r(2e9, 0.0015, 4.5e8), r(3e9, 0.0015, 6e8), r(4e9, 0.0015, 7.5e8),
 ]
 
-export const defaultRules = (id: ActivityId) => (id === 'vipWeekly' ? DEFAULT_WEEKLY_RULES : DEFAULT_MONTHLY_RULES).map((x) => ({ ...x }))
+/** 后台当前的签到规则（7 天） */
+export const DEFAULT_CHECKIN_DAYS: CheckinDay[] = [
+  [288, 10_000, 30_000],
+  [388, 10_000, 30_000],
+  [588, 30_000, 90_000],
+  [688, 30_000, 90_000],
+  [988, 50_000, 150_000],
+  [1188, 50_000, 150_000],
+  [2888, 100_000, 300_000],
+].map(([amount, recharge, bet]) => ({ rewardType: 'fixed', amount, recharge, bet, extra: 0 }))
+export const defaultCheckinDays = () => DEFAULT_CHECKIN_DAYS.map((d) => ({ ...d }))
 
-const defaultActivity = (id: ActivityId, sharePct: number): VipSalaryConfig => ({
+export const defaultRules = (id: VipActivityId) => (id === 'vipWeekly' ? DEFAULT_WEEKLY_RULES : DEFAULT_MONTHLY_RULES).map((x) => ({ ...x }))
+
+const defaultActivity = (id: VipActivityId, sharePct: number): VipSalaryConfig => ({
   sharePct,
   betField: 'bet',
   rules: defaultRules(id),
@@ -87,7 +127,11 @@ const defaultActivity = (id: ActivityId, sharePct: number): VipSalaryConfig => (
 const defaultConfig = (): ForecastConfig => ({
   avgDailyRecharge: null,
   bonusPct: 25,
-  activities: { vipWeekly: defaultActivity('vipWeekly', 10), vipMonthly: defaultActivity('vipMonthly', 10) },
+  activities: {
+    vipWeekly: defaultActivity('vipWeekly', 10),
+    vipMonthly: defaultActivity('vipMonthly', 10),
+    checkin: { sharePct: 10, betField: 'bet', mode: 'streak', weeklyReset: true, days: defaultCheckinDays(), lastResult: null },
+  },
 })
 
 const num = (v: any, d: number) => (typeof v === 'number' && Number.isFinite(v) ? v : d)
@@ -99,16 +143,34 @@ function loadConfig(siteId: string): ForecastConfig {
     if (!saved || typeof saved !== 'object') return cfg
     cfg.avgDailyRecharge = typeof saved.avgDailyRecharge === 'number' ? saved.avgDailyRecharge : null
     cfg.bonusPct = num(saved.bonusPct, 25)
-    for (const def of ACTIVITY_DEFS) {
-      const a = saved.activities?.[def.id]
+    for (const id of ['vipWeekly', 'vipMonthly'] as const) {
+      const a = saved.activities?.[id]
       if (!a) continue
-      const c = cfg.activities[def.id]
+      const c = cfg.activities[id]
       c.sharePct = num(a.sharePct, c.sharePct)
       c.betField = a.betField === 'validBet' ? 'validBet' : 'bet'
       if (Array.isArray(a.rules) && a.rules.length > 0) {
         c.rules = a.rules.map((x: any) => ({ threshold: num(x?.threshold, 0), pct: num(x?.pct, 0), fixed: num(x?.fixed, 0), cap: num(x?.cap, 0) }))
       }
       c.lastResult = a.lastResult && typeof a.lastResult === 'object' ? a.lastResult : null
+    }
+    const ck = saved.activities?.checkin
+    if (ck) {
+      const c = cfg.activities.checkin
+      c.sharePct = num(ck.sharePct, c.sharePct)
+      c.betField = ck.betField === 'validBet' ? 'validBet' : 'bet'
+      c.mode = ck.mode === 'cumulative' || ck.mode === 'weekday' ? ck.mode : 'streak'
+      c.weeklyReset = ck.weeklyReset !== false
+      if (Array.isArray(ck.days) && ck.days.length > 0) {
+        c.days = ck.days.map((x: any) => ({
+          rewardType: x?.rewardType === 'percent' ? 'percent' : 'fixed',
+          amount: num(x?.amount, 0),
+          recharge: num(x?.recharge, 0),
+          bet: num(x?.bet, 0),
+          extra: num(x?.extra, 0),
+        }))
+      }
+      c.lastResult = ck.lastResult && typeof ck.lastResult === 'object' ? ck.lastResult : null
     }
   } catch {}
   return cfg

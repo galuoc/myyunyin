@@ -249,6 +249,18 @@ export class RewardRepository {
     }
   }
 
+  /** 某个大类 / 小类在创建日期段内的条数、会员数、金额（排除测试会员） */
+  public sumByTypeAndDate(taskType: number, taskSonType: number, startDate: string, endDate: string) {
+    const row: any = this.db
+      .prepare(
+        `SELECT COUNT(*) AS n, COUNT(DISTINCT user_id) AS u, COALESCE(SUM(prize_amount), 0) AS amt FROM rewards
+         WHERE task_type = ? AND task_son_type = ? AND event_date >= ? AND event_date <= ?
+           AND user_id NOT IN (SELECT user_id FROM users WHERE is_test = 1)`
+      )
+      .get(taskType, taskSonType, startDate, endDate)
+    return { records: Number(row?.n ?? 0), users: Number(row?.u ?? 0), amount: Number(Number(row?.amt ?? 0).toFixed(2)) }
+  }
+
   /** 本地最新的领取时间（'YYYY-MM-DD HH:mm:ss'），没有返回 '' */
   public maxGetTime(): string {
     const row: any = this.db

@@ -901,7 +901,13 @@ export class Tab5Controller {
    * 活动预测（VIP 周 / 月俸禄）：日期段内每个会员的打码量合计 + 哪些天还没拉会员投注 + 每天的总充值（日运营报表）；
    * sync = true 时把没拉的天补上（后台跑，前端隔几秒再查）
    */
-  private getForecastData(startDate: string, endDate: string, sync: boolean, rechargeOnly = false) {
+  private getForecastData(
+    startDate: string,
+    endDate: string,
+    sync: boolean,
+    rechargeOnly = false,
+    checkin?: { minRecharge?: number; minBet?: number; betField?: string } | null
+  ) {
     const daily = this.db.dailyOp.getRange(startDate, endDate).map((r) => ({ date: r.reportDate, recharge: r.totalDeposit }))
     // 只要每天的总充值（算平均日充值用）
     if (rechargeOnly) return { daily }
@@ -911,6 +917,27 @@ export class Tab5Controller {
     for (let d = startDate; d <= endDate && d <= today; d = addDaysToDate(d, 1)) if (!synced.has(d)) missingDays.push(d)
     // 补拉：没拉的天 + 最近 3 天（后台还会更新）都重拉
     if (sync) void this.syncUserDailyBets(startDate, endDate > today ? today : endDate, 'Tab6 同步')
+    // 签到：每个会员每天的充值 / 打码（前端按签到规则模拟），再带上这段时间实际发的签到奖励（优惠明细 6-13）对照
+    if (checkin) {
+      const actual = this.db.rewards.sumByTypeAndDate(6, 13, startDate, endDate)
+      return {
+        users: [],
+        dailyUsers: this.db.userDailyBets.getPeriodDaily(
+          startDate,
+          endDate,
+          Math.max(0, Number(checkin.minRecharge) || 0),
+          Math.max(0, Number(checkin.minBet) || 0),
+          checkin.betField === 'validBet' ? 'validBet' : 'bet'
+        ),
+        actualCheckin: actual,
+        syncedDays: synced.size,
+        missingDays,
+        syncing: !!this.userBetSyncing,
+        syncText: this.userBetSyncText,
+        maxDays: USER_BET_MAX_DAYS,
+        daily,
+      }
+    }
     return {
       users: this.db.userDailyBets.getPeriodUsers(startDate, endDate),
       syncedDays: synced.size,
@@ -4776,7 +4803,7 @@ export class Tab5Controller {
         break
       // 活动预测：会员打码量（VIP 周 / 月俸禄）、每天总充值
       case 'forecast':
-        data = this.getForecastData(startDate, endDate, !!input.filters?.sync, !!input.filters?.rechargeOnly)
+        data = this.getForecastData(startDate, endDate, !!input.filters?.sync, !!input.filters?.rechargeOnly, input.filters?.checkin)
         break
     }
 

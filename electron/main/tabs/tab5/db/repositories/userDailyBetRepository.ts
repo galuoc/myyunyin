@@ -58,6 +58,33 @@ export class UserDailyBetRepository {
   }
 
   /**
+   * 签到测算用：日期段内每个会员每天的充值和打码（只要充值 ≥ minRecharge 且打码 ≥ minBet 的天，达不到最低要求的天签不了到），
+   * days = 「日期:充值:打码,…」从早到晚；排除测试会员
+   */
+  public getPeriodDaily(startDate: string, endDate: string, minRecharge: number, minBet: number, betField: 'bet' | 'validBet') {
+    const betCol = betField === 'validBet' ? 'valid_bet' : 'bet'
+    const rows: any[] = this.db
+      .prepare(
+        `SELECT user_id AS userId, MAX(account) AS account, MAX(vip_level) AS vipLevel,
+                GROUP_CONCAT(date || ':' || ROUND(recharge, 2) || ':' || ROUND(${betCol}, 2)) AS days
+         FROM (
+           SELECT * FROM user_daily_bets
+           WHERE date >= ? AND date <= ? AND recharge >= ? AND ${betCol} >= ?
+             AND user_id NOT IN (SELECT user_id FROM users WHERE is_test = 1)
+           ORDER BY user_id, date
+         )
+         GROUP BY user_id`
+      )
+      .all(startDate, endDate, minRecharge, minBet)
+    return rows.map((r) => ({
+      userId: String(r.userId),
+      account: String(r.account ?? ''),
+      vipLevel: Number(r.vipLevel ?? 0),
+      days: String(r.days ?? ''),
+    }))
+  }
+
+  /**
    * 日期段内每个会员的打码量合计（排除测试会员）；VIP 等级取这段时间最后一天的
    */
   public getPeriodUsers(startDate: string, endDate: string) {

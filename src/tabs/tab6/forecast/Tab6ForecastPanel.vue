@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue'
 import { formatNumberWithCommas } from '../../tab3/utils/formatters'
 import Tab6VipSalaryTool from './Tab6VipSalaryTool.vue'
+import Tab6CheckinTool from './Tab6CheckinTool.vue'
 import { ACTIVITY_DEFS, PERIOD_DAYS, activityDailyBudget, addDays, dailyBonusBudget, todayUtc7, useForecastConfig, type ActivityId } from './forecastStore'
 
 /**
@@ -101,7 +102,7 @@ const fmtTime = (ts: number) => {
       </div>
       <div class="fc-bar">
         <span class="fc-label">平均日总充值</span>
-        <input v-model.number="cfg.avgDailyRecharge" type="number" min="0" class="fc-input fc-wide" placeholder="填金额" />
+        <input v-model.lazy.number="cfg.avgDailyRecharge" type="number" min="0" class="fc-input fc-wide" placeholder="填金额" />
         <button class="btn-mini" :disabled="avgLoading" @click="fillAvgRecharge">{{ avgLoading ? '计算中...' : `用近 ${avgDays} 天日均` }}</button>
         <select v-model.number="avgDays" class="fc-input">
           <option :value="7">7 天</option>
@@ -110,7 +111,7 @@ const fmtTime = (ts: number) => {
           <option :value="60">60 天</option>
         </select>
         <span class="fc-label">× 活动彩金占比</span>
-        <input v-model.number="cfg.bonusPct" type="number" min="0" max="100" step="0.5" class="fc-input fc-num" />
+        <input v-model.lazy.number="cfg.bonusPct" type="number" min="0" max="100" step="0.5" class="fc-input fc-num" />
         <span class="fc-hint">%</span>
         <span class="fc-hint">
           = 每天活动彩金 <b class="mono highlight-blue">{{ money(bonusDaily) }}</b>（每周 {{ money(bonusDaily * 7) }}，每月 {{ money(bonusDaily * 30) }}）
@@ -129,7 +130,10 @@ const fmtTime = (ts: number) => {
     </div>
 
     <template v-for="d in ACTIVITY_DEFS" :key="d.id">
-      <Tab6VipSalaryTool v-if="isOpened(d.id)" v-show="tab === d.id" :site-id="siteId" :activity-id="d.id" />
+      <template v-if="isOpened(d.id)">
+        <Tab6CheckinTool v-if="d.id === 'checkin'" v-show="tab === d.id" :site-id="siteId" />
+        <Tab6VipSalaryTool v-else v-show="tab === d.id" :site-id="siteId" :activity-id="d.id" />
+      </template>
     </template>
 
     <div v-show="tab === 'summary'" class="panel-card">
@@ -170,7 +174,7 @@ const fmtTime = (ts: number) => {
           <tbody>
             <tr v-for="r in summaryRows" :key="r.id">
               <td class="font-bold">{{ r.icon }} {{ r.label }}</td>
-              <td class="text-right"><input v-model.number="cfg.activities[r.id].sharePct" type="number" min="0" step="0.5" class="fc-cell-input" style="width: 80px" /> %</td>
+              <td class="text-right"><input v-model.lazy.number="cfg.activities[r.id].sharePct" type="number" min="0" step="0.5" class="fc-cell-input" style="width: 80px" /> %</td>
               <td class="text-right mono">{{ money(r.daily) }}</td>
               <td class="text-right mono">{{ money(r.periodBudget) }}<span class="fc-hint">/{{ r.period === 'week' ? '周' : '月' }}</span></td>
               <td class="mono">
@@ -204,7 +208,7 @@ const fmtTime = (ts: number) => {
       </div>
       <div class="fc-note">
         每天预算 = 平均日总充值 × 活动彩金占比 × 这个活动的占比；每期预算周按 7 天、月按 30 天算。
-        测算派发用的是各工具页最近一次打开的周期和规则（按历史打码算），折合每天 = 派发 ÷ 周期天数。签到、养客等工具做好后也会列在这里。
+        测算派发用的是各工具页最近一次打开的周期和规则（按历史打码算），折合每天 = 派发 ÷ 周期天数。养客等工具做好后也会列在这里。
       </div>
     </div>
   </div>
