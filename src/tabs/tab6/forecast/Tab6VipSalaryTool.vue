@@ -35,7 +35,10 @@ const unitLabel = computed(() => (isWeek.value ? '周' : '月'))
 interface ForecastUser {
   userId: string
   account: string
+  /** 这段时间最后一天结束时的等级（现在的等级 − 之后升的级数） */
   vipLevel: number
+  /** 之后又升了几级 */
+  upAfter?: number
   bet: number
   validBet: number
   recharge: number
@@ -100,6 +103,18 @@ onBeforeUnmount(() => {
 // ===== 按规则测算 =====
 const rules = computed(() => act.value.rules)
 const users = computed(() => data.value?.users ?? [])
+/** 这段时间之后又升过级的会员（等级已按当时的算） */
+const levelShifted = computed(() => {
+  let n = 0
+  let lv = 0
+  for (const u of users.value) {
+    if (u.upAfter) {
+      n++
+      lv += u.upAfter
+    }
+  }
+  return { users: n, levels: lv }
+})
 const betOf = (u: ForecastUser) => (act.value.betField === 'validBet' ? u.validBet : u.bet)
 
 function payoutWith(list: VipRule[]): number {
@@ -453,6 +468,9 @@ const pctText = (v: number | null) => (v === null ? '-' : `${(v * 100).toFixed(2
     </div>
 
     <div v-if="error" class="fc-warn fc-bad">⚠️ {{ error }}</div>
+    <div v-if="data && levelShifted.users > 0" class="fc-note">
+      等级按 {{ period[1] }} 结束时算：现在的等级 − 之后领到的 VIP升级 条数。有 {{ formatNumberWithCommas(levelShifted.users) }} 个会员之后又升了级（共 {{ formatNumberWithCommas(levelShifted.levels) }} 级），已经按当时的等级算
+    </div>
     <div v-if="data && (data.missingDays.length > 0 || data.syncing)" class="fc-warn">
       <template v-if="data.syncing">⏳ {{ data.syncText || '正在拉会员当日投注' }}，拉完自动刷新</template>
       <template v-else>
@@ -716,7 +734,7 @@ const pctText = (v: number | null) => (v === null ? '-' : `${(v * 100).toFixed(2
               <th>#</th>
               <th>会员ID</th>
               <th>账号</th>
-              <th class="text-right">VIP</th>
+              <th class="text-right" :title="`${period[1]} 结束时的等级`">VIP（{{ unitLabel }}底）</th>
               <th class="text-right">打码量</th>
               <th class="text-right">有效投注</th>
               <th class="text-right">充值</th>
@@ -734,7 +752,9 @@ const pctText = (v: number | null) => (v === null ? '-' : `${(v * 100).toFixed(2
                 <td class="mono">{{ i + 1 }}</td>
                 <td class="mono">{{ r.userId }}</td>
                 <td>{{ r.account }}</td>
-                <td class="text-right mono">{{ r.vipLevel }}</td>
+                <td class="text-right mono">
+                  {{ r.vipLevel }}<small v-if="r.upAfter" class="fc-hint" :title="`${period[1]} 之后又升了 ${r.upAfter} 级，现在是 VIP${r.vipLevel + r.upAfter}`">（现 {{ r.vipLevel + r.upAfter }}）</small>
+                </td>
                 <td class="text-right mono">{{ money(r.bet) }}</td>
                 <td class="text-right mono">{{ money(r.validBet) }}</td>
                 <td class="text-right mono">{{ money(r.recharge) }}</td>

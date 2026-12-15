@@ -149,36 +149,54 @@ export class UserDailyBetRepository {
   }
 
   /**
-   * 日期段内每个会员的打码量合计（排除测试会员）；VIP 等级取这段时间最后一天的
+   * 日期段内每个会员的打码量合计（排除测试会员）。
+   * VIP 等级取「这段时间最后一天（endDate）结束时的等级」：每日投注里记的等级是拉数据那一刻的（补拉的旧日期会是拉的时候的等级，不准），
+   * 所以用 现在的等级（会员表 / 最近一次拉到的，取大的）− endDate 之后领到的「VIP升级」奖励条数（每升一级发一条，保级 0 不会降级）
    */
   public getPeriodUsers(startDate: string, endDate: string) {
     const rows: any[] = this.db
       .prepare(
-        `SELECT b.user_id AS userId,
+        `WITH up AS (
+           SELECT user_id, COUNT(*) AS n FROM rewards
+           WHERE task_type = 2 AND task_name LIKE '%VIP升级%' AND prize_amount > 0 AND event_date > ? AND user_id <> ''
+           GROUP BY user_id
+         )
+         SELECT b.user_id AS userId,
                 MAX(b.account) AS account,
                 (SELECT x.vip_level FROM user_daily_bets x
-                  WHERE x.user_id = b.user_id AND x.date >= ? AND x.date <= ? ORDER BY x.date DESC LIMIT 1) AS vipLevel,
+                  WHERE x.user_id = b.user_id AND x.date >= ? AND x.date <= ? ORDER BY x.date DESC LIMIT 1) AS snapLevel,
+                (SELECT x.vip_level FROM user_daily_bets x WHERE x.user_id = b.user_id ORDER BY x.date DESC LIMIT 1) AS latestLevel,
                 SUM(b.bet) AS bet, SUM(b.valid_bet) AS validBet, SUM(b.recharge) AS recharge,
                 SUM(b.vip_reward) AS vipReward, COUNT(*) AS days,
-                (SELECT u.vip_level FROM users u WHERE u.user_id = b.user_id) AS curLevel
-         FROM user_daily_bets b
+                (SELECT u.vip_level FROM users u WHERE u.user_id = b.user_id) AS curLevel,
+                COALESCE(MAX(up.n), 0) AS upAfter
+         FROM user_daily_bets b LEFT JOIN up ON up.user_id = b.user_id
          WHERE b.date >= ? AND b.date <= ?
            AND b.user_id NOT IN (SELECT user_id FROM users WHERE is_test = 1)
          GROUP BY b.user_id
          HAVING SUM(b.bet) > 0 OR SUM(b.valid_bet) > 0`
       )
-      .all(startDate, endDate, startDate, endDate)
-    return rows.map((r) => ({
-      userId: String(r.userId),
-      account: String(r.account ?? ''),
-      vipLevel: Number(r.vipLevel ?? 0),
-      bet: Number(Number(r.bet ?? 0).toFixed(2)),
-      validBet: Number(Number(r.validBet ?? 0).toFixed(2)),
-      recharge: Number(Number(r.recharge ?? 0).toFixed(2)),
-      vipReward: Number(Number(r.vipReward ?? 0).toFixed(2)),
-      days: Number(r.days ?? 0),
-      /** 会员表里现在的 VIP 等级（没有这个会员时用这段时间最后一天的） */
-      curLevel: r.curLevel === null || r.curLevel === undefined ? Number(r.vipLevel ?? 0) : Number(r.curLevel),
-    }))
+      .all(endDate, startDate, endDate, startDate, endDate)
+    return rows.map((r) => {
+      /** 会员表里现在的 VIP 等级（没有这个会员时用最近一次拉到的） */
+      const curLevel = Math.max(Number(r.curLevel ?? 0), Number(r.latestLevel ?? 0))
+      const upAfter = Number(r.upAfter ?? 0)
+      return {
+        userId: String(r.userId),
+        account: String(r.account ?? ''),
+        /** endDate 结束时的等级 */
+        vipLevel: Math.max(0, curLevel - upAfter),
+        /** 每日投注里记的等级（拉数据那一刻的，对照用） */
+        snapLevel: Number(r.snapLevel ?? 0),
+        /** endDate 之后升了几级 */
+        upAfter,
+        bet: Number(Number(r.bet ?? 0).toFixed(2)),
+        validBet: Number(Number(r.validBet ?? 0).toFixed(2)),
+        recharge: Number(Number(r.recharge ?? 0).toFixed(2)),
+        vipReward: Number(Number(r.vipReward ?? 0).toFixed(2)),
+        days: Number(r.days ?? 0),
+        curLevel,
+      }
+    })
   }
 }
