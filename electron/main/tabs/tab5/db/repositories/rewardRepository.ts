@@ -283,6 +283,23 @@ export class RewardRepository {
     }
   }
 
+  /** 日期段内发的某种 VIP 俸禄（VIP每周 / VIP每月），每个会员的金额（排除测试会员） */
+  public salaryPaidAfter(nameLike: string, startDate: string, endDate: string) {
+    const rows: any[] = this.db
+      .prepare(
+        `SELECT user_id AS u, SUM(prize_amount) AS amt, MIN(event_date) AS d FROM rewards
+         WHERE task_type = 2 AND task_name LIKE ? AND prize_amount > 0 AND event_date >= ? AND event_date <= ? AND user_id <> ''
+           AND user_id NOT IN (SELECT user_id FROM users WHERE is_test = 1)
+         GROUP BY user_id`
+      )
+      .all(`%${nameLike}%`, startDate, endDate)
+    return {
+      startDate,
+      endDate,
+      byUser: Object.fromEntries(rows.map((r) => [String(r.u), Number(Number(r.amt ?? 0).toFixed(2))])) as Record<string, number>,
+    }
+  }
+
   /** 某个大类 / 小类在创建日期段内的条数、会员数、金额（排除测试会员） */
   public sumByTypeAndDate(taskType: number, taskSonType: number, startDate: string, endDate: string) {
     const row: any = this.db

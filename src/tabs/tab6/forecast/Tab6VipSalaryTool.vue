@@ -53,6 +53,8 @@ interface ForecastData {
   syncText: string
   maxDays: number
   daily: { date: string; recharge: number }[]
+  /** 这段时间结束后几天里实际发的俸禄（优惠明细），按会员 */
+  actualSalary?: { startDate: string; endDate: string; byUser: Record<string, number> }
 }
 
 // ===== 测算周期：默认上一个完整的周 / 月 =====
@@ -77,7 +79,7 @@ async function load(sync = false) {
   error.value = ''
   const [startDate, endDate] = period.value
   try {
-    const res: any = await window.browserAPI.tab6.queryAnalytics({ menu: 'forecast', startDate, endDate, filters: { sync } })
+    const res: any = await window.browserAPI.tab6.queryAnalytics({ menu: 'forecast', startDate, endDate, filters: { sync, salaryActual: isWeek.value ? 'week' : 'month' } })
     // 查询期间换了周期，结果作废
     if (startDate !== period.value[0]) return
     if (!res?.ok) {
@@ -417,6 +419,102 @@ const listRows = computed(() => {
 const ROW_H = 32
 const { containerRef, onScroll, visibleRows, padTop, padBottom } = useVirtualRows(listRows, ROW_H)
 
+// ===== 测算 vs 实际：用后台规则（不是上面改过的规则）算，和结束后实际发的俸禄逐人比，看等级 / 打码 / 口径哪里对不上 =====
+type CmpKind = 'level' | 'bet' | 'simOnly' | 'actOnly'
+const CMP_LABEL: Record<CmpKind, string> = { level: '等级不同', bet: '打码不同', simOnly: '测算有、实际没发', actOnly: '实际发了、测算没有' }
+interface CmpRow {
+  userId: string
+  account: string
+  kind: CmpKind
+  level: number | null
+  upAfter: number
+  bet: number | null
+  validBet: number | null
+  sim: number
+  act: number
+  /** 实际金额正好是某一级的封顶 → 那一级 */
+  actLevel: number | null
+  /** 没封顶时按比例倒推的打码 */
+  impliedBet: number | null
+}
+const backendRules = computed(() => defaultRules(props.activityId))
+/** 封顶金额 → 等级（只要唯一的） */
+const capLevel = computed(() => {
+  const m = new Map<number, number>()
+  const dup = new Set<number>()
+  backendRules.value.forEach((r, i) => {
+    if (r.cap <= 0) return
+    if (m.has(r.cap)) dup.add(r.cap)
+    else m.set(r.cap, i)
+  })
+  for (const c of dup) m.delete(c)
+  return m
+})
+const compare = computed(() => {
+  const actual = data.value?.actualSalary
+  if (!data.value || !actual) return null
+  const by = actual.byUser
+  const list = backendRules.value
+  const near = (a: number, b: number) => Math.abs(a - b) <= Math.max(1, b * 0.001)
+  let actTotal = 0
+  for (const v of Object.values(by)) actTotal += v
+  // 两种口径各算一遍，看哪个和实际对得上的人多
+  const field = { bet: { total: 0, users: 0, match: 0 }, validBet: { total: 0, users: 0, match: 0 } }
+  const rows: CmpRow[] = []
+  const sum: Record<CmpKind, { users: number; diff: number }> = { level: { users: 0, diff: 0 }, bet: { users: 0, diff: 0 }, simOnly: { users: 0, diff: 0 }, actOnly: { users: 0, diff: 0 } }
+  let matched = 0
+  const seen = new Set<string>()
+  for (const u of users.value) {
+    seen.add(u.userId)
+    const a = by[u.userId] ?? 0
+    for (const f of ['bet', 'validBet'] as const) {
+      const v = salaryOf(list[u.vipLevel], u[f]).amount
+      field[f].total += v
+      if (v > 0) field[f].users++
+      if (v > 0 && a > 0 && near(v, a)) field[f].match++
+    }
+    const sim = salaryOf(list[u.vipLevel], betOf(u)).amount
+    if ((sim === 0 && a === 0) || (sim > 0 && a > 0 && near(sim, a))) {
+      if (a > 0) matched++
+      continue
+    }
+    const actLevel = a > 0 ? (capLevel.value.get(a) ?? null) : null
+    const pct = list[u.vipLevel]?.pct ?? 0
+    const kind: CmpKind = a === 0 ? 'simOnly' : sim === 0 ? 'actOnly' : actLevel !== null && actLevel !== u.vipLevel ? 'level' : 'bet'
+    sum[kind].users++
+    sum[kind].diff += sim - a
+    rows.push({
+      userId: u.userId,
+      account: u.account,
+      kind,
+      level: u.vipLevel,
+      upAfter: u.upAfter ?? 0,
+      bet: u.bet,
+      validBet: u.validBet,
+      sim,
+      act: a,
+      actLevel,
+      impliedBet: a > 0 && actLevel === null && pct > 0 ? a / pct : null,
+    })
+  }
+  // 实际发了、但这段时间没有打码记录的会员
+  for (const [id, a] of Object.entries(by)) {
+    if (seen.has(id)) continue
+    sum.actOnly.users++
+    sum.actOnly.diff -= a
+    rows.push({ userId: id, account: '', kind: 'actOnly', level: null, upAfter: 0, bet: null, validBet: null, sim: 0, act: a, actLevel: capLevel.value.get(a) ?? null, impliedBet: null })
+  }
+  const better: 'bet' | 'validBet' = field.validBet.match > field.bet.match ? 'validBet' : 'bet'
+  return { actual, actTotal, actUsers: Object.keys(by).length, field, better, rows, sum, matched }
+})
+/** 上面的规则和后台规则不一样 */
+const rulesChanged = computed(() => JSON.stringify(rules.value) !== JSON.stringify(backendRules.value))
+const cmpKind = ref<CmpKind>('level')
+const cmpRows = computed(() => (compare.value?.rows ?? []).filter((r) => r.kind === cmpKind.value).sort((a, b) => Math.abs(b.sim - b.act) - Math.abs(a.sim - a.act)))
+const CMP_ROW_H = 32
+const cmpVirtual = useVirtualRows(cmpRows, CMP_ROW_H)
+const cmpRef = cmpVirtual.containerRef
+
 const money = (v: number) => formatNumberWithCommas(Number(v.toFixed(2)))
 const pctText = (v: number | null) => (v === null ? '-' : `${(v * 100).toFixed(2)}%`)
 </script>
@@ -503,6 +601,79 @@ const pctText = (v: number | null) => (v === null ? '-' : `${(v * 100).toFixed(2
           <small>含升级 / 周 / 月俸禄，仅参考</small>
         </div>
       </div>
+    </div>
+
+    <div v-if="compare" class="panel-card">
+      <div class="panel-header">
+        <span>🔍 测算 vs 实际（按后台规则算，和 {{ compare.actual.startDate }} ~ {{ compare.actual.endDate }} 实际发的{{ unitLabel }}俸禄比）</span>
+      </div>
+      <div v-if="compare.actUsers === 0" class="fc-note">这几天还没有实际发的{{ unitLabel }}俸禄（还没到发放日，或优惠明细没同步）</div>
+      <template v-else>
+        <div class="fc-kpis">
+          <div class="fc-kpi">
+            <span>实际发放</span><b class="mono">{{ money(compare.actTotal) }}</b>
+            <small>{{ formatNumberWithCommas(compare.actUsers) }} 人（优惠明细 VIP每{{ unitLabel }}）</small>
+          </div>
+          <div v-for="f in (['bet', 'validBet'] as const)" :key="f" class="fc-kpi" :class="{ accent: compare.better === f }">
+            <span>后台规则 · {{ f === 'bet' ? '打码量 (bet)' : '有效投注' }}{{ act.betField === f ? '（现在用的）' : '' }}</span>
+            <b class="mono">{{ money(compare.field[f].total) }}</b>
+            <small>
+              {{ formatNumberWithCommas(compare.field[f].users) }} 人，金额对上 {{ formatNumberWithCommas(compare.field[f].match) }} 人，差
+              {{ compare.field[f].total - compare.actTotal > 0 ? '+' : '' }}{{ money(compare.field[f].total - compare.actTotal) }}
+            </small>
+          </div>
+        </div>
+        <div v-if="compare.better !== act.betField" class="fc-warn">
+          用「{{ compare.better === 'bet' ? '打码量 (bet)' : '有效投注' }}」算对上的人更多，后台应该是按这个口径发的
+          <button class="btn-mini btn-primary" @click="act.betField = compare.better">切换口径</button>
+        </div>
+        <div v-if="rulesChanged" class="fc-note">上面的规则已经改过，和后台不一样，所以这里单独按后台规则算来对数；测算派发（上面的卡片）用的是改过的规则</div>
+        <div class="fc-bar">
+          <div class="fc-seg">
+            <button v-for="k in (Object.keys(CMP_LABEL) as CmpKind[])" :key="k" :class="{ active: cmpKind === k }" @click="cmpKind = k">
+              {{ CMP_LABEL[k] }} {{ formatNumberWithCommas(compare.sum[k].users) }} 人 · {{ compare.sum[k].diff > 0 ? '+' : '' }}{{ money(compare.sum[k].diff) }}
+            </button>
+          </div>
+          <span class="fc-hint">金额对上 {{ formatNumberWithCommas(compare.matched) }} 人（现在的口径）</span>
+        </div>
+        <div ref="cmpRef" class="table-wrap fc-list" @scroll="cmpVirtual.onScroll">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>会员ID</th>
+                <th>账号</th>
+                <th class="text-right">测算等级</th>
+                <th class="text-right" title="实际金额正好是某一级的封顶 → 实际是那一级">实际封顶等级</th>
+                <th class="text-right">打码量</th>
+                <th class="text-right">有效投注</th>
+                <th class="text-right" title="实际没封顶时：实际金额 ÷ 比例，后台用的打码">倒推打码</th>
+                <th class="text-right">测算</th>
+                <th class="text-right">实际</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-if="cmpRows.length === 0">
+                <td colspan="9" class="empty-cell">没有</td>
+              </tr>
+              <template v-else>
+                <tr v-if="cmpVirtual.padTop.value > 0" :style="{ height: `${cmpVirtual.padTop.value}px` }"><td colspan="9"></td></tr>
+                <tr v-for="{ row: r } in cmpVirtual.visibleRows.value" :key="r.userId" :style="{ height: `${CMP_ROW_H}px` }">
+                  <td class="mono">{{ r.userId }}</td>
+                  <td>{{ r.account }}</td>
+                  <td class="text-right mono">{{ r.level === null ? '-' : `VIP${r.level}` }}<small v-if="r.upAfter" class="fc-hint">（现 {{ r.level! + r.upAfter }}）</small></td>
+                  <td class="text-right mono">{{ r.actLevel === null ? '-' : `VIP${r.actLevel}` }}</td>
+                  <td class="text-right mono">{{ r.bet === null ? '-' : money(r.bet) }}</td>
+                  <td class="text-right mono">{{ r.validBet === null ? '-' : money(r.validBet) }}</td>
+                  <td class="text-right mono">{{ r.impliedBet === null ? '-' : money(r.impliedBet) }}</td>
+                  <td class="text-right mono">{{ money(r.sim) }}</td>
+                  <td class="text-right mono font-bold">{{ money(r.act) }}</td>
+                </tr>
+                <tr v-if="cmpVirtual.padBottom.value > 0" :style="{ height: `${cmpVirtual.padBottom.value}px` }"><td colspan="9"></td></tr>
+              </template>
+            </tbody>
+          </table>
+        </div>
+      </template>
     </div>
 
     <div class="panel-card">

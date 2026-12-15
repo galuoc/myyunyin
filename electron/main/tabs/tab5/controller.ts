@@ -1008,7 +1008,8 @@ export class Tab5Controller {
     rechargeOnly = false,
     checkin?: { minRecharge?: number; minBet?: number; betField?: string } | null,
     patron = false,
-    vipUpgrade?: { betField?: string } | boolean | null
+    vipUpgrade?: { betField?: string } | boolean | null,
+    salaryActual?: 'week' | 'month' | null
   ) {
     const daily = this.db.dailyOp.getRange(startDate, endDate).map((r) => ({ date: r.reportDate, recharge: r.totalDeposit }))
     // 只要每天的总充值（算平均日充值用）
@@ -1066,6 +1067,16 @@ export class Tab5Controller {
               0,
               0.01,
               typeof vipUpgrade === 'object' && vipUpgrade.betField === 'validBet' ? 'validBet' : 'bet'
+            ),
+          }
+        : {}),
+      // 周 / 月俸禄：这段时间结束后几天里实际发的俸禄（优惠明细 VIP每周 / VIP每月），和测算逐人比
+      ...(salaryActual
+        ? {
+            actualSalary: this.db.rewards.salaryPaidAfter(
+              salaryActual === 'week' ? 'VIP每周' : 'VIP每月',
+              addDaysToDate(endDate, 1),
+              addDaysToDate(endDate, 3)
             ),
           }
         : {}),
@@ -4950,7 +4961,7 @@ export class Tab5Controller {
         break
       // 活动预测：会员打码量（VIP 周 / 月俸禄）、每天总充值
       case 'forecast':
-        data = this.getForecastData(startDate, endDate, !!input.filters?.sync, !!input.filters?.rechargeOnly, input.filters?.checkin, !!input.filters?.patron, input.filters?.vipUpgrade)
+        data = this.getForecastData(startDate, endDate, !!input.filters?.sync, !!input.filters?.rechargeOnly, input.filters?.checkin, !!input.filters?.patron, input.filters?.vipUpgrade, input.filters?.salaryActual === 'week' || input.filters?.salaryActual === 'month' ? input.filters.salaryActual : null)
         break
     }
 
