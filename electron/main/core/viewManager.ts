@@ -1567,6 +1567,12 @@ export class ViewManager {
     ipcMain.handle('tab5:import-rewards-excel', () =>
       this.tab5Controller?.importRewardsExcelDialog() ?? null
     )
+    ipcMain.handle('tab5:list-op-adjustments', () => this.tab5Controller?.listOpAdjustments() ?? [])
+    ipcMain.handle(
+      'tab5:set-op-adjustment',
+      (_, input: { reportDate: string; memberWin: number; effectiveBet: number; note?: string }) =>
+        this.tab5Controller?.setOpAdjustment(input) ?? null
+    )
     ipcMain.handle(
       'tab5:check-missing',
       (_, input: { source: any; autoRepair?: boolean; startDate?: string; endDate?: string }) =>

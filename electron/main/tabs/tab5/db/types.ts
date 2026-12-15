@@ -164,6 +164,26 @@ export interface Tab5DailyOpReportRecord {
   rechargeGift: number
   firstRechargeAndRegisterCount: number
   rawUpdateTime: string
+  /** 这天有人工调整（daily_op_adjustments）时带上：游戏输赢 / 有效投注 / 杀率等已按它改过，这里留原值备查 */
+  adjustment?: Tab5DailyOpAdjustmentApplied
+}
+
+/** 日运营报表人工调整：剔除个别异常会员的输赢（如某会员一天赢了几亿），存单独的表，同步不会覆盖 */
+export interface Tab5DailyOpAdjustment {
+  reportDate: string
+  /** 要剔除的会员输赢：会员赢填正数，会员输填负数；平台游戏输赢 = 后台值 + 它 */
+  memberWin: number
+  /** 要剔除的有效投注（可为 0） */
+  effectiveBet: number
+  note: string
+  updatedAt: number
+}
+
+export interface Tab5DailyOpAdjustmentApplied extends Tab5DailyOpAdjustment {
+  rawGameProfitLoss: number
+  rawGameEffectiveBet: number
+  rawGameKillRate: string
+  rawGameCapital: number
 }
 
 const REWARD_TYPE_LABELS: Record<number, string> = {

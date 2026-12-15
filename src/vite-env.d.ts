@@ -39,6 +39,16 @@ import type {
   Tab5WarehouseState,
 } from './types/browser'
 
+/** 日运营报表人工调整：剔除个别异常会员的输赢 / 有效投注（Tab5 本地库，同步不会覆盖） */
+export interface Tab5OpAdjustment {
+  reportDate: string
+  /** 会员赢填正数，会员输填负数；平台游戏输赢 = 后台值 + 它 */
+  memberWin: number
+  effectiveBet: number
+  note: string
+  updatedAt: number
+}
+
 /** 召回赠送配送记录（存在 Tab6 数据来源库） */
 export interface RecallDistributionRecord {
   /** 配送来源：召回 / 按充值日期 / 导入表格（旧记录没有 = 召回） */
@@ -346,6 +356,14 @@ export interface BrowserAPI {
       elapsedMs: number
       error?: string
     }>
+    /** 日运营报表人工调整（剔除异常会员输赢），存单独的表，同步不会覆盖 */
+    listOpAdjustments: () => Promise<Tab5OpAdjustment[]>
+    setOpAdjustment: (input: {
+      reportDate: string
+      memberWin: number
+      effectiveBet: number
+      note?: string
+    }) => Promise<{ ok: boolean; error?: string; list: Tab5OpAdjustment[] } | null>
     checkMissing: (
       source: Tab5SyncSource,
       autoRepair?: boolean,

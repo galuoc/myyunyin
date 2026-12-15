@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
-import type { Tab5DailyOpReportRecord } from '../types'
+import type { Tab5DailyOpAdjustment, Tab5DailyOpReportRecord } from '../types'
 import { withTransaction } from '../transaction'
 
 /**
@@ -146,7 +146,80 @@ export class DailyOpReportRepository {
          ORDER BY report_date DESC`
       )
       .all(startDate, endDate)
+    const adjustments = new Map(this.listAdjustments(startDate, endDate).map((a) => [a.reportDate, a]))
+    return rows.map((r) => this.applyAdjustment(this.toRecord(r), adjustments.get(String(r.report_date))))
+  }
+
+  // ===== 人工调整（daily_op_adjustments）：同步只写 daily_op_reports，调整单独存，读的时候再套上 =====
+
+  public listAdjustments(startDate = '', endDate = '9999-12-31'): Tab5DailyOpAdjustment[] {
+    const rows: any[] = this.db
+      .prepare(
+        `SELECT * FROM daily_op_adjustments WHERE report_date >= ? AND report_date <= ? ORDER BY report_date DESC`
+      )
+      .all(startDate, endDate)
     return rows.map((r) => ({
+      reportDate: String(r.report_date),
+      memberWin: Number(r.member_win ?? 0),
+      effectiveBet: Number(r.effective_bet ?? 0),
+      note: String(r.note || ''),
+      updatedAt: Number(r.updated_at ?? 0),
+    }))
+  }
+
+  /** 金额都是 0 就等于删掉 */
+  public setAdjustment(input: { reportDate: string; memberWin: number; effectiveBet: number; note?: string }): void {
+    const date = String(input.reportDate || '').trim()
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error(`日期格式不对：${date}`)
+    const memberWin = Number(input.memberWin) || 0
+    const effectiveBet = Number(input.effectiveBet) || 0
+    if (memberWin === 0 && effectiveBet === 0) {
+      this.deleteAdjustment(date)
+      return
+    }
+    this.db
+      .prepare(
+        `INSERT INTO daily_op_adjustments (report_date, member_win, effective_bet, note, updated_at) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(report_date) DO UPDATE SET member_win = excluded.member_win, effective_bet = excluded.effective_bet,
+           note = excluded.note, updated_at = excluded.updated_at`
+      )
+      .run(date, memberWin, effectiveBet, String(input.note ?? '').trim(), Date.now())
+  }
+
+  public deleteAdjustment(reportDate: string): void {
+    this.db.prepare(`DELETE FROM daily_op_adjustments WHERE report_date = ?`).run(reportDate)
+  }
+
+  /**
+   * 套用调整：游戏输赢 = 后台值 + 剔除的会员输赢（会员赢 4 亿 → 平台输赢 +4 亿）；游戏资金跟着反向改；
+   * 有效投注减掉剔除的投注；杀率 = 输赢 / 有效投注 重算；投注充值比按投注同比例缩
+   */
+  private applyAdjustment(rec: Tab5DailyOpReportRecord, adj?: Tab5DailyOpAdjustment): Tab5DailyOpReportRecord {
+    if (!adj) return rec
+    const profit = Number((rec.gameProfitLoss + adj.memberWin).toFixed(2))
+    const bet = Number((rec.gameEffectiveBet - adj.effectiveBet).toFixed(2))
+    return {
+      ...rec,
+      gameProfitLoss: profit,
+      gameCapital: Number((rec.gameCapital - adj.memberWin).toFixed(2)),
+      gameEffectiveBet: bet,
+      gameKillRate: bet > 0 ? `${((profit / bet) * 100).toFixed(2)}%` : rec.gameKillRate,
+      betToDepositRatio:
+        adj.effectiveBet && rec.gameEffectiveBet > 0
+          ? Number(((rec.betToDepositRatio * bet) / rec.gameEffectiveBet).toFixed(2))
+          : rec.betToDepositRatio,
+      adjustment: {
+        ...adj,
+        rawGameProfitLoss: rec.gameProfitLoss,
+        rawGameEffectiveBet: rec.gameEffectiveBet,
+        rawGameKillRate: rec.gameKillRate,
+        rawGameCapital: rec.gameCapital,
+      },
+    }
+  }
+
+  private toRecord(r: any): Tab5DailyOpReportRecord {
+    return {
       reportDate: String(r.report_date),
       currencyDesc: String(r.currency_desc || '印尼盾'),
       accountBalance: Number(r.account_balance ?? 0),
@@ -186,6 +259,6 @@ export class DailyOpReportRepository {
       rechargeGift: Number(r.recharge_gift ?? 0),
       firstRechargeAndRegisterCount: Number(r.first_recharge_and_register_count ?? 0),
       rawUpdateTime: String(r.raw_update_time || ''),
-    }))
+    }
   }
 }

@@ -152,6 +152,8 @@ export class ReportAnalytics {
           rechargeGift: op?.rechargeGift ?? 0,
           firstRechargeAndRegisterUserCount: op?.firstRechargeAndRegisterCount ?? 0,
           rawUpdateTime: op?.rawUpdateTime || '',
+          /** 人工调整（剔除异常会员输赢）：上面的游戏输赢 / 有效投注 / 杀率已经是调整后的 */
+          opAdjustment: op?.adjustment ?? null,
         }
       })
 
