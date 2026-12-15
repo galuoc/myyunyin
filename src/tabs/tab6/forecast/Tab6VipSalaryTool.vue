@@ -5,6 +5,7 @@ import { useVirtualRows } from '../../../composables/useVirtualRows'
 import {
   ACTIVITY_DEFS,
   activityDailyBudget,
+  budgetFromAvg,
   addDays,
   daysBetween,
   defaultRules,
@@ -23,7 +24,7 @@ import {
  * 规则可以直接改着试，也可以按「目标总额」或「某一级的比例 / 封顶」让程序建议整套规则
  */
 
-const props = defineProps<{ siteId: string; activityId: VipActivityId }>()
+const props = defineProps<{ siteId: string; activityId: VipActivityId ; /** 固定周期测算（不显示界面，结果写到 stdResult，预测统计 / 导出用） */ std?: boolean }>()
 
 const cfg = useForecastConfig(props.siteId)
 const act = computed(() => cfg.value.activities[props.activityId])
@@ -144,7 +145,12 @@ const totalCapped = computed(() => levelStats.value.reduce((s, x) => s + x.cappe
 const periodRecharge = computed(() => (data.value?.daily ?? []).reduce((s, d) => s + Number(d.recharge || 0), 0))
 const rechargeDays = computed(() => (data.value?.daily ?? []).length)
 /** 本期预算 = 这个活动每天的预算 × 周期天数 */
-const dailyBudget = computed(() => activityDailyBudget(cfg.value, props.activityId))
+/** 这段时间的平均日充值（日运营报表）；没有日报表时用上面填的平均日总充值 */
+const periodAvgRecharge = computed(() => (rechargeDays.value > 0 && periodRecharge.value > 0 ? periodRecharge.value / rechargeDays.value : null))
+/** 每天预算：周 / 月俸禄按这段时间（上周 / 上月）的平均日充值算 */
+const dailyBudget = computed(() =>
+  periodAvgRecharge.value !== null ? budgetFromAvg(cfg.value, props.activityId, periodAvgRecharge.value) : activityDailyBudget(cfg.value, props.activityId)
+)
 const periodBudget = computed(() => dailyBudget.value * periodDays.value)
 const budgetUse = computed(() => (periodBudget.value > 0 ? totalPayout.value / periodBudget.value : null))
 /** 会员实际领到的 VIP 奖励（后台会员综合报表的 vipRewardAmount，含升级 / 周 / 月俸禄，仅参考） */
@@ -155,14 +161,16 @@ watch(
   [totalPayout, totalEligible, () => data.value],
   () => {
     if (!data.value) return
-    act.value.lastResult = {
+    act.value[props.std ? 'stdResult' : 'lastResult'] = {
       startDate: period.value[0],
       endDate: period.value[1],
       days: periodDays.value,
       payout: Number(totalPayout.value.toFixed(2)),
       users: totalEligible.value,
       recharge: periodRecharge.value,
+      rechargeDays: rechargeDays.value,
       computedAt: Date.now(),
+      breakdown: levelStats.value.map((s, lv) => ({ label: `VIP${lv}`, count: s.eligible, payout: Number(s.payout.toFixed(2)) })),
     }
   }
 )
@@ -176,6 +184,81 @@ function addLevel() {
   const last = rules.value[rules.value.length - 1]
   act.value.rules.push(last ? { ...last } : { threshold: 0, pct: 0, fixed: 0, cap: 0 })
 }
+// ===== 封顶按比例生成：封顶 ÷ 打码门槛从起始比例均匀降到结束比例，取 3 位有效数字的整数 =====
+const showCapGen = ref(false)
+const capFrom = ref(16.6)
+const capTo = ref(11)
+const capStartLv = ref<number | null>(null)
+const capEndLv = ref<number | null>(null)
+/** 3 位有效数字的整数：1,660 / 4,910 / 12,700 / 1,110,000 */
+function niceInt(v: number): number {
+  if (!(v > 0)) return 0
+  const unit = Math.pow(10, Math.max(0, Math.floor(Math.log10(v)) - 2))
+  return Math.round(v / unit) * unit
+}
+const capGenRange = computed(() => {
+  const paid = rules.value.map((r, i) => ({ r, i })).filter((x) => x.i > 0 && x.r.threshold > 0 && (x.r.pct > 0 || x.r.fixed > 0))
+  const a = capStartLv.value ?? paid[0]?.i ?? 1
+  const b = capEndLv.value ?? paid[paid.length - 1]?.i ?? rules.value.length - 1
+  return [Math.min(a, b), Math.max(a, b)] as const
+})
+/** smooth：每级均匀递减；group：每 4 级一组、组内同一个比例（门槛 1/3/5/8 倍时封顶也是同样的规律） */
+const capMode = ref<'smooth' | 'group'>('group')
+const GROUP_SIZE = 4
+/** 分组：从起始等级开始每 4 级一组 */
+const capGroups = computed(() => {
+  const [a, b] = capGenRange.value
+  const out: [number, number][] = []
+  for (let s = a; s <= b; s += GROUP_SIZE) out.push([s, Math.min(b, s + GROUP_SIZE - 1)])
+  return out
+})
+/** 每组的比例（%）：默认从起始比例均匀降到结束比例，取 1 位小数，可以逐组改 */
+const groupRatios = ref<number[]>([])
+function resetGroupRatios() {
+  const n = capGroups.value.length
+  groupRatios.value = Array.from({ length: n }, (_, g) =>
+    Number((n > 1 ? capFrom.value + ((capTo.value - capFrom.value) * g) / (n - 1) : capFrom.value).toFixed(1))
+  )
+}
+watch([() => capGroups.value.length, capFrom, capTo], resetGroupRatios, { immediate: true })
+/** 生成后的封顶（只改范围内、打码门槛 > 0 的等级） */
+const capPreview = computed(() => {
+  const [a, b] = capGenRange.value
+  return rules.value.map((r, i) => {
+    if (i < a || i > b || !(r.threshold > 0)) return null
+    let ratio: number
+    if (capMode.value === 'group') ratio = Number(groupRatios.value[Math.floor((i - a) / GROUP_SIZE)]) || 0
+    else ratio = b > a ? capFrom.value + ((capTo.value - capFrom.value) * (i - a)) / (b - a) : capFrom.value
+    // 分组时门槛 × 组内比例本身就是整齐的数，只取整，不再按有效数字截，免得组内规律被打乱
+    return capMode.value === 'group' ? Math.round((r.threshold * ratio) / 100) : niceInt((r.threshold * ratio) / 100)
+  })
+})
+function applyCapGen() {
+  const [a, b] = capGenRange.value
+  const how =
+    capMode.value === 'group'
+      ? capGroups.value.map(([x, y], g) => `VIP${x}-${y} ${groupRatios.value[g]}%`).join('，')
+      : `${capFrom.value}% → ${capTo.value}%（每级均匀递减）`
+  if (!confirm(`把 VIP${a} ~ VIP${b} 的封顶改成 打码门槛 × 比例：${how}？`)) return
+  capPreview.value.forEach((c, i) => {
+    if (c !== null) act.value.rules[i].cap = c
+  })
+  showCapGen.value = false
+}
+
+// ===== 月俸禄：封顶 = 周俸禄同等级封顶 × 倍数 =====
+const fromWeeklyK = ref(2.5)
+const weeklyRules = computed(() => cfg.value.activities.vipWeekly.rules)
+function capFromWeekly() {
+  const k = Number(fromWeeklyK.value) || 0
+  if (k <= 0) return
+  const n = weeklyRules.value.filter((r, i) => i < rules.value.length && r.cap > 0).length
+  if (!confirm(`把月俸禄 ${n} 个等级的封顶改成 周俸禄同等级封顶 × ${k}？（周俸禄封顶是 0 的等级不动）`)) return
+  weeklyRules.value.forEach((w, i) => {
+    if (act.value.rules[i] && w.cap > 0) act.value.rules[i].cap = Math.round(w.cap * k)
+  })
+}
+
 function removeLevel() {
   if (rules.value.length > 1) act.value.rules.pop()
 }
@@ -324,7 +407,8 @@ const pctText = (v: number | null) => (v === null ? '-' : `${(v * 100).toFixed(2
 </script>
 
 <template>
-  <div class="fc-wrap">
+  <div v-if="std" class="fc-std"></div>
+  <div v-else class="fc-wrap">
     <div class="panel-card">
       <div class="panel-header">
         <span>{{ def.icon }} {{ def.label }} · 按历史打码测算</span>
@@ -359,9 +443,11 @@ const pctText = (v: number | null) => (v === null ? '-' : `${(v * 100).toFixed(2
         <input v-model.lazy.number="act.sharePct" type="number" min="0" step="0.5" class="fc-input fc-num" />
         <span class="fc-hint">%</span>
         <span class="fc-hint">
-          → 每天预算 <b class="mono">{{ money(dailyBudget) }}</b>，本期 {{ periodDays }} 天预算
+          → 按这段时间平均日充值
+          <b class="mono">{{ periodAvgRecharge !== null ? money(periodAvgRecharge) : '（没有日报表，用上面填的）' }}</b>
+          × {{ cfg.bonusPct }}% × {{ act.sharePct }}% = 每天预算 <b class="mono">{{ money(dailyBudget) }}</b>，本期 {{ periodDays }} 天预算
           <b class="mono highlight-blue">{{ money(periodBudget) }}</b>
-          <template v-if="!cfg.avgDailyRecharge">（还没填平均日总充值，在上面填）</template>
+          <template v-if="periodAvgRecharge === null && !cfg.avgDailyRecharge">（还没填平均日总充值，在上面填）</template>
         </span>
       </div>
     </div>
@@ -407,8 +493,44 @@ const pctText = (v: number | null) => (v === null ? '-' : `${(v * 100).toFixed(2
         <div class="header-tools">
           <button class="btn-mini" @click="addLevel">＋ 加一级</button>
           <button class="btn-mini" :disabled="rules.length <= 1" @click="removeLevel">删最后一级</button>
+          <template v-if="activityId === 'vipMonthly'">
+            <span class="fc-hint">周俸禄封顶 ×</span>
+            <input v-model.lazy.number="fromWeeklyK" type="number" min="0" step="0.1" class="fc-input fc-num" style="width: 60px" />
+            <button class="btn-mini" title="每个等级的封顶 = 周俸禄同一等级的封顶 × 倍数（周俸禄封顶是 0 的等级不动）" @click="capFromWeekly">按周俸禄算封顶</button>
+          </template>
+          <button class="btn-mini" @click="showCapGen = !showCapGen">📈 封顶按比例生成</button>
           <button class="btn-mini" @click="resetRules">恢复后台规则</button>
         </div>
+      </div>
+      <div v-if="showCapGen" class="fc-bar">
+        <div class="fc-seg">
+          <button :class="{ active: capMode === 'group' }" @click="capMode = 'group'">每 4 级一组</button>
+          <button :class="{ active: capMode === 'smooth' }" @click="capMode = 'smooth'">每级均匀递减</button>
+        </div>
+        <span class="fc-label">封顶 / 打码</span>
+        <span class="fc-hint">从</span>
+        <select v-model.number="capStartLv" class="fc-input">
+          <option :value="null">VIP{{ capGenRange[0] }}（最低有俸禄）</option>
+          <option v-for="(_, lv) in rules" :key="lv" :value="lv">VIP{{ lv }}</option>
+        </select>
+        <input v-model.lazy.number="capFrom" type="number" step="0.1" class="fc-input fc-num" />
+        <span class="fc-hint">% 均匀降到</span>
+        <select v-model.number="capEndLv" class="fc-input">
+          <option :value="null">VIP{{ capGenRange[1] }}（最高）</option>
+          <option v-for="(_, lv) in rules" :key="lv" :value="lv">VIP{{ lv }}</option>
+        </select>
+        <input v-model.lazy.number="capTo" type="number" step="0.1" class="fc-input fc-num" />
+        <span class="fc-hint">%（比例、门槛不动；新封顶在下面表格「封顶」下面预览）</span>
+        <button class="btn-mini btn-primary fc-right" @click="applyCapGen">套用</button>
+      </div>
+      <div v-if="showCapGen && capMode === 'group'" class="fc-bar">
+        <span class="fc-label">每组比例</span>
+        <template v-for="(g, i) in capGroups" :key="i">
+          <span class="fc-hint">VIP{{ g[0] }}{{ g[1] > g[0] ? `-${g[1]}` : '' }}</span>
+          <input v-model.lazy.number="groupRatios[i]" type="number" step="0.1" class="fc-input fc-num" />
+          <span class="fc-hint">%</span>
+        </template>
+        <button class="btn-mini" @click="resetGroupRatios">按起止比例重排</button>
       </div>
       <div class="table-wrap fc-rules">
         <table class="data-table">
@@ -437,7 +559,12 @@ const pctText = (v: number | null) => (v === null ? '-' : `${(v * 100).toFixed(2
                   <input v-model.lazy.number="act.rules[lv].pct" type="number" min="0" step="0.0001" class="fc-cell-input" />
                 </td>
                 <td><input v-model.lazy.number="act.rules[lv].fixed" type="number" min="0" class="fc-cell-input" /></td>
-                <td><input v-model.lazy.number="act.rules[lv].cap" type="number" min="0" class="fc-cell-input" /></td>
+                <td>
+                  <input v-model.lazy.number="act.rules[lv].cap" type="number" min="0" class="fc-cell-input" />
+                  <div v-if="showCapGen && capPreview[lv] !== null" class="fc-hint mono text-right">
+                    → {{ formatNumberWithCommas(capPreview[lv]!) }}（{{ pctText(capPreview[lv]! / rules[lv].threshold) }}）
+                  </div>
+                </td>
                 <td class="text-right mono">{{ rules[lv].threshold > 0 && rules[lv].cap > 0 ? pctText(rules[lv].cap / rules[lv].threshold) : '-' }}</td>
               </template>
               <td v-else colspan="5" class="text-muted">没有规则（会员等级比规则多，点「加一级」）</td>

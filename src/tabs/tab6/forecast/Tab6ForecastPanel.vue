@@ -6,7 +6,8 @@ import Tab6CheckinTool from './Tab6CheckinTool.vue'
 import { exportForecastExcel } from './forecastExport'
 import Tab6PatronTool from './Tab6PatronTool.vue'
 import Tab6VipUpgradeTool from './Tab6VipUpgradeTool.vue'
-import { ACTIVITY_DEFS, PERIOD_DAYS, activityDailyBudget, addDays, dailyBonusBudget, todayUtc7, useForecastConfig, type ActivityId } from './forecastStore'
+import Tab6VipOverview from './Tab6VipOverview.vue'
+import { ACTIVITY_DEFS, PERIOD_DAYS, activityDailyBudgetFor, addDays, dailyBonusBudget, todayUtc7, useForecastConfig, type ActivityId } from './forecastStore'
 
 /**
  * 活动预测：上面填平均日总充值和活动彩金占比（总预算），下面每个活动一个工具页（先做 VIP 周 / 月俸禄），
@@ -16,12 +17,12 @@ import { ACTIVITY_DEFS, PERIOD_DAYS, activityDailyBudget, addDays, dailyBonusBud
 const props = defineProps<{ siteId: string }>()
 const cfg = useForecastConfig(props.siteId)
 
-type SubTab = ActivityId | 'summary'
+type SubTab = ActivityId | 'summary' | 'vip'
 const tabKey = `tab6ForecastTab_${props.siteId}`
 const loadTab = (): SubTab => {
   try {
     const t = localStorage.getItem(tabKey)
-    if (t === 'summary' || ACTIVITY_DEFS.some((d) => d.id === t)) return t as SubTab
+    if (t === 'summary' || t === 'vip' || ACTIVITY_DEFS.some((d) => d.id === t)) return t as SubTab
   } catch {}
   return ACTIVITY_DEFS[0].id
 }
@@ -34,12 +35,15 @@ function switchTab(t: SubTab) {
 }
 /** 打开过的工具页保留（v-show），切回来不重新查 */
 const opened = ref(new Set<SubTab>([tab.value]))
-/** 看过预测统计：所有活动页都在后台打开算一遍，汇总才有每个活动的测算 */
-const allOpened = ref(tab.value === 'summary')
+const isOpened = (t: SubTab) => opened.value.has(t) || tab.value === t
+/**
+ * 看过 VIP 总览 / 预测统计：每个活动在后台按固定周期（周俸禄上周、月俸禄上月、其他昨天）另算一份（不显示界面），
+ * 结果存 stdResult，总览、汇总和导出都用它
+ */
+const stdOn = ref(tab.value === 'summary' || tab.value === 'vip')
 watch(tab, (t) => {
-  if (t === 'summary') allOpened.value = true
+  if (t === 'summary' || t === 'vip') stdOn.value = true
 })
-const isOpened = (t: SubTab) => allOpened.value || opened.value.has(t) || tab.value === t
 const markOpened = (t: SubTab) => {
   opened.value.add(t)
   switchTab(t)
@@ -77,8 +81,9 @@ const totalShare = computed(() => ACTIVITY_DEFS.reduce((s, d) => s + (Number(cfg
 const summaryRows = computed(() =>
   ACTIVITY_DEFS.map((d) => {
     const a = cfg.value.activities[d.id]
-    const daily = activityDailyBudget(cfg.value, d.id)
-    const r = a.lastResult
+    const r = a.stdResult
+    // 周 / 月俸禄按上周 / 上月的平均日充值，其他按上面填的
+    const daily = activityDailyBudgetFor(cfg.value, d.id, r)
     const resultDaily = r && r.days > 0 ? r.payout / r.days : null
     return {
       ...d,
@@ -131,6 +136,7 @@ const fmtTime = (ts: number) => {
           <button v-for="d in ACTIVITY_DEFS" :key="d.id" :class="{ active: tab === d.id }" @click="markOpened(d.id)">
             {{ d.icon }} {{ d.label }} · {{ cfg.activities[d.id].sharePct }}%
           </button>
+          <button :class="{ active: tab === 'vip' }" @click="switchTab('vip')">👑 VIP</button>
           <button :class="{ active: tab === 'summary' }" @click="switchTab('summary')">📊 预测统计</button>
         </div>
         <span class="fc-hint">各活动已分配 {{ Number(totalShare.toFixed(2)) }}% 活动彩金<template v-if="totalShare > 100">，<b class="fc-bad">超过 100%</b></template></span>
@@ -145,6 +151,16 @@ const fmtTime = (ts: number) => {
         <Tab6VipSalaryTool v-else v-show="tab === d.id" :site-id="siteId" :activity-id="d.id" />
       </template>
     </template>
+
+    <!-- 固定周期测算（不显示） -->
+    <template v-if="stdOn">
+      <Tab6VipUpgradeTool std :site-id="siteId" />
+      <Tab6VipSalaryTool std :site-id="siteId" activity-id="vipWeekly" />
+      <Tab6VipSalaryTool std :site-id="siteId" activity-id="vipMonthly" />
+      <Tab6CheckinTool std :site-id="siteId" />
+      <Tab6PatronTool std :site-id="siteId" />
+    </template>
+    <Tab6VipOverview v-if="stdOn" v-show="tab === 'vip'" :site-id="siteId" />
 
     <div v-show="tab === 'summary'" class="panel-card">
       <div class="panel-header">
@@ -190,7 +206,7 @@ const fmtTime = (ts: number) => {
               <td class="text-right mono">{{ money(r.periodBudget) }}<span class="fc-hint">/{{ r.period === 'day' ? '天' : r.period === 'week' ? '周' : '月' }}</span></td>
               <td class="mono">
                 <template v-if="r.result">{{ r.result.startDate }} ~ {{ r.result.endDate }} <span class="fc-hint">（{{ fmtTime(r.result.computedAt) }} 算）</span></template>
-                <span v-else class="text-muted">还没测算，点右边去算</span>
+                <span v-else class="text-muted">计算中…（没有会员投注数据时去页面同步）</span>
               </td>
               <td class="text-right mono font-bold">{{ r.result ? money(r.result.payout) : '-' }}</td>
               <td class="text-right mono">{{ r.result ? formatNumberWithCommas(r.result.users) : '-' }}</td>
@@ -218,8 +234,8 @@ const fmtTime = (ts: number) => {
         </table>
       </div>
       <div class="fc-note">
-        每天预算 = 平均日总充值 × 活动彩金占比 × 这个活动的占比；每期预算按天、周 7 天、月 30 天算。
-        打开这一页时各活动会在后台按各自页面当前的周期（默认昨天）和规则算一遍，折合每天 = 派发 ÷ 周期天数。以后加的工具也会列在这里。
+        每天预算 = 平均日充值 × 活动彩金占比 × 这个活动的占比，周俸禄用上周的平均日充值、月俸禄用上月的（日运营报表），其他用上面填的平均日总充值；每期预算按天、周 7 天、月 30 天算。
+        测算按固定周期：周俸禄上周、月俸禄上月、其他昨天（打开这一页时在后台算，用的是各页面现在的规则），折合每天 = 派发 ÷ 周期天数。以后加的工具也会列在这里。
       </div>
     </div>
   </div>

@@ -1,4 +1,4 @@
-import { ref, watch, type Ref } from 'vue'
+import { effectScope, ref, watch, type Ref } from 'vue'
 
 /**
  * 活动预测的配置：平均日总充值、活动彩金占比、每个活动占活动彩金的比例和规则。
@@ -25,7 +25,11 @@ export interface ForecastResult {
   users: number
   /** 这段时间的总充值（日运营报表） */
   recharge: number
+  /** recharge 是几天日运营报表加起来的（算平均日充值用） */
+  rechargeDays?: number
   computedAt: number
+  /** 明细：每个等级 / 每一天（签到第几天）/ 每一档（养客首存二存三存） */
+  breakdown?: { label: string; count: number; payout: number }[]
 }
 
 export interface VipSalaryConfig {
@@ -35,6 +39,8 @@ export interface VipSalaryConfig {
   /** 下标 = VIP 等级 */
   rules: VipRule[]
   lastResult: ForecastResult | null
+  /** 固定周期的测算（导出 / 预测统计用：周俸禄上周、月俸禄上月、其他昨天） */
+  stdResult: ForecastResult | null
 }
 
 /** 签到某一天的规则：当天充值 ≥ 充值要求且打码 ≥ 打码要求才能签，奖励 = 固定金额（或当天充值 × 百分比）+ 额外奖励 */
@@ -61,6 +67,8 @@ export interface CheckinConfig {
   weeklyReset: boolean
   days: CheckinDay[]
   lastResult: ForecastResult | null
+  /** 固定周期的测算（导出 / 预测统计用：周俸禄上周、月俸禄上月、其他昨天） */
+  stdResult: ForecastResult | null
 }
 
 /** 养客某一笔存款（首存 / 二存 / 三存）的规则：赠送 = 存款 × 比例，不超过最高赠送 */
@@ -82,6 +90,8 @@ export interface PatronConfig {
   /** 进入率（%）：来源 ID 用过等本地查不到的条件，按这个比例折算 */
   entryRate: number
   lastResult: ForecastResult | null
+  /** 固定周期的测算（导出 / 预测统计用：周俸禄上周、月俸禄上月、其他昨天） */
+  stdResult: ForecastResult | null
 }
 
 export const PATRON_TIER_LABELS = ['首存', '二存', '三存']
@@ -104,6 +114,8 @@ export interface VipUpgradeConfig {
   /** 下标 = VIP 等级 */
   levels: VipUpgradeLevel[]
   lastResult: ForecastResult | null
+  /** 固定周期的测算（导出 / 预测统计用：周俸禄上周、月俸禄上月、其他昨天） */
+  stdResult: ForecastResult | null
 }
 
 const UPGRADE_NEED = [
@@ -179,6 +191,7 @@ const defaultActivity = (id: VipActivityId, sharePct: number): VipSalaryConfig =
   betField: 'bet',
   rules: defaultRules(id),
   lastResult: null,
+  stdResult: null,
 })
 
 const defaultConfig = (): ForecastConfig => ({
@@ -187,7 +200,7 @@ const defaultConfig = (): ForecastConfig => ({
   activities: {
     vipWeekly: defaultActivity('vipWeekly', 10),
     vipMonthly: defaultActivity('vipMonthly', 10),
-    checkin: { sharePct: 10, betField: 'bet', mode: 'streak', weeklyReset: true, days: defaultCheckinDays(), lastResult: null },
+    checkin: { sharePct: 10, betField: 'bet', mode: 'streak', weeklyReset: true, days: defaultCheckinDays(), lastResult: null, stdResult: null },
     patron: {
       sharePct: 10,
       sources: ['Facebook', 'Instagram'],
@@ -195,8 +208,9 @@ const defaultConfig = (): ForecastConfig => ({
       excludeWithdrawn: true,
       entryRate: 100,
       lastResult: null,
+      stdResult: null,
     },
-    vipUpgrade: { sharePct: 10, betField: 'bet', needMode: 'incremental', startProgress: 0, levels: defaultUpgradeLevels(), lastResult: null },
+    vipUpgrade: { sharePct: 10, betField: 'bet', needMode: 'incremental', startProgress: 0, levels: defaultUpgradeLevels(), lastResult: null, stdResult: null },
   },
 })
 
@@ -219,6 +233,7 @@ function loadConfig(siteId: string): ForecastConfig {
         c.rules = a.rules.map((x: any) => ({ threshold: num(x?.threshold, 0), pct: num(x?.pct, 0), fixed: num(x?.fixed, 0), cap: num(x?.cap, 0) }))
       }
       c.lastResult = a.lastResult && typeof a.lastResult === 'object' ? a.lastResult : null
+      c.stdResult = a.stdResult && typeof a.stdResult === 'object' ? a.stdResult : null
     }
     const ck = saved.activities?.checkin
     if (ck) {
@@ -237,6 +252,7 @@ function loadConfig(siteId: string): ForecastConfig {
         }))
       }
       c.lastResult = ck.lastResult && typeof ck.lastResult === 'object' ? ck.lastResult : null
+      c.stdResult = ck.stdResult && typeof ck.stdResult === 'object' ? ck.stdResult : null
     }
     const pt = saved.activities?.patron
     if (pt) {
@@ -253,6 +269,7 @@ function loadConfig(siteId: string): ForecastConfig {
       c.excludeWithdrawn = pt.excludeWithdrawn !== false
       c.entryRate = num(pt.entryRate, 100)
       c.lastResult = pt.lastResult && typeof pt.lastResult === 'object' ? pt.lastResult : null
+      c.stdResult = pt.stdResult && typeof pt.stdResult === 'object' ? pt.stdResult : null
     }
     const vu = saved.activities?.vipUpgrade
     if (vu) {
@@ -263,6 +280,7 @@ function loadConfig(siteId: string): ForecastConfig {
       c.startProgress = num(vu.startProgress, 0)
       if (Array.isArray(vu.levels) && vu.levels.length > 0) c.levels = vu.levels.map((x: any) => ({ need: num(x?.need, 0), bonus: num(x?.bonus, 0) }))
       c.lastResult = vu.lastResult && typeof vu.lastResult === 'object' ? vu.lastResult : null
+      c.stdResult = vu.stdResult && typeof vu.stdResult === 'object' ? vu.stdResult : null
     }
   } catch {}
   return cfg
@@ -270,20 +288,26 @@ function loadConfig(siteId: string): ForecastConfig {
 
 const configs = new Map<string, Ref<ForecastConfig>>()
 
-/** 同一个站点的几个页面共用一份配置，改了自动存 */
+/**
+ * 同一个站点的几个页面共用一份配置，改了自动存。
+ * 自动保存的 watch 放在独立的 effectScope 里：不能挂在第一个调用它的组件上，
+ * 否则那个组件卸载（切远程 / 本机、重新连接）后 watch 就停了，之后的修改都存不进去
+ */
 export function useForecastConfig(siteId: string): Ref<ForecastConfig> {
   let cfg = configs.get(siteId)
   if (!cfg) {
     const created = ref(loadConfig(siteId)) as Ref<ForecastConfig>
-    watch(
-      created,
-      (v) => {
-        try {
-          localStorage.setItem(`tab6Forecast_${siteId}`, JSON.stringify(v))
-        } catch {}
-      },
-      { deep: true }
-    )
+    effectScope(true).run(() => {
+      watch(
+        created,
+        (v) => {
+          try {
+            localStorage.setItem(`tab6Forecast_${siteId}`, JSON.stringify(v))
+          } catch {}
+        },
+        { deep: true }
+      )
+    })
     configs.set(siteId, created)
     cfg = created
   }
@@ -294,6 +318,22 @@ export function useForecastConfig(siteId: string): Ref<ForecastConfig> {
 export const dailyBonusBudget = (c: ForecastConfig) => ((c.avgDailyRecharge ?? 0) * c.bonusPct) / 100
 /** 某个活动每天的预算 */
 export const activityDailyBudget = (c: ForecastConfig, id: ActivityId) => (dailyBonusBudget(c) * c.activities[id].sharePct) / 100
+
+/** 平均日充值 → 这个活动每天的预算 */
+export const budgetFromAvg = (c: ForecastConfig, id: ActivityId, avgDailyRecharge: number) =>
+  (((avgDailyRecharge * c.bonusPct) / 100) * c.activities[id].sharePct) / 100
+
+/**
+ * 某次测算对应的每天预算：周俸禄 / 月俸禄按测算那段时间（上周 / 上月）的平均日充值（日运营报表），
+ * 其他（按天的）按上面填的平均日总充值
+ */
+export function activityDailyBudgetFor(c: ForecastConfig, id: ActivityId, res: ForecastResult | null): number {
+  const def = ACTIVITY_DEFS.find((d) => d.id === id)
+  if (def && def.period !== 'day' && res && res.recharge > 0 && (res.rechargeDays ?? 0) > 0) {
+    return budgetFromAvg(c, id, res.recharge / res.rechargeDays!)
+  }
+  return activityDailyBudget(c, id)
+}
 
 /** 一个会员按规则算的俸禄：VIP 等级没有规则 / 打码不够 → 0 */
 export function salaryOf(rule: VipRule | undefined, bet: number): { amount: number; capped: boolean } {

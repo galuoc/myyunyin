@@ -1,9 +1,9 @@
 import { buildWorksheetXml, triggerMultiSheetXlsxDownload, type ExcelCellItem } from '../../tab3/utils/excelExport'
-import { ACTIVITY_DEFS, PATRON_TIER_LABELS, PERIOD_DAYS, activityDailyBudget, dailyBonusBudget, type ForecastConfig } from './forecastStore'
+import { ACTIVITY_DEFS, PATRON_TIER_LABELS, PERIOD_DAYS, activityDailyBudgetFor, dailyBonusBudget, type ForecastConfig } from './forecastStore'
 
 /**
- * 活动预测导出成一个 Excel：第一页「预测汇总」（总预算 + 各活动预算和最近一次测算），
- * 后面每个活动一页它的配置（规则表和参数）
+ * 活动预测导出成一个 Excel：第一页「预测汇总」（总预算 + 各活动预算和测算），第二页「VIP」（升级 / 周俸禄 / 月俸禄按等级并排），
+ * 再是签到、养客；测算都按固定周期（周俸禄上周、月俸禄上月、其他昨天，stdResult），每个等级 / 每天 / 每档的测算也一起导
  */
 
 type Cell = string | number | null | ExcelCellItem
@@ -35,8 +35,9 @@ export function exportForecastExcel(cfg: ForecastConfig, siteId: string) {
   const summaryRows: Cell[][] = ACTIVITY_DEFS.map((d) => {
     const a = cfg.activities[d.id]
     const share = Number(a.sharePct) || 0
-    const daily = activityDailyBudget(cfg, d.id)
-    const res = a.lastResult
+    const res = a.stdResult
+    // 周 / 月俸禄按上周 / 上月的平均日充值，其他按填的平均日总充值
+    const daily = activityDailyBudgetFor(cfg, d.id, res)
     const resDaily = res && res.days > 0 ? res.payout / res.days : null
     sumShare += share
     sumDaily += daily
@@ -47,7 +48,7 @@ export function exportForecastExcel(cfg: ForecastConfig, siteId: string) {
       r2(daily),
       r2(daily * PERIOD_DAYS[d.period]),
       PERIOD_LABEL[d.period],
-      res ? `${res.startDate} ~ ${res.endDate}` : '还没测算',
+      res ? (res.startDate === res.endDate ? res.startDate : `${res.startDate} ~ ${res.endDate}`) : '还没算出来',
       res ? r2(res.payout) : null,
       res ? res.users : null,
       resDaily === null ? null : r2(resDaily),
@@ -81,49 +82,99 @@ export function exportForecastExcel(cfg: ForecastConfig, siteId: string) {
         ['每周活动彩金', r2(bonusDaily * 7)],
         ['每月活动彩金（30 天）', r2(bonusDaily * 30)],
         ['未分配给活动（每天）', r2(Math.max(0, bonusDaily - sumDaily))],
+        ['预算依据', '周俸禄按上周、月俸禄按上月的平均日充值（日运营报表），其他按上面的平均日总充值'],
       ],
-      ['活动', '占活动彩金', '每天预算', '每期预算', '周期', '最近测算周期', '测算派发', '人数', '折合每天', '占预算', '占同期充值', '测算时间'],
+      ['活动', '占活动彩金', '每天预算', '每期预算', '周期', '测算周期', '测算派发', '人数', '折合每天', '占预算', '占同期充值', '测算时间'],
       summaryRows,
       [16, 12, 16, 16, 8, 26, 16, 10, 16, 10, 12, 20]
     ),
   })
 
-  // ===== VIP升级 =====
+  // ===== VIP：升级（昨天）/ 周俸禄（上周）/ 月俸禄（上月）按等级并排 =====
   const vu = cfg.activities.vipUpgrade
+  const wk = cfg.activities.vipWeekly
+  const mo = cfg.activities.vipMonthly
+  const n = Math.max(vu.levels.length, wk.rules.length, mo.rules.length)
+  const per = (r: typeof vu.stdResult) => (r ? (r.startDate === r.endDate ? r.startDate : `${r.startDate} ~ ${r.endDate}`) : '还没算出来')
+  const vipRows: Cell[][] = []
+  for (let i = 0; i < n; i++) {
+    const l = vu.levels[i]
+    const w = wk.rules[i]
+    const m = mo.rules[i]
+    const ub = vu.stdResult?.breakdown?.[i]
+    const wb = wk.stdResult?.breakdown?.[i]
+    const mb = mo.stdResult?.breakdown?.[i]
+    vipRows.push([
+      `VIP${i}`,
+      l?.need ?? null,
+      l?.bonus ?? null,
+      ub?.count ?? null,
+      ub?.payout ?? null,
+      w?.threshold ?? null,
+      w?.pct ?? null,
+      w?.fixed ?? null,
+      w?.cap ?? null,
+      wb?.count ?? null,
+      wb?.payout ?? null,
+      m?.threshold ?? null,
+      m?.pct ?? null,
+      m?.fixed ?? null,
+      m?.cap ?? null,
+      mb?.count ?? null,
+      mb?.payout ?? null,
+    ])
+  }
+  vipRows.push([
+    H('合计'),
+    null,
+    null,
+    vu.stdResult?.breakdown?.reduce((s, x) => s + x.count, 0) ?? null,
+    vu.stdResult ? r2(vu.stdResult.payout) : null,
+    null,
+    null,
+    null,
+    null,
+    wk.stdResult?.users ?? null,
+    wk.stdResult ? r2(wk.stdResult.payout) : null,
+    null,
+    null,
+    null,
+    null,
+    mo.stdResult?.users ?? null,
+    mo.stdResult ? r2(mo.stdResult.payout) : null,
+  ])
   sheets.push({
-    name: 'VIP升级',
+    name: 'VIP',
     xml: sheet(
-      'VIP升级规则',
+      'VIP升级 / 周俸禄 / 月俸禄',
       [
-        ['占活动彩金', P(vu.sharePct / 100)],
-        ['打码口径', vu.betField === 'validBet' ? '有效投注' : '打码量 (bet)'],
-        ['晋级打码', vu.needMode === 'cumulative' ? '累计打码' : '每级再打码'],
-        ['起始进度（没有历史总打码时用）', P(vu.startProgress / 100)],
+        ['VIP升级', `占活动彩金 ${vu.sharePct}%，${vu.needMode === 'cumulative' ? '累计打码' : '每级再打码'}，打码口径 ${vu.betField === 'validBet' ? '有效投注' : 'bet'}，测算 ${per(vu.stdResult)}`],
+        ['VIP周俸禄', `占活动彩金 ${wk.sharePct}%，打码口径 ${wk.betField === 'validBet' ? '有效投注' : 'bet'}，测算 ${per(wk.stdResult)}`],
+        ['VIP月俸禄', `占活动彩金 ${mo.sharePct}%，打码口径 ${mo.betField === 'validBet' ? '有效投注' : 'bet'}，测算 ${per(mo.stdResult)}`],
       ],
-      ['VIP', vu.needMode === 'cumulative' ? '晋级需累计打码' : '晋级需再打码', '晋级奖金', '奖金 / 打码'],
-      vu.levels.map((l, i) => [`VIP${i}`, l.need, l.bonus, P(l.need > 0 && l.bonus > 0 ? l.bonus / l.need : null)]),
-      [10, 22, 18, 12]
+      [
+        'VIP',
+        vu.needMode === 'cumulative' ? '升级·需累计打码' : '升级·需再打码',
+        '升级·晋级奖金',
+        '升级·人数（昨天）',
+        '升级·奖金（昨天）',
+        '周俸禄·打码 ≥',
+        '周俸禄·比例',
+        '周俸禄·固定值',
+        '周俸禄·封顶',
+        '周俸禄·达标（上周）',
+        '周俸禄·派发（上周）',
+        '月俸禄·打码 ≥',
+        '月俸禄·比例',
+        '月俸禄·固定值',
+        '月俸禄·封顶',
+        '月俸禄·达标（上月）',
+        '月俸禄·派发（上月）',
+      ],
+      vipRows,
+      [8, 20, 16, 12, 16, 16, 10, 10, 16, 12, 16, 18, 10, 10, 18, 12, 16]
     ),
   })
-
-  // ===== VIP周 / 月俸禄 =====
-  for (const id of ['vipWeekly', 'vipMonthly'] as const) {
-    const a = cfg.activities[id]
-    const label = id === 'vipWeekly' ? 'VIP周俸禄' : 'VIP月俸禄'
-    sheets.push({
-      name: label,
-      xml: sheet(
-        `${label}规则`,
-        [
-          ['占活动彩金', P(a.sharePct / 100)],
-          ['打码口径', a.betField === 'validBet' ? '有效投注' : '打码量 (bet)'],
-        ],
-        ['VIP', `当${id === 'vipWeekly' ? '周' : '月'}打码 ≥`, '比例', '固定值', '封顶（0 = 不封顶）', '封顶 / 打码'],
-        a.rules.map((r, i) => [`VIP${i}`, r.threshold, r.pct, r.fixed, r.cap, P(r.threshold > 0 && r.cap > 0 ? r.cap / r.threshold : null)]),
-        [10, 20, 12, 12, 20, 12]
-      ),
-    })
-  }
 
   // ===== 签到 =====
   const ck = cfg.activities.checkin
@@ -137,10 +188,23 @@ export function exportForecastExcel(cfg: ForecastConfig, siteId: string) {
         ['打码口径', ck.betField === 'validBet' ? '有效投注' : '打码量 (bet)'],
         ['签到方式', MODE[ck.mode]],
         ['每周一从第 1 天重新开始', ck.mode === 'weekday' ? '-' : ck.weeklyReset ? '是' : '否'],
+        ['测算', `${per(ck.stdResult)}，${ck.stdResult?.users ?? 0} 人签到`],
       ],
-      ['天', '奖励类型', '奖励金额', '充值要求', '打码要求', '额外奖励'],
-      ck.days.map((d, i) => [`第 ${i + 1} 天`, d.rewardType === 'percent' ? '当天充值 %' : '固定金额', d.amount, d.recharge, d.bet, d.extra]),
-      [10, 14, 14, 14, 14, 12]
+      ['天', '奖励类型', '奖励金额', '充值要求', '打码要求', '额外奖励', '签到次数（昨天）', '派发（昨天）'],
+      [
+        ...ck.days.map((d, i): Cell[] => [
+          `第 ${i + 1} 天`,
+          d.rewardType === 'percent' ? '当天充值 %' : '固定金额',
+          d.amount,
+          d.recharge,
+          d.bet,
+          d.extra,
+          ck.stdResult?.breakdown?.[i]?.count ?? null,
+          ck.stdResult?.breakdown?.[i]?.payout ?? null,
+        ]),
+        [H('合计'), null, null, null, null, null, ck.stdResult?.breakdown?.reduce((s, x) => s + x.count, 0) ?? null, ck.stdResult ? r2(ck.stdResult.payout) : null],
+      ],
+      [10, 14, 14, 14, 14, 12, 16, 16]
     ),
   })
 
@@ -155,10 +219,21 @@ export function exportForecastExcel(cfg: ForecastConfig, siteId: string) {
         ['进养客的注册来源', pt.sources.join('、') || '（没选）'],
         ['二存 / 三存之前提现过的不进', pt.excludeWithdrawn ? '是' : '否'],
         ['进入率', P(pt.entryRate / 100)],
+        ['测算', `${per(pt.stdResult)}（已按进入率折算）`],
       ],
-      ['新人存款次数', '送', '赠送比例（存款的 %）', '最高赠送金额'],
-      pt.tiers.map((t, i) => [PATRON_TIER_LABELS[i], t.enabled ? '是' : '否', P((Number(t.pct) || 0) / 100), t.max]),
-      [24, 8, 22, 18]
+      ['新人存款次数', '送', '赠送比例（存款的 %）', '最高赠送金额', '预计进养客笔数（昨天）', '预计赠送（昨天）'],
+      [
+        ...pt.tiers.map((t, i): Cell[] => [
+          PATRON_TIER_LABELS[i],
+          t.enabled ? '是' : '否',
+          P((Number(t.pct) || 0) / 100),
+          t.max,
+          pt.stdResult?.breakdown?.[i]?.count ?? null,
+          pt.stdResult?.breakdown?.[i]?.payout ?? null,
+        ]),
+        [H('合计'), null, null, null, pt.stdResult?.breakdown?.reduce((s, x) => s + x.count, 0) ?? null, pt.stdResult ? r2(pt.stdResult.payout) : null],
+      ],
+      [24, 8, 22, 18, 22, 18]
     ),
   })
 

@@ -21,7 +21,7 @@ import {
  * 「来源 ID 之前没用过」本地查不到，用进入率折算（可以按同期实际开启的养客算出来）
  */
 
-const props = defineProps<{ siteId: string }>()
+const props = defineProps<{ siteId: string ; /** 固定周期测算（不显示界面，结果写到 stdResult，预测统计 / 导出用） */ std?: boolean }>()
 
 const cfg = useForecastConfig(props.siteId)
 const act = computed(() => cfg.value.activities.patron)
@@ -182,7 +182,7 @@ watch(
   [payout, () => data.value],
   () => {
     if (!data.value) return
-    act.value.lastResult = {
+    act.value[props.std ? 'stdResult' : 'lastResult'] = {
       startDate: period.value[0],
       endDate: period.value[1],
       days: periodDays.value,
@@ -190,6 +190,7 @@ watch(
       users: Math.round(expectedCount.value),
       recharge: periodRecharge.value,
       computedAt: Date.now(),
+      breakdown: tierStats.value.map((t, i) => ({ label: PATRON_TIER_LABELS[i], count: Math.round(t.eligible * rate.value), payout: Number((t.gift * rate.value).toFixed(2)) })),
     }
   }
 )
@@ -257,7 +258,8 @@ const pctText = (v: number | null) => (v === null || !Number.isFinite(v) ? '-' :
 </script>
 
 <template>
-  <div class="fc-wrap">
+  <div v-if="std" class="fc-std"></div>
+  <div v-else class="fc-wrap">
     <div class="panel-card">
       <div class="panel-header">
         <span>🌱 养客 · 按历史首存 / 二存 / 三存测算</span>

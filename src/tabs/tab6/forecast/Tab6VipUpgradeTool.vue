@@ -22,7 +22,7 @@ import {
  * 还没拉历史底数时，退回用「起始进度」假设（可以按同期实际发的升级奖励校准）
  */
 
-const props = defineProps<{ siteId: string }>()
+const props = defineProps<{ siteId: string ; /** 固定周期测算（不显示界面，结果写到 stdResult，预测统计 / 导出用） */ std?: boolean }>()
 
 const cfg = useForecastConfig(props.siteId)
 const act = computed(() => cfg.value.activities.vipUpgrade)
@@ -261,7 +261,7 @@ watch(
   [() => sim.value.payout, () => data.value],
   () => {
     if (!data.value) return
-    act.value.lastResult = {
+    act.value[props.std ? 'stdResult' : 'lastResult'] = {
       startDate: period.value[0],
       endDate: period.value[1],
       days: periodDays.value,
@@ -269,6 +269,7 @@ watch(
       users: sim.value.rows.length,
       recharge: periodRecharge.value,
       computedAt: Date.now(),
+      breakdown: sim.value.perLevel.map((x, lv) => ({ label: `VIP${lv}`, count: x.count, payout: Number(x.bonus.toFixed(2)) })),
     }
   }
 )
@@ -326,7 +327,8 @@ const pctText = (v: number | null) => (v === null || !Number.isFinite(v) ? '-' :
 </script>
 
 <template>
-  <div class="fc-wrap">
+  <div v-if="std" class="fc-std"></div>
+  <div v-else class="fc-wrap">
     <div class="panel-card">
       <div class="panel-header">
         <span>⬆️ VIP升级 · 按历史打码模拟晋级奖金</span>

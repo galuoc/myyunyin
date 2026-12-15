@@ -19,7 +19,7 @@ import {
  * 一天天模拟每个会员能签到第几天、领多少，看总派发和预算；规则可以直接改，也可以按目标派发让程序建议奖励金额
  */
 
-const props = defineProps<{ siteId: string }>()
+const props = defineProps<{ siteId: string ; /** 固定周期测算（不显示界面，结果写到 stdResult，预测统计 / 导出用） */ std?: boolean }>()
 
 const cfg = useForecastConfig(props.siteId)
 const act = computed(() => cfg.value.activities.checkin)
@@ -214,7 +214,7 @@ watch(
   [() => sim.value.payout, () => data.value],
   () => {
     if (!data.value) return
-    act.value.lastResult = {
+    act.value[props.std ? 'stdResult' : 'lastResult'] = {
       startDate: period.value[0],
       endDate: period.value[1],
       days: countDays.value || periodDays.value,
@@ -222,6 +222,7 @@ watch(
       users: sim.value.users.length,
       recharge: periodRecharge.value,
       computedAt: Date.now(),
+      breakdown: sim.value.perDay.map((x, i) => ({ label: `第 ${i + 1} 天`, count: x.count, payout: Number(x.payout.toFixed(2)) })),
     }
   }
 )
@@ -287,7 +288,8 @@ const WEEKDAYS = ['周一', '周二', '周三', '周四', '周五', '周六', '�
 </script>
 
 <template>
-  <div class="fc-wrap">
+  <div v-if="std" class="fc-std"></div>
+  <div v-else class="fc-wrap">
     <div class="panel-card">
       <div class="panel-header">
         <span>✅ 签到 · 按历史充值和打码模拟</span>
