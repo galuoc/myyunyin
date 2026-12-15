@@ -149,6 +149,66 @@ export class UserDailyBetRepository {
   }
 
   /**
+   * 返水测算用：日期段内每天按会员当天有效投注落在哪一档（thresholds 从小到大，下标 = 档）汇总人数和有效投注；排除测试会员
+   */
+  public getRebateBuckets(startDate: string, endDate: string, thresholds: number[]) {
+    const list = thresholds.map((t) => Number(t) || 0)
+    // 从高到低判断：够哪一档算哪一档，一档都不够 = -1
+    const order = list.map((t, i) => ({ t, i })).sort((a, b) => b.t - a.t)
+    const caseSql = `CASE ${order.map(() => 'WHEN valid_bet >= ? THEN ?').join(' ')} ELSE -1 END`
+    const rows: any[] = this.db
+      .prepare(
+        `SELECT date AS d, ${caseSql} AS k, COUNT(*) AS n, SUM(valid_bet) AS vb FROM user_daily_bets
+         WHERE date >= ? AND date <= ? AND valid_bet > 0
+           AND user_id NOT IN (SELECT user_id FROM users WHERE is_test = 1)
+         GROUP BY 1, 2`
+      )
+      .all(...order.flatMap((o) => [o.t, o.i]), startDate, endDate)
+    return rows.map((r) => ({ date: String(r.d), tier: Number(r.k), users: Number(r.n), validBet: Number(Number(r.vb ?? 0).toFixed(2)) }))
+  }
+
+  /**
+   * 全民代理测算用：每个代理每天直属下级（users.agent_account = 代理账号）的有效投注合计，和代理自己当天有没有投注；排除测试会员
+   */
+  public getAgentDaily(startDate: string, endDate: string) {
+    // 会员表 account ↔ agent_account 直接 JOIN 很慢（几分钟），分几步查再在这里拼
+    const agentAccounts = `SELECT DISTINCT agent_account FROM users WHERE agent_account <> ''`
+    const agents: any[] = this.db.prepare(`SELECT user_id, account FROM users WHERE is_test = 0 AND account IN (${agentAccounts})`).all()
+    const agentByAccount = new Map(agents.map((r) => [String(r.account), { id: String(r.user_id), account: String(r.account) }]))
+    const kids: any[] = this.db.prepare(`SELECT user_id, agent_account FROM users WHERE agent_account <> '' AND is_test = 0`).all()
+    const agentOfKid = new Map<string, { id: string; account: string }>()
+    for (const k of kids) {
+      const ag = agentByAccount.get(String(k.agent_account))
+      if (ag) agentOfKid.set(String(k.user_id), ag)
+    }
+    const bets: any[] = this.db
+      .prepare(
+        `SELECT user_id, date, valid_bet FROM user_daily_bets
+         WHERE date >= ? AND date <= ? AND valid_bet > 0
+           AND user_id IN (SELECT user_id FROM users WHERE agent_account <> '' AND is_test = 0)`
+      )
+      .all(startDate, endDate)
+    const selfDays: any[] = this.db
+      .prepare(
+        `SELECT user_id, date FROM user_daily_bets
+         WHERE date >= ? AND date <= ? AND user_id IN (SELECT user_id FROM users WHERE account IN (${agentAccounts}))`
+      )
+      .all(startDate, endDate)
+    const self = new Set(selfDays.map((r) => `${r.user_id}|${r.date}`))
+    const out = new Map<string, { agentId: string; account: string; date: string; teamBet: number; kids: number; self: boolean }>()
+    for (const r of bets) {
+      const ag = agentOfKid.get(String(r.user_id))
+      if (!ag) continue
+      const key = `${ag.id}|${r.date}`
+      const row = out.get(key) ?? { agentId: ag.id, account: ag.account, date: String(r.date), teamBet: 0, kids: 0, self: self.has(key) }
+      row.teamBet += Number(r.valid_bet) || 0
+      row.kids++
+      out.set(key, row)
+    }
+    return [...out.values()].map((r) => ({ ...r, teamBet: Number(r.teamBet.toFixed(2)) }))
+  }
+
+  /**
    * 签到测算用：日期段内每个会员每天的充值和打码（只要充值 ≥ minRecharge 且打码 ≥ minBet 的天，达不到最低要求的天签不了到），
    * days = 「日期:充值:打码,…」从早到晚；排除测试会员
    */

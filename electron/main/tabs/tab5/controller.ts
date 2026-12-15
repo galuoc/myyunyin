@@ -1013,12 +1013,19 @@ export class Tab5Controller {
     /** 新人存款：查到第几笔充值（0 = 不是新人存款） */
     newbie = 0,
     /** 天降宝箱：当天充值 ≥ minRecharge 的会员 */
-    skyBox: { minRecharge?: number } | null = null
+    skyBox: { minRecharge?: number } | null = null,
+    /** 抢红包：当天充值 ≥ minRecharge 的会员 */
+    redPacket: { minRecharge?: number } | null = null,
+    /** 全民代理 */
+    agent = false,
+    /** 返水：各档有效投注门槛 */
+    rebate: { thresholds?: number[] } | null = null
   ) {
     // rechargeGift = 充值赠送（笔笔充）
     const daily = this.db.dailyOp.getRange(startDate, endDate).map((r) => ({ date: r.reportDate, recharge: r.totalDeposit, rechargeGift: r.rechargeGift }))
     // 只要每天的总充值（算平均日充值用）
-    if (rechargeOnly) return { daily }
+    // 只要日报表充值（预测统计用），顺带分享转盘每天实际领取（6-17）
+    if (rechargeOnly) return { daily, shareWheel: this.db.rewards.activityDaily(6, 17, startDate, endDate) }
     // 新人存款：每一笔是会员第几笔充值（前 5 笔）+ 同期实际发的新人福利充值
     if (newbie > 0) return { ...this.db.patronForecast.getNthDeposits(startDate, endDate, Math.min(20, Math.floor(newbie))), daily }
     // 养客：新会员首存 / 二存 / 三存（不用会员投注）
@@ -1029,6 +1036,49 @@ export class Tab5Controller {
     for (let d = startDate; d <= endDate && d <= today; d = addDaysToDate(d, 1)) if (!synced.has(d)) missingDays.push(d)
     // 补拉：没拉的天 + 最近 3 天（后台还会更新）都重拉
     if (sync) void this.syncUserDailyBets(startDate, endDate > today ? today : endDate, 'Tab6 同步')
+    // 返水：每天按会员当天有效投注分档汇总 + 同期实际返水（task_type 8，实时领取）
+    if (rebate) {
+      const thresholds = Array.isArray(rebate.thresholds) ? rebate.thresholds.slice(0, 20).map((x) => Number(x) || 0) : [1]
+      return {
+        users: [],
+        buckets: this.db.userDailyBets.getRebateBuckets(startDate, endDate, thresholds),
+        actualRebate: this.db.rewards.activityDaily(8, null, startDate, endDate),
+        syncedDays: synced.size,
+        missingDays,
+        syncing: !!this.userBetSyncing,
+        syncText: this.userBetSyncText,
+        maxDays: USER_BET_MAX_DAYS,
+        daily,
+      }
+    }
+    // 全民代理：每个代理每天直属下级的有效投注 + 同期实际佣金（task_type 7）
+    if (agent) {
+      return {
+        users: [],
+        agentDaily: this.db.userDailyBets.getAgentDaily(startDate, endDate),
+        actualAgent: this.db.rewards.agentCommissionActual(startDate, endDate),
+        syncedDays: synced.size,
+        missingDays,
+        syncing: !!this.userBetSyncing,
+        syncText: this.userBetSyncText,
+        maxDays: USER_BET_MAX_DAYS,
+        daily,
+      }
+    }
+    // 抢红包：每个会员每天的充值（只要够最低档的天）+ 同期每个会员每天实际抢到的（优惠明细 6-12）
+    if (redPacket) {
+      return {
+        users: [],
+        dailyUsers: this.db.userDailyBets.getPeriodDailyLoss(startDate, endDate, Math.max(0.01, Number(redPacket.minRecharge) || 0), 'recharge'),
+        actualRp: this.db.rewards.redPacketActual(startDate, endDate),
+        syncedDays: synced.size,
+        missingDays,
+        syncing: !!this.userBetSyncing,
+        syncText: this.userBetSyncText,
+        maxDays: USER_BET_MAX_DAYS,
+        daily,
+      }
+    }
     // 天降宝箱：每个会员每天的充值（只要够最低档的天）+ 同期实际发放（优惠明细 6-53）
     if (skyBox) {
       return {
@@ -4994,7 +5044,10 @@ export class Tab5Controller {
       case 'forecast':
         data = this.getForecastData(startDate, endDate, !!input.filters?.sync, !!input.filters?.rechargeOnly, input.filters?.checkin, !!input.filters?.patron, input.filters?.vipUpgrade, input.filters?.dailyBet && typeof input.filters.dailyBet === 'object' ? input.filters.dailyBet : null,
           input.filters?.newbie === true ? 5 : Math.max(0, Number(input.filters?.newbie) || 0),
-          input.filters?.skyBox && typeof input.filters.skyBox === 'object' ? input.filters.skyBox : null
+          input.filters?.skyBox && typeof input.filters.skyBox === 'object' ? input.filters.skyBox : null,
+          input.filters?.redPacket && typeof input.filters.redPacket === 'object' ? input.filters.redPacket : null,
+          !!input.filters?.agent,
+          input.filters?.rebate && typeof input.filters.rebate === 'object' ? input.filters.rebate : null
         )
         break
     }

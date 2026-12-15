@@ -1,5 +1,5 @@
 import { buildWorksheetXml, triggerMultiSheetXlsxDownload, type ExcelCellItem } from '../../tab3/utils/excelExport'
-import { ACTIVITY_DEFS, WEEKDAY_LABELS, newbieStageLabel, rechargeBonusAvgPct, rechargeBonusDaily, PATRON_TIER_LABELS, PERIOD_DAYS, activityDailyBudgetFor, dailyBonusBudget, type ForecastConfig } from './forecastStore'
+import { ACTIVITY_DEFS, AGENT_GAMES, REBATE_GAMES, WEEKDAY_LABELS, newbieStageLabel, rechargeBonusAvgPct, rechargeBonusDaily, PATRON_TIER_LABELS, PERIOD_DAYS, activityDailyBudgetFor, dailyBonusBudget, type ForecastConfig } from './forecastStore'
 
 /**
  * 活动预测导出成一个 Excel：第一页「预测汇总」（总预算 + 各活动预算和测算），第二页「VIP」（升级 / 周俸禄 / 月俸禄按等级并排），
@@ -78,6 +78,30 @@ export function exportForecastExcel(cfg: ForecastConfig, siteId: string) {
       r2(resDaily),
       P(daily > 0 ? resDaily / daily : null),
       P(rechargeBonusAvgPct(rb) / 100),
+      '',
+    ])
+  }
+  // 分享转盘：每天领取次数 × 领取金额
+  {
+    const sw = cfg.shareWheel
+    const share = Number(sw.sharePct) || 0
+    const daily = (bonusDaily * share) / 100
+    const resDaily = (Number(sw.claimsPerDay) || 0) * (Number(sw.amount) || 0)
+    sumShare += share
+    sumDaily += daily
+    sumResultDaily += resDaily
+    summaryRows.push([
+      '分享转盘',
+      P(share / 100),
+      r2(daily),
+      r2(daily),
+      '天',
+      `每天领取 ${sw.claimsPerDay} 次 × ${sw.amount}（手填）`,
+      r2(resDaily),
+      sw.claimsPerDay,
+      r2(resDaily),
+      P(daily > 0 ? resDaily / daily : null),
+      P(cfg.avgDailyRecharge ? resDaily / cfg.avgDailyRecharge : null),
       '',
     ])
   }
@@ -316,6 +340,80 @@ export function exportForecastExcel(cfg: ForecastConfig, siteId: string) {
       ),
     })
   }
+
+  // ===== 返水 =====
+  const rb = cfg.activities.rebate
+  sheets.push({
+    name: '返水',
+    xml: sheet(
+      '返水规则（%）',
+      [
+        ['占活动彩金', P(rb.sharePct / 100)],
+        ['测算用的类别', `${REBATE_GAMES.find((g) => g.key === rb.useGame)?.label ?? ''}（会员全部有效投注都按这一类算）`],
+        ['测算', `${per(rb.stdResult)}，${rb.stdResult?.users ?? 0} 人次`],
+      ],
+      ['有效投注 ≥', ...REBATE_GAMES.map((g) => g.label), '人次（昨天）', '返水（昨天）'],
+      rb.tiers.map((t, i): Cell[] => [
+        t.bet,
+        ...REBATE_GAMES.map((g) => t.rates[g.key]),
+        rb.stdResult?.breakdown?.[i]?.count ?? null,
+        rb.stdResult?.breakdown?.[i]?.payout ?? null,
+      ]),
+      [18, 8, 8, 8, 8, 8, 8, 8, 14, 16]
+    ),
+  })
+
+  // ===== 全民代理 =====
+  const ag = cfg.activities.agent
+  sheets.push({
+    name: '全民代理',
+    xml: sheet(
+      '全民代理规则',
+      [
+        ['占活动彩金', P(ag.sharePct / 100)],
+        ['下级投注类别占比', AGENT_GAMES.map((g) => `${g.label} ${ag.mix[g.key]}%`).join('，')],
+        ['只算代理自己当天有投注的', ag.requireSelfBet ? '是' : '否'],
+        ['系数', ag.factor],
+        ['流水要求', `${ag.turnover} 倍有效投注`],
+        ['测算', `${per(ag.stdResult)}，${ag.stdResult?.users ?? 0} 个代理`],
+      ],
+      ['下级投注 ≥', ...AGENT_GAMES.map((g) => `${g.label}（%）`), '代理·天（昨天）', '佣金（昨天）'],
+      ag.tiers.map((t, i): Cell[] => [
+        t.bet,
+        ...AGENT_GAMES.map((g) => t.rates[g.key]),
+        ag.stdResult?.breakdown?.[i]?.count ?? null,
+        ag.stdResult?.breakdown?.[i]?.payout ?? null,
+      ]),
+      [18, 12, 12, 12, 12, 16, 14]
+    ),
+  })
+
+  // ===== 抢红包 =====
+  const rp = cfg.activities.redPacket
+  sheets.push({
+    name: '抢红包',
+    xml: sheet(
+      '抢红包规则',
+      [
+        ['占活动彩金', P(rp.sharePct / 100)],
+        ['时间段', `每天 ${rp.slots} 个时间段，每段红包总额 ${rp.slotAmount}、总个数 ${rp.slotCount}`],
+        ['算法', '当天充值够档的会员 × 这一档人均抢到个数（不超过限抢）× 平均金额，每天不超过 时间段数 × 每段总额 / 总个数'],
+        ['测算', `${per(rp.stdResult)}，约 ${rp.stdResult?.users ?? 0} 个`],
+      ],
+      ['当天充值 ≥', '随机最小', '随机最大', '当天限抢', '每段限抢', '人均抢到个数', '测算个数（昨天）', '派发（昨天）'],
+      rp.tiers.map((t, i): Cell[] => [
+        t.recharge,
+        t.min,
+        t.max,
+        t.dayLimit,
+        t.slotLimit,
+        t.perUser,
+        rp.stdResult?.breakdown?.[i]?.count ?? null,
+        rp.stdResult?.breakdown?.[i]?.payout ?? null,
+      ]),
+      [14, 12, 12, 10, 10, 14, 18, 16]
+    ),
+  })
 
   // ===== 天降宝箱 =====
   const sb = cfg.activities.skyBox

@@ -301,6 +301,45 @@ export class RewardRepository {
     return rows.map((r) => ({ date: String(r.d), count: Number(r.n), users: Number(r.u), amount: Number(Number(r.amt).toFixed(2)) }))
   }
 
+  /** 某个大类 / 小类每天实际发放：条数、人数、金额（按发放日期，排除测试会员）；返水 8-*、分享转盘 6-17 用 */
+  public activityDaily(taskType: number, taskSonType: number | null, startDate: string, endDate: string) {
+    const rows: any[] = this.db
+      .prepare(
+        `SELECT event_date AS d, COUNT(*) AS n, COUNT(DISTINCT user_id) AS u, COALESCE(SUM(prize_amount), 0) AS amt FROM rewards
+         WHERE task_type = ? AND (? IS NULL OR task_son_type = ?) AND prize_amount > 0 AND event_date >= ? AND event_date <= ?
+           AND user_id NOT IN (SELECT user_id FROM users WHERE is_test = 1)
+         GROUP BY 1`
+      )
+      .all(taskType, taskSonType, taskSonType, startDate, endDate)
+    return rows.map((r) => ({ date: String(r.d), count: Number(r.n), users: Number(r.u), amount: Number(Number(r.amt).toFixed(2)) }))
+  }
+
+  /** 全民代理（代理佣金 task_type 7，第二天 00:05 左右发）每个代理每天实际领到的，日期对回下级投注日期（发放日期 − 1 天） */
+  public agentCommissionActual(startDate: string, endDate: string) {
+    const rows: any[] = this.db
+      .prepare(
+        `SELECT date(event_date, '-1 day') AS d, user_id AS u, COALESCE(SUM(prize_amount), 0) AS amt FROM rewards
+         WHERE task_type = 7 AND prize_amount > 0 AND event_date >= date(?, '+1 day') AND event_date <= date(?, '+1 day') AND user_id <> ''
+           AND user_id NOT IN (SELECT user_id FROM users WHERE is_test = 1)
+         GROUP BY 1, 2`
+      )
+      .all(startDate, endDate)
+    return rows.map((r) => ({ date: String(r.d), agentId: String(r.u), amount: Number(Number(r.amt).toFixed(4)) }))
+  }
+
+  /** 抢红包（活动领取-抢红包活动 6-12）每个会员每天抢到几个、多少钱（排除测试会员） */
+  public redPacketActual(startDate: string, endDate: string) {
+    const rows: any[] = this.db
+      .prepare(
+        `SELECT event_date AS d, user_id AS u, COUNT(*) AS n, COALESCE(SUM(prize_amount), 0) AS amt FROM rewards
+         WHERE task_type = 6 AND task_son_type = 12 AND prize_amount > 0 AND event_date >= ? AND event_date <= ? AND user_id <> ''
+           AND user_id NOT IN (SELECT user_id FROM users WHERE is_test = 1)
+         GROUP BY 1, 2`
+      )
+      .all(startDate, endDate)
+    return rows.map((r) => ({ date: String(r.d), userId: String(r.u), count: Number(r.n), amount: Number(Number(r.amt).toFixed(2)) }))
+  }
+
   /** 某个大类 / 小类在创建日期段内的条数、会员数、金额（排除测试会员） */
   public sumByTypeAndDate(taskType: number, taskSonType: number, startDate: string, endDate: string) {
     const row: any = this.db

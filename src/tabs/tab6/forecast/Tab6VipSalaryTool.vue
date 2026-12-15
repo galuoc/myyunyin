@@ -223,6 +223,18 @@ function addLevel() {
 const isFixed = computed(() => act.value.payMode === 'fixed')
 /** 规则表里规则那几列的列数（没规则的行 / 合计行用） */
 const ruleCols = computed(() => (isFixed.value ? 3 : 6))
+
+// ===== 参考：VIP升级 升下一级要再打的码，俸禄（固定金额 / 封顶）÷ 这个打码 =====
+const upgrade = computed(() => cfg.value.activities.vipUpgrade)
+/** VIP lv 升到 lv + 1 要再打多少码（VIP升级规则；累计模式按两级相减） */
+function upgradeNeed(lv: number): number {
+  const list = upgrade.value.levels
+  const next = Number(list[lv + 1]?.need) || 0
+  if (!(next > 0)) return 0
+  return upgrade.value.needMode === 'cumulative' ? Math.max(0, next - (Number(list[lv]?.need) || 0)) : next
+}
+/** 参考比例用哪个金额：固定金额模式用固定金额，比例模式用封顶 */
+const refAmount = (r: VipRule) => (isFixed.value ? r.fixed : r.cap)
 function setPayMode(m: 'fixed' | 'pct') {
   if (act.value.payMode === m) return
   if (m === 'fixed') {
@@ -646,6 +658,8 @@ const pctText = (v: number | null) => (v === null ? '-' : `${(v * 100).toFixed(2
                 <th class="text-right">封顶（0 = 不封顶）</th>
                 <th class="text-right" title="封顶 ÷ 打码门槛：刚好达标的会员最多能拿打码的百分之几">封顶 / 打码</th>
               </template>
+              <th class="text-right fc-ref-col" :title="`参考：这一级升下一级要再打的码（VIP升级规则）`">升级再打码</th>
+              <th class="text-right fc-ref-col" :title="`参考：${isFixed ? '固定金额' : '封顶'} ÷ 升级再打码`">{{ isFixed ? '固定金额' : '封顶' }} / 升级打码</th>
               <th class="text-right">会员数</th>
               <th class="text-right" title="这一级打码 ≥ 门槛的人数">打码达标</th>
               <th class="text-right" title="打码够门槛、但充值没到充值要求的人数">充值不够</th>
@@ -677,6 +691,8 @@ const pctText = (v: number | null) => (v === null ? '-' : `${(v * 100).toFixed(2
                 </template>
               </template>
               <td v-else :colspan="ruleCols" class="text-muted">没有规则（会员等级比规则多，点「加一级」）</td>
+              <td class="text-right mono fc-ref-col">{{ upgradeNeed(lv) > 0 ? formatNumberWithCommas(upgradeNeed(lv)) : '-' }}</td>
+              <td class="text-right mono fc-ref-col">{{ draft[lv] && upgradeNeed(lv) > 0 && refAmount(draft[lv]) > 0 ? pctText(refAmount(draft[lv]) / upgradeNeed(lv)) : '-' }}</td>
               <td class="text-right mono">{{ formatNumberWithCommas(s.users) }}</td>
               <td class="text-right mono" :title="`打码够门槛 ${s.reached} 人，有俸禄 ${s.eligible} 人`">
                 {{ formatNumberWithCommas(s.reached) }}
@@ -694,7 +710,7 @@ const pctText = (v: number | null) => (v === null ? '-' : `${(v * 100).toFixed(2
           <tfoot>
             <tr class="fc-total">
               <td>合计</td>
-              <td :colspan="ruleCols"></td>
+              <td :colspan="ruleCols + 2"></td>
               <td class="text-right mono">{{ formatNumberWithCommas(users.length) }}</td>
               <td class="text-right mono">{{ formatNumberWithCommas(totalEligible) }}</td>
               <td class="text-right mono">{{ formatNumberWithCommas(totalRechargeShort) }}</td>
@@ -714,6 +730,7 @@ const pctText = (v: number | null) => (v === null ? '-' : `${(v * 100).toFixed(2
           规则：会员这{{ unitLabel }}的打码 ≥ 自己 VIP 等级的门槛、充值 ≥ 充值要求（0 = 不要求），俸禄 = 打码 × 比例 + 固定值，超过封顶按封顶；比例填小数，0.002 = 0.2%。
         </template>
         VIP 等级取这段时间最后一天的；VIP0 / 金额是 0 的等级不发。充值是会员综合报表里这段时间每天充值加起来。
+        灰色两列是参考：「升级再打码」= 这一级升下一级要再打的码（VIP升级页的规则），后一列 = {{ isFixed ? '固定金额' : '封顶' }} ÷ 升级再打码。
       </div>
     </div>
 
@@ -892,5 +909,9 @@ const pctText = (v: number | null) => (v === null ? '-' : `${(v * 100).toFixed(2
 <style scoped>
 .fc-dirty {
   background: #fff7e6;
+}
+.fc-ref-col {
+  background: #f6f8fb;
+  color: #667085;
 }
 </style>

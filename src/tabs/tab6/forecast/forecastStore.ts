@@ -204,6 +204,126 @@ export interface SkyBoxConfig {
 /** 后台当前的天降宝箱充值档位 */
 export const defaultSkyBoxTiers = (): SkyBoxTier[] => [{ min: 10_000, max: 0, bonusMin: 2_000, bonusMax: 2_000 }]
 
+/** 抢红包一档：当天累计充值 ≥ recharge → 红包在 min ~ max 随机（按平均算），当天最多抢 dayLimit 个、每个时间段最多 slotLimit 个 */
+export interface RedPacketTier {
+  recharge: number
+  min: number
+  max: number
+  dayLimit: number
+  slotLimit: number
+  /** 这一档会员平均每天抢到几个（参与度，用同期实际校准；不超过当天限抢） */
+  perUser: number
+}
+/** 抢红包：每天 slots 个时间段，每个时间段红包总额 / 总个数封顶（抢完就没了） */
+export interface RedPacketConfig {
+  sharePct: number
+  slots: number
+  slotAmount: number
+  slotCount: number
+  tiers: RedPacketTier[]
+  lastResult: ForecastResult | null
+  /** 固定周期的测算（导出 / 预测统计用：周俸禄上周、月俸禄上月、其他昨天） */
+  stdResult: ForecastResult | null
+}
+/** 后台当前的抢红包档位（人均次数按 12-12 ~ 12-15 实际） */
+export const defaultRedPacketTiers = (): RedPacketTier[] => [
+  { recharge: 10_000, min: 400, max: 600, dayLimit: 2, slotLimit: 1, perUser: 0.52 },
+  { recharge: 30_000, min: 400, max: 750, dayLimit: 5, slotLimit: 1, perUser: 0.79 },
+  { recharge: 50_000, min: 400, max: 800, dayLimit: 7, slotLimit: 1, perUser: 0.8 },
+  { recharge: 100_000, min: 400, max: 800, dayLimit: 9, slotLimit: 1, perUser: 1.28 },
+  { recharge: 1_000_000, min: 500, max: 1_000, dayLimit: 11, slotLimit: 2, perUser: 2.18 },
+]
+
+/** 返水的游戏类别 */
+export const REBATE_GAMES = [
+  { key: 'live', label: '真人' },
+  { key: 'slot', label: '电子' },
+  { key: 'fish', label: '捕鱼' },
+  { key: 'card', label: '棋牌' },
+  { key: 'sport', label: '体育' },
+  { key: 'cock', label: '斗鸡' },
+  { key: 'lottery', label: '彩票' },
+] as const
+export type RebateGame = (typeof REBATE_GAMES)[number]['key']
+/** 返水一档：会员当天有效投注 ≥ bet → 各类别按这一档的比例（%） */
+export interface RebateTier {
+  bet: number
+  rates: Record<RebateGame, number>
+}
+/**
+ * 返水（打码返水 task_type 8，实时领取）：本地没有分类别投注，用会员当天全部有效投注、按一个类别（默认电子）的比例算
+ */
+export interface RebateConfig {
+  sharePct: number
+  tiers: RebateTier[]
+  /** 按哪个类别的比例算 */
+  useGame: RebateGame
+  lastResult: ForecastResult | null
+  /** 固定周期的测算（导出 / 预测统计用：周俸禄上周、月俸禄上月、其他昨天） */
+  stdResult: ForecastResult | null
+}
+const rt = (bet: number, ...v: number[]): RebateTier => ({
+  bet,
+  rates: Object.fromEntries(REBATE_GAMES.map((g, i) => [g.key, v[i] ?? 0])) as Record<RebateGame, number>,
+})
+/** 后台当前的返水比例（%） */
+export const defaultRebateTiers = (): RebateTier[] => [
+  rt(1, 0.6, 0.8, 0.6, 0.6, 0.1, 0, 0),
+  rt(1e9, 0.8, 1, 0.8, 0.8, 0.15, 0, 0),
+  rt(1e10, 1, 1.5, 1, 1, 0.2, 0, 0),
+  rt(1e11, 1.2, 3.5, 2, 1.8, 0.3, 0, 0),
+]
+
+/** 分享转盘：本地算不出谁能领，预测统计里直接按 每天领取次数 × 领取金额 算 */
+export interface ShareWheelConfig {
+  sharePct: number
+  claimsPerDay: number
+  amount: number
+}
+
+/** 全民代理的游戏类别（佣金比例按类别不同） */
+export const AGENT_GAMES = [
+  { key: 'slot', label: '电子/捕鱼' },
+  { key: 'live', label: '真人' },
+  { key: 'sport', label: '体育' },
+  { key: 'card', label: '棋牌' },
+] as const
+export type AgentGame = (typeof AGENT_GAMES)[number]['key']
+/** 全民代理一档：直属下级当天有效投注 ≥ bet → 各类别按这一档的比例（%）给代理 */
+export interface AgentTier {
+  bet: number
+  rates: Record<AgentGame, number>
+}
+/**
+ * 全民代理：代理拿直属下级有效投注 × 比例的佣金，第二天发。本地没有分类别投注，按填的类别占比算加权比例；
+ * 会员表里的上下级关系不全，所以再乘一个系数（用同期实际校准）
+ */
+export interface AgentConfig {
+  sharePct: number
+  tiers: AgentTier[]
+  /** 下级投注里各类别占百分之几 */
+  mix: Record<AgentGame, number>
+  /** 只算代理自己当天也有投注的（实际领到的代理都是） */
+  requireSelfBet: boolean
+  /** 系数：测算 × 这个数（上下级关系不全 / 没领的，用同期实际校准） */
+  factor: number
+  /** 彩金流水倍数（只记着） */
+  turnover: number
+  lastResult: ForecastResult | null
+  /** 固定周期的测算（导出 / 预测统计用：周俸禄上周、月俸禄上月、其他昨天） */
+  stdResult: ForecastResult | null
+}
+const at = (bet: number, slot: number, live: number, sport: number, card: number): AgentTier => ({ bet, rates: { slot, live, sport, card } })
+/** 后台当前的全民代理比例（%） */
+export const defaultAgentTiers = (): AgentTier[] => [
+  at(1, 0.05, 0.05, 0.1, 0.05),
+  at(1e9, 0.1, 0.1, 0.2, 0.1),
+  at(1e10, 0.15, 0.15, 0.3, 0.15),
+  at(1e11, 0.2, 0.2, 0.4, 0.2),
+  at(1e12, 0.3, 0.3, 0.5, 0.3),
+  at(1e13, 0.4, 0.4, 0.6, 0.04),
+]
+
 /** 新人存款一档：这一笔充值 ≥ 门槛 → 发这一档奖励（只发达到的最高一档） */
 export interface NewbieTier {
   deposit: number
@@ -234,7 +354,7 @@ export const defaultNewbieStages = (): NewbieTier[][] =>
   [NEWBIE_ALL, NEWBIE_ALL.slice(0, 7), NEWBIE_ALL, NEWBIE_ALL.slice(1), NEWBIE_ALL.slice(1)].map((list) => list.map(([deposit, reward]) => ({ deposit, reward })))
 
 export type VipActivityId = 'vipWeekly' | 'vipMonthly'
-export type ActivityId = VipActivityId | 'checkin' | 'patron' | 'vipUpgrade' | 'dailyBet' | 'dailyLoss' | 'dailyRecharge' | 'newbie' | 'skyBox'
+export type ActivityId = VipActivityId | 'checkin' | 'patron' | 'vipUpgrade' | 'dailyBet' | 'dailyLoss' | 'dailyRecharge' | 'newbie' | 'skyBox' | 'redPacket' | 'agent' | 'rebate'
 
 /**
  * 笔笔充：每笔充值送充值金额的 pct%，会员日（每周星期几）送 memberDayPct%；
@@ -255,13 +375,14 @@ export const rechargeBonusDaily = (c: ForecastConfig) => ((c.avgDailyRecharge ??
 export interface ForecastConfig {
   avgDailyRecharge: number | null
   rechargeBonus: RechargeBonusConfig
+  shareWheel: ShareWheelConfig
   /** 总充值的百分之多少做活动彩金 */
   bonusPct: number
-  activities: { vipWeekly: VipSalaryConfig; vipMonthly: VipSalaryConfig; checkin: CheckinConfig; patron: PatronConfig; vipUpgrade: VipUpgradeConfig; dailyBet: DailyBetConfig; dailyLoss: DailyBetConfig; dailyRecharge: DailyBetConfig; newbie: NewbieConfig; skyBox: SkyBoxConfig }
+  activities: { vipWeekly: VipSalaryConfig; vipMonthly: VipSalaryConfig; checkin: CheckinConfig; patron: PatronConfig; vipUpgrade: VipUpgradeConfig; dailyBet: DailyBetConfig; dailyLoss: DailyBetConfig; dailyRecharge: DailyBetConfig; newbie: NewbieConfig; skyBox: SkyBoxConfig; redPacket: RedPacketConfig; agent: AgentConfig; rebate: RebateConfig }
 }
 
 /** 已做的活动工具；后面加养客等往这里加 */
-export const ACTIVITY_DEFS: { id: ActivityId; label: string; icon: string; period: 'day' | 'week' | 'month'; kind: 'vip' | 'checkin' | 'patron' | 'vipUpgrade' | 'dailyBet' | 'dailyLoss' | 'dailyRecharge' | 'newbie' | 'skyBox' }[] = [
+export const ACTIVITY_DEFS: { id: ActivityId; label: string; icon: string; period: 'day' | 'week' | 'month'; kind: 'vip' | 'checkin' | 'patron' | 'vipUpgrade' | 'dailyBet' | 'dailyLoss' | 'dailyRecharge' | 'newbie' | 'skyBox' | 'redPacket' | 'agent' | 'rebate' }[] = [
   { id: 'vipUpgrade', label: 'VIP升级', icon: '⬆️', period: 'day', kind: 'vipUpgrade' },
   { id: 'vipWeekly', label: 'VIP周俸禄', icon: '📅', period: 'week', kind: 'vip' },
   { id: 'vipMonthly', label: 'VIP月俸禄', icon: '🗓️', period: 'month', kind: 'vip' },
@@ -272,6 +393,9 @@ export const ACTIVITY_DEFS: { id: ActivityId; label: string; icon: string; perio
   { id: 'dailyLoss', label: '每日累计亏损', icon: '🛟', period: 'day', kind: 'dailyLoss' },
   { id: 'dailyRecharge', label: '每日累计充值', icon: '💳', period: 'day', kind: 'dailyRecharge' },
   { id: 'skyBox', label: '天降宝箱', icon: '🎁', period: 'day', kind: 'skyBox' },
+  { id: 'redPacket', label: '抢红包', icon: '🧧', period: 'day', kind: 'redPacket' },
+  { id: 'agent', label: '全民代理', icon: '🤝', period: 'day', kind: 'agent' },
+  { id: 'rebate', label: '返水', icon: '💧', period: 'day', kind: 'rebate' },
 ]
 
 /** 预算按多少天算一个周期 */
@@ -324,6 +448,7 @@ const defaultConfig = (): ForecastConfig => ({
   avgDailyRecharge: null,
   bonusPct: 25,
   rechargeBonus: { sharePct: 10, pct: 2, memberDayPct: 4, memberWeekday: 4 },
+  shareWheel: { sharePct: 1, claimsPerDay: 20, amount: 4_000 },
   activities: {
     vipWeekly: defaultActivity('vipWeekly', 10),
     vipMonthly: defaultActivity('vipMonthly', 10),
@@ -341,6 +466,18 @@ const defaultConfig = (): ForecastConfig => ({
     dailyBet: { sharePct: 10, betField: 'validBet', tiers: defaultDailyBetTiers(), turnover: 3, lastResult: null, stdResult: null },
     dailyLoss: { sharePct: 10, betField: 'validBet', tiers: defaultDailyLossTiers(), turnover: 3, lastResult: null, stdResult: null },
     dailyRecharge: { sharePct: 10, betField: 'validBet', tiers: defaultDailyRechargeTiers(), turnover: 3, lastResult: null, stdResult: null },
+    rebate: { sharePct: 30, tiers: defaultRebateTiers(), useGame: 'slot', lastResult: null, stdResult: null },
+    agent: {
+      sharePct: 1,
+      tiers: defaultAgentTiers(),
+      mix: { slot: 80, live: 20, sport: 0, card: 0 },
+      requireSelfBet: true,
+      factor: 1,
+      turnover: 1,
+      lastResult: null,
+      stdResult: null,
+    },
+    redPacket: { sharePct: 10, slots: 9, slotAmount: 350_000, slotCount: 350, tiers: defaultRedPacketTiers(), lastResult: null, stdResult: null },
     skyBox: { sharePct: 10, tiers: defaultSkyBoxTiers(), hitRate: 23, lastResult: null, stdResult: null },
     newbie: { sharePct: 10, stages: defaultNewbieStages(), turnoverMode: 'bonus', turnover: 3, claimRate: 100, lastResult: null, stdResult: null },
   },
@@ -439,6 +576,64 @@ function loadConfig(siteId: string): ForecastConfig {
       if (Array.isArray(db.tiers) && db.tiers.length > 0) c.tiers = db.tiers.map((x: any) => ({ bet: num(x?.bet, 0), reward: num(x?.reward, 0) }))
       c.lastResult = db.lastResult && typeof db.lastResult === 'object' ? db.lastResult : null
       c.stdResult = db.stdResult && typeof db.stdResult === 'object' ? db.stdResult : null
+    }
+    const sw = saved.shareWheel
+    if (sw && typeof sw === 'object') {
+      const c = cfg.shareWheel
+      c.sharePct = num(sw.sharePct, c.sharePct)
+      c.claimsPerDay = num(sw.claimsPerDay, c.claimsPerDay)
+      c.amount = num(sw.amount, c.amount)
+    }
+    const rb2 = saved.activities?.rebate
+    if (rb2) {
+      const c = cfg.activities.rebate
+      c.sharePct = num(rb2.sharePct, c.sharePct)
+      if (REBATE_GAMES.some((g) => g.key === rb2.useGame)) c.useGame = rb2.useGame
+      if (Array.isArray(rb2.tiers) && rb2.tiers.length > 0) {
+        c.tiers = rb2.tiers.map((x: any) => ({
+          bet: num(x?.bet, 0),
+          rates: Object.fromEntries(REBATE_GAMES.map((g) => [g.key, num(x?.rates?.[g.key], 0)])) as Record<RebateGame, number>,
+        }))
+      }
+      c.lastResult = rb2.lastResult && typeof rb2.lastResult === 'object' ? rb2.lastResult : null
+      c.stdResult = rb2.stdResult && typeof rb2.stdResult === 'object' ? rb2.stdResult : null
+    }
+    const ag = saved.activities?.agent
+    if (ag) {
+      const c = cfg.activities.agent
+      c.sharePct = num(ag.sharePct, c.sharePct)
+      c.factor = num(ag.factor, c.factor)
+      c.turnover = num(ag.turnover, c.turnover)
+      c.requireSelfBet = ag.requireSelfBet !== false
+      for (const g of AGENT_GAMES) c.mix[g.key] = num(ag.mix?.[g.key], c.mix[g.key])
+      if (Array.isArray(ag.tiers) && ag.tiers.length > 0) {
+        c.tiers = ag.tiers.map((x: any) => ({
+          bet: num(x?.bet, 0),
+          rates: Object.fromEntries(AGENT_GAMES.map((g) => [g.key, num(x?.rates?.[g.key], 0)])) as Record<AgentGame, number>,
+        }))
+      }
+      c.lastResult = ag.lastResult && typeof ag.lastResult === 'object' ? ag.lastResult : null
+      c.stdResult = ag.stdResult && typeof ag.stdResult === 'object' ? ag.stdResult : null
+    }
+    const rp = saved.activities?.redPacket
+    if (rp) {
+      const c = cfg.activities.redPacket
+      c.sharePct = num(rp.sharePct, c.sharePct)
+      c.slots = num(rp.slots, c.slots)
+      c.slotAmount = num(rp.slotAmount, c.slotAmount)
+      c.slotCount = num(rp.slotCount, c.slotCount)
+      if (Array.isArray(rp.tiers) && rp.tiers.length > 0) {
+        c.tiers = rp.tiers.map((x: any) => ({
+          recharge: num(x?.recharge, 0),
+          min: num(x?.min, 0),
+          max: num(x?.max, 0),
+          dayLimit: num(x?.dayLimit, 0),
+          slotLimit: num(x?.slotLimit, 0),
+          perUser: num(x?.perUser, 0),
+        }))
+      }
+      c.lastResult = rp.lastResult && typeof rp.lastResult === 'object' ? rp.lastResult : null
+      c.stdResult = rp.stdResult && typeof rp.stdResult === 'object' ? rp.stdResult : null
     }
     const sb = saved.activities?.skyBox
     if (sb) {
