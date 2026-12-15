@@ -1011,9 +1011,12 @@ export class Tab5Controller {
     vipUpgrade?: { betField?: string } | boolean | null,
     dailyBet?: { minBet?: number; betField?: string; metric?: string } | null,
     /** 新人存款：查到第几笔充值（0 = 不是新人存款） */
-    newbie = 0
+    newbie = 0,
+    /** 天降宝箱：当天充值 ≥ minRecharge 的会员 */
+    skyBox: { minRecharge?: number } | null = null
   ) {
-    const daily = this.db.dailyOp.getRange(startDate, endDate).map((r) => ({ date: r.reportDate, recharge: r.totalDeposit }))
+    // rechargeGift = 充值赠送（笔笔充）
+    const daily = this.db.dailyOp.getRange(startDate, endDate).map((r) => ({ date: r.reportDate, recharge: r.totalDeposit, rechargeGift: r.rechargeGift }))
     // 只要每天的总充值（算平均日充值用）
     if (rechargeOnly) return { daily }
     // 新人存款：每一笔是会员第几笔充值（前 5 笔）+ 同期实际发的新人福利充值
@@ -1026,6 +1029,20 @@ export class Tab5Controller {
     for (let d = startDate; d <= endDate && d <= today; d = addDaysToDate(d, 1)) if (!synced.has(d)) missingDays.push(d)
     // 补拉：没拉的天 + 最近 3 天（后台还会更新）都重拉
     if (sync) void this.syncUserDailyBets(startDate, endDate > today ? today : endDate, 'Tab6 同步')
+    // 天降宝箱：每个会员每天的充值（只要够最低档的天）+ 同期实际发放（优惠明细 6-53）
+    if (skyBox) {
+      return {
+        users: [],
+        dailyUsers: this.db.userDailyBets.getPeriodDailyLoss(startDate, endDate, Math.max(0.01, Number(skyBox.minRecharge) || 0), 'recharge'),
+        actualBox: this.db.rewards.skyBoxActual(startDate, endDate),
+        syncedDays: synced.size,
+        missingDays,
+        syncing: !!this.userBetSyncing,
+        syncText: this.userBetSyncText,
+        maxDays: USER_BET_MAX_DAYS,
+        daily,
+      }
+    }
     // 每日累计投注 / 亏损 / 充值：每个会员每天的打码或亏损（只要够最低一档的天）+ 同期实际发放（任务中心 10-31 / 10-36，按投注日期）
     if (dailyBet) {
       const metric = dailyBet.metric === 'loss' || dailyBet.metric === 'recharge' ? dailyBet.metric : 'bet'
@@ -4975,7 +4992,10 @@ export class Tab5Controller {
         break
       // 活动预测：会员打码量（VIP 周 / 月俸禄）、每天总充值
       case 'forecast':
-        data = this.getForecastData(startDate, endDate, !!input.filters?.sync, !!input.filters?.rechargeOnly, input.filters?.checkin, !!input.filters?.patron, input.filters?.vipUpgrade, input.filters?.dailyBet && typeof input.filters.dailyBet === 'object' ? input.filters.dailyBet : null, input.filters?.newbie === true ? 5 : Math.max(0, Number(input.filters?.newbie) || 0))
+        data = this.getForecastData(startDate, endDate, !!input.filters?.sync, !!input.filters?.rechargeOnly, input.filters?.checkin, !!input.filters?.patron, input.filters?.vipUpgrade, input.filters?.dailyBet && typeof input.filters.dailyBet === 'object' ? input.filters.dailyBet : null,
+          input.filters?.newbie === true ? 5 : Math.max(0, Number(input.filters?.newbie) || 0),
+          input.filters?.skyBox && typeof input.filters.skyBox === 'object' ? input.filters.skyBox : null
+        )
         break
     }
 

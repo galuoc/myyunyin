@@ -9,7 +9,20 @@ import Tab6VipUpgradeTool from './Tab6VipUpgradeTool.vue'
 import Tab6VipOverview from './Tab6VipOverview.vue'
 import Tab6DailyBetTool from './Tab6DailyBetTool.vue'
 import Tab6NewbieTool from './Tab6NewbieTool.vue'
-import { ACTIVITY_DEFS, PERIOD_DAYS, activityDailyBudgetFor, addDays, dailyBonusBudget, todayUtc7, useForecastConfig, type ActivityId } from './forecastStore'
+import Tab6SkyBoxTool from './Tab6SkyBoxTool.vue'
+import {
+  ACTIVITY_DEFS,
+  PERIOD_DAYS,
+  WEEKDAY_LABELS,
+  activityDailyBudgetFor,
+  addDays,
+  dailyBonusBudget,
+  rechargeBonusAvgPct,
+  rechargeBonusDaily,
+  todayUtc7,
+  useForecastConfig,
+  type ActivityId,
+} from './forecastStore'
 
 /**
  * 活动预测：上面填平均日总充值和活动彩金占比（总预算），下面每个活动一个工具页（先做 VIP 周 / 月俸禄），
@@ -79,7 +92,9 @@ async function fillAvgRecharge() {
 
 // ===== 预测统计 =====
 const bonusDaily = computed(() => dailyBonusBudget(cfg.value))
-const totalShare = computed(() => ACTIVITY_DEFS.reduce((s, d) => s + (Number(cfg.value.activities[d.id].sharePct) || 0), 0))
+const totalShare = computed(
+  () => ACTIVITY_DEFS.reduce((s, d) => s + (Number(cfg.value.activities[d.id].sharePct) || 0), 0) + (Number(cfg.value.rechargeBonus.sharePct) || 0)
+)
 const summaryRows = computed(() =>
   ACTIVITY_DEFS.map((d) => {
     const a = cfg.value.activities[d.id]
@@ -100,8 +115,41 @@ const summaryRows = computed(() =>
     }
   })
 )
-const sumDailyBudget = computed(() => summaryRows.value.reduce((s, r) => s + r.daily, 0))
-const sumResultDaily = computed(() => summaryRows.value.reduce((s, r) => s + (r.resultDaily ?? 0), 0))
+// 笔笔充：没有工具页，按平均日总充值 × 平均赠送比例直接算
+const rbBudget = computed(() => (bonusDaily.value * (Number(cfg.value.rechargeBonus.sharePct) || 0)) / 100)
+const rbDaily = computed(() => rechargeBonusDaily(cfg.value))
+const rbAvgPct = computed(() => rechargeBonusAvgPct(cfg.value.rechargeBonus))
+/** 近 28 天（4 个完整星期）日运营报表的实际充值赠送，对照用 */
+const rbActual = ref<{ days: number; gift: number; recharge: number; mdGift: number; mdRecharge: number; mdDays: number } | null>(null)
+async function loadRbActual() {
+  const endDate = addDays(todayUtc7(), -1)
+  const startDate = addDays(endDate, -27)
+  try {
+    const res: any = await window.browserAPI.tab6.queryAnalytics({ menu: 'forecast', startDate, endDate, filters: { rechargeOnly: true } })
+    const list: { date: string; recharge: number; rechargeGift?: number }[] = (res?.data?.daily ?? []).filter((d: any) => Number(d.recharge) > 0)
+    if (!list.length || list[0].rechargeGift === undefined) return
+    const a = { days: list.length, gift: 0, recharge: 0, mdGift: 0, mdRecharge: 0, mdDays: 0 }
+    for (const d of list) {
+      a.gift += Number(d.rechargeGift) || 0
+      a.recharge += Number(d.recharge) || 0
+      if (new Date(`${d.date}T00:00:00Z`).getUTCDay() === cfg.value.rechargeBonus.memberWeekday) {
+        a.mdGift += Number(d.rechargeGift) || 0
+        a.mdRecharge += Number(d.recharge) || 0
+        a.mdDays++
+      }
+    }
+    rbActual.value = a
+  } catch {}
+}
+watch(
+  [() => tab.value === 'summary', () => cfg.value.rechargeBonus.memberWeekday],
+  ([on]) => {
+    if (on) void loadRbActual()
+  },
+  { immediate: true }
+)
+const sumDailyBudget = computed(() => summaryRows.value.reduce((s, r) => s + r.daily, 0) + rbBudget.value)
+const sumResultDaily = computed(() => summaryRows.value.reduce((s, r) => s + (r.resultDaily ?? 0), 0) + rbDaily.value)
 const fmtTime = (ts: number) => {
   const d = new Date(ts)
   const p = (n: number) => String(n).padStart(2, '0')
@@ -152,6 +200,7 @@ const fmtTime = (ts: number) => {
         <Tab6VipUpgradeTool v-else-if="d.id === 'vipUpgrade'" v-show="tab === d.id" :site-id="siteId" />
         <Tab6DailyBetTool v-else-if="d.id === 'dailyBet' || d.id === 'dailyLoss' || d.id === 'dailyRecharge'" v-show="tab === d.id" :site-id="siteId" :activity-id="d.id" />
         <Tab6NewbieTool v-else-if="d.id === 'newbie'" v-show="tab === d.id" :site-id="siteId" />
+        <Tab6SkyBoxTool v-else-if="d.id === 'skyBox'" v-show="tab === d.id" :site-id="siteId" />
         <Tab6VipSalaryTool v-else-if="d.id === 'vipWeekly' || d.id === 'vipMonthly'" v-show="tab === d.id" :site-id="siteId" :activity-id="d.id" />
       </template>
     </template>
@@ -167,6 +216,7 @@ const fmtTime = (ts: number) => {
       <Tab6DailyBetTool std :site-id="siteId" activity-id="dailyLoss" />
       <Tab6DailyBetTool std :site-id="siteId" activity-id="dailyRecharge" />
       <Tab6NewbieTool std :site-id="siteId" />
+      <Tab6SkyBoxTool std :site-id="siteId" />
     </template>
     <Tab6VipOverview v-if="stdOn" v-show="tab === 'vip'" :site-id="siteId" />
 
@@ -223,6 +273,33 @@ const fmtTime = (ts: number) => {
               <td class="text-right mono">{{ pctText(r.rechargeRatio) }}</td>
               <td><button class="btn-mini" @click="markOpened(r.id)">去测算</button></td>
             </tr>
+            <tr>
+              <td class="font-bold">🔁 笔笔充</td>
+              <td class="text-right"><input v-model.lazy.number="cfg.rechargeBonus.sharePct" type="number" min="0" step="0.5" class="fc-cell-input" style="width: 80px" /> %</td>
+              <td class="text-right mono">{{ money(rbBudget) }}</td>
+              <td class="text-right mono">{{ money(rbBudget) }}<span class="fc-hint">/天</span></td>
+              <td>
+                <span class="fc-hint">每笔送充值的</span>
+                <input v-model.lazy.number="cfg.rechargeBonus.pct" type="number" min="0" step="0.1" class="fc-cell-input" style="width: 60px" />
+                <span class="fc-hint">%，会员日</span>
+                <select v-model.number="cfg.rechargeBonus.memberWeekday" class="fc-input">
+                  <option v-for="(w, i) in WEEKDAY_LABELS" :key="i" :value="i">{{ w }}</option>
+                </select>
+                <input v-model.lazy.number="cfg.rechargeBonus.memberDayPct" type="number" min="0" step="0.1" class="fc-cell-input" style="width: 60px" />
+                <span class="fc-hint">%</span>
+                <div v-if="rbActual" class="fc-hint">
+                  近 {{ rbActual.days }} 天实际（日报表充值赠送）日均 {{ money(rbActual.gift / rbActual.days) }}，占充值
+                  {{ pctText(rbActual.recharge > 0 ? rbActual.gift / rbActual.recharge : null) }}；{{ WEEKDAY_LABELS[cfg.rechargeBonus.memberWeekday] }}
+                  {{ pctText(rbActual.mdRecharge > 0 ? rbActual.mdGift / rbActual.mdRecharge : null) }}（{{ rbActual.mdDays }} 天）
+                </div>
+              </td>
+              <td class="text-right mono font-bold">{{ money(rbDaily) }}<span class="fc-hint">/天</span></td>
+              <td class="text-right mono">-</td>
+              <td class="text-right mono">{{ money(rbDaily) }}</td>
+              <td class="text-right mono" :class="{ 'fc-bad': rbBudget > 0 && rbDaily > rbBudget }">{{ pctText(rbBudget > 0 ? rbDaily / rbBudget : null) }}</td>
+              <td class="text-right mono">{{ pctText(rbAvgPct / 100) }}</td>
+              <td></td>
+            </tr>
           </tbody>
           <tfoot>
             <tr class="fc-total">
@@ -243,6 +320,7 @@ const fmtTime = (ts: number) => {
       </div>
       <div class="fc-note">
         每天预算 = 平均日充值 × 活动彩金占比 × 这个活动的占比，周俸禄用上周的平均日充值、月俸禄用上月的（日运营报表），其他用上面填的平均日总充值；每期预算按天、周 7 天、月 30 天算。
+        笔笔充 = 平均日总充值 × （6 天平时比例 + 1 天会员日比例）÷ 7，不用单独测算。
         测算按固定周期：周俸禄上周、月俸禄上月、其他昨天（打开这一页时在后台算，用的是各页面现在的规则），折合每天 = 派发 ÷ 周期天数。以后加的工具也会列在这里。
       </div>
     </div>

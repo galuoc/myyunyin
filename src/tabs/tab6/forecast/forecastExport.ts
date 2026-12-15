@@ -1,5 +1,5 @@
 import { buildWorksheetXml, triggerMultiSheetXlsxDownload, type ExcelCellItem } from '../../tab3/utils/excelExport'
-import { ACTIVITY_DEFS, newbieStageLabel, PATRON_TIER_LABELS, PERIOD_DAYS, activityDailyBudgetFor, dailyBonusBudget, type ForecastConfig } from './forecastStore'
+import { ACTIVITY_DEFS, WEEKDAY_LABELS, newbieStageLabel, rechargeBonusAvgPct, rechargeBonusDaily, PATRON_TIER_LABELS, PERIOD_DAYS, activityDailyBudgetFor, dailyBonusBudget, type ForecastConfig } from './forecastStore'
 
 /**
  * 活动预测导出成一个 Excel：第一页「预测汇总」（总预算 + 各活动预算和测算），第二页「VIP」（升级 / 周俸禄 / 月俸禄按等级并排），
@@ -57,6 +57,30 @@ export function exportForecastExcel(cfg: ForecastConfig, siteId: string) {
       res ? fmtTime(res.computedAt) : '',
     ]
   })
+  // 笔笔充：按平均日总充值 × 平均赠送比例直接算
+  {
+    const rb = cfg.rechargeBonus
+    const share = Number(rb.sharePct) || 0
+    const daily = (bonusDaily * share) / 100
+    const resDaily = rechargeBonusDaily(cfg)
+    sumShare += share
+    sumDaily += daily
+    sumResultDaily += resDaily
+    summaryRows.push([
+      '笔笔充',
+      P(share / 100),
+      r2(daily),
+      r2(daily),
+      '天',
+      `每笔 ${rb.pct}%，会员日${WEEKDAY_LABELS[rb.memberWeekday]} ${rb.memberDayPct}%（按平均日总充值算）`,
+      r2(resDaily),
+      null,
+      r2(resDaily),
+      P(daily > 0 ? resDaily / daily : null),
+      P(rechargeBonusAvgPct(rb) / 100),
+      '',
+    ])
+  }
   summaryRows.push([
     H('合计'),
     P(sumShare / 100),
@@ -292,6 +316,32 @@ export function exportForecastExcel(cfg: ForecastConfig, siteId: string) {
       ),
     })
   }
+
+  // ===== 天降宝箱 =====
+  const sb = cfg.activities.skyBox
+  sheets.push({
+    name: '天降宝箱',
+    xml: sheet(
+      '天降宝箱规则',
+      [
+        ['占活动彩金', P(sb.sharePct / 100)],
+        ['中奖率', P(sb.hitRate / 100)],
+        ['算法', '当天充值够档的会员 × 中奖率 × 这一档平均彩金（后台按 R 区间概率随机，本地还原不了，中奖率用同期实际校准）'],
+        ['测算', `${per(sb.stdResult)}，约 ${sb.stdResult?.users ?? 0} 次`],
+      ],
+      ['档', '充值下限', '充值上限', '彩金下限', '彩金上限', '测算次数（昨天）', '派发（昨天）'],
+      sb.tiers.map((t, i): Cell[] => [
+        `第 ${i + 1} 档`,
+        t.min,
+        t.max > 0 ? t.max : '不限',
+        t.bonusMin,
+        t.bonusMax,
+        sb.stdResult?.breakdown?.[i]?.count ?? null,
+        sb.stdResult?.breakdown?.[i]?.payout ?? null,
+      ]),
+      [10, 14, 14, 12, 12, 18, 16]
+    ),
+  })
 
   // ===== 新人存款 =====
   const nb = cfg.activities.newbie

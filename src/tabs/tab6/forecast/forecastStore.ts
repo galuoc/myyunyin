@@ -181,6 +181,29 @@ export type DailyTaskId = 'dailyBet' | 'dailyLoss' | 'dailyRecharge'
 export const defaultDailyTaskTiers = (id: DailyTaskId) =>
   id === 'dailyLoss' ? defaultDailyLossTiers() : id === 'dailyRecharge' ? defaultDailyRechargeTiers() : defaultDailyBetTiers()
 
+/** 天降宝箱一档：当天充值在 [min, max)（max 0 = 不限）→ 中了发 bonusMin ~ bonusMax 之间（按平均算） */
+export interface SkyBoxTier {
+  min: number
+  max: number
+  bonusMin: number
+  bonusMax: number
+}
+/**
+ * 天降宝箱：后台按「本轮 R% =（本轮下注 − 本轮派彩）÷ 本轮充值」和新 / 老用户的概率随机掉，本地只有每天的汇总，
+ * 一轮里的过程还原不了，所以按「充值够档的会员每天中的比例」（中奖率，用同期实际校准）算
+ */
+export interface SkyBoxConfig {
+  sharePct: number
+  tiers: SkyBoxTier[]
+  /** 中奖率（%）：当天充值够档的会员里有多少能拿到（每人每天最多 1 次） */
+  hitRate: number
+  lastResult: ForecastResult | null
+  /** 固定周期的测算（导出 / 预测统计用：周俸禄上周、月俸禄上月、其他昨天） */
+  stdResult: ForecastResult | null
+}
+/** 后台当前的天降宝箱充值档位 */
+export const defaultSkyBoxTiers = (): SkyBoxTier[] => [{ min: 10_000, max: 0, bonusMin: 2_000, bonusMax: 2_000 }]
+
 /** 新人存款一档：这一笔充值 ≥ 门槛 → 发这一档奖励（只发达到的最高一档） */
 export interface NewbieTier {
   deposit: number
@@ -211,17 +234,34 @@ export const defaultNewbieStages = (): NewbieTier[][] =>
   [NEWBIE_ALL, NEWBIE_ALL.slice(0, 7), NEWBIE_ALL, NEWBIE_ALL.slice(1), NEWBIE_ALL.slice(1)].map((list) => list.map(([deposit, reward]) => ({ deposit, reward })))
 
 export type VipActivityId = 'vipWeekly' | 'vipMonthly'
-export type ActivityId = VipActivityId | 'checkin' | 'patron' | 'vipUpgrade' | 'dailyBet' | 'dailyLoss' | 'dailyRecharge' | 'newbie'
+export type ActivityId = VipActivityId | 'checkin' | 'patron' | 'vipUpgrade' | 'dailyBet' | 'dailyLoss' | 'dailyRecharge' | 'newbie' | 'skyBox'
+
+/**
+ * 笔笔充：每笔充值送充值金额的 pct%，会员日（每周星期几）送 memberDayPct%；
+ * 后台日运营报表的「充值赠送」就是它。没有单独的工具页，只在预测统计里按平均日总充值算
+ */
+export interface RechargeBonusConfig {
+  sharePct: number
+  pct: number
+  memberDayPct: number
+  /** 会员日是星期几（0 = 周日，4 = 周四） */
+  memberWeekday: number
+}
+export const WEEKDAY_LABELS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
+/** 笔笔充平均每天：平均日总充值 × （6 天 × 平时% + 1 天 × 会员日%）÷ 7 */
+export const rechargeBonusAvgPct = (b: RechargeBonusConfig) => (6 * (Number(b.pct) || 0) + (Number(b.memberDayPct) || 0)) / 7
+export const rechargeBonusDaily = (c: ForecastConfig) => ((c.avgDailyRecharge ?? 0) * rechargeBonusAvgPct(c.rechargeBonus)) / 100
 
 export interface ForecastConfig {
   avgDailyRecharge: number | null
+  rechargeBonus: RechargeBonusConfig
   /** 总充值的百分之多少做活动彩金 */
   bonusPct: number
-  activities: { vipWeekly: VipSalaryConfig; vipMonthly: VipSalaryConfig; checkin: CheckinConfig; patron: PatronConfig; vipUpgrade: VipUpgradeConfig; dailyBet: DailyBetConfig; dailyLoss: DailyBetConfig; dailyRecharge: DailyBetConfig; newbie: NewbieConfig }
+  activities: { vipWeekly: VipSalaryConfig; vipMonthly: VipSalaryConfig; checkin: CheckinConfig; patron: PatronConfig; vipUpgrade: VipUpgradeConfig; dailyBet: DailyBetConfig; dailyLoss: DailyBetConfig; dailyRecharge: DailyBetConfig; newbie: NewbieConfig; skyBox: SkyBoxConfig }
 }
 
 /** 已做的活动工具；后面加养客等往这里加 */
-export const ACTIVITY_DEFS: { id: ActivityId; label: string; icon: string; period: 'day' | 'week' | 'month'; kind: 'vip' | 'checkin' | 'patron' | 'vipUpgrade' | 'dailyBet' | 'dailyLoss' | 'dailyRecharge' | 'newbie' }[] = [
+export const ACTIVITY_DEFS: { id: ActivityId; label: string; icon: string; period: 'day' | 'week' | 'month'; kind: 'vip' | 'checkin' | 'patron' | 'vipUpgrade' | 'dailyBet' | 'dailyLoss' | 'dailyRecharge' | 'newbie' | 'skyBox' }[] = [
   { id: 'vipUpgrade', label: 'VIP升级', icon: '⬆️', period: 'day', kind: 'vipUpgrade' },
   { id: 'vipWeekly', label: 'VIP周俸禄', icon: '📅', period: 'week', kind: 'vip' },
   { id: 'vipMonthly', label: 'VIP月俸禄', icon: '🗓️', period: 'month', kind: 'vip' },
@@ -231,6 +271,7 @@ export const ACTIVITY_DEFS: { id: ActivityId; label: string; icon: string; perio
   { id: 'dailyBet', label: '每日累计投注', icon: '🎯', period: 'day', kind: 'dailyBet' },
   { id: 'dailyLoss', label: '每日累计亏损', icon: '🛟', period: 'day', kind: 'dailyLoss' },
   { id: 'dailyRecharge', label: '每日累计充值', icon: '💳', period: 'day', kind: 'dailyRecharge' },
+  { id: 'skyBox', label: '天降宝箱', icon: '🎁', period: 'day', kind: 'skyBox' },
 ]
 
 /** 预算按多少天算一个周期 */
@@ -282,6 +323,7 @@ const defaultActivity = (id: VipActivityId, sharePct: number): VipSalaryConfig =
 const defaultConfig = (): ForecastConfig => ({
   avgDailyRecharge: null,
   bonusPct: 25,
+  rechargeBonus: { sharePct: 10, pct: 2, memberDayPct: 4, memberWeekday: 4 },
   activities: {
     vipWeekly: defaultActivity('vipWeekly', 10),
     vipMonthly: defaultActivity('vipMonthly', 10),
@@ -299,6 +341,7 @@ const defaultConfig = (): ForecastConfig => ({
     dailyBet: { sharePct: 10, betField: 'validBet', tiers: defaultDailyBetTiers(), turnover: 3, lastResult: null, stdResult: null },
     dailyLoss: { sharePct: 10, betField: 'validBet', tiers: defaultDailyLossTiers(), turnover: 3, lastResult: null, stdResult: null },
     dailyRecharge: { sharePct: 10, betField: 'validBet', tiers: defaultDailyRechargeTiers(), turnover: 3, lastResult: null, stdResult: null },
+    skyBox: { sharePct: 10, tiers: defaultSkyBoxTiers(), hitRate: 23, lastResult: null, stdResult: null },
     newbie: { sharePct: 10, stages: defaultNewbieStages(), turnoverMode: 'bonus', turnover: 3, claimRate: 100, lastResult: null, stdResult: null },
   },
 })
@@ -312,6 +355,14 @@ function loadConfig(siteId: string): ForecastConfig {
     if (!saved || typeof saved !== 'object') return cfg
     cfg.avgDailyRecharge = typeof saved.avgDailyRecharge === 'number' ? saved.avgDailyRecharge : null
     cfg.bonusPct = num(saved.bonusPct, 25)
+    const rb = saved.rechargeBonus
+    if (rb && typeof rb === 'object') {
+      const c = cfg.rechargeBonus
+      c.sharePct = num(rb.sharePct, c.sharePct)
+      c.pct = num(rb.pct, c.pct)
+      c.memberDayPct = num(rb.memberDayPct, c.memberDayPct)
+      c.memberWeekday = Math.min(6, Math.max(0, Math.floor(num(rb.memberWeekday, c.memberWeekday))))
+    }
     for (const id of ['vipWeekly', 'vipMonthly'] as const) {
       const a = saved.activities?.[id]
       if (!a) continue
@@ -388,6 +439,17 @@ function loadConfig(siteId: string): ForecastConfig {
       if (Array.isArray(db.tiers) && db.tiers.length > 0) c.tiers = db.tiers.map((x: any) => ({ bet: num(x?.bet, 0), reward: num(x?.reward, 0) }))
       c.lastResult = db.lastResult && typeof db.lastResult === 'object' ? db.lastResult : null
       c.stdResult = db.stdResult && typeof db.stdResult === 'object' ? db.stdResult : null
+    }
+    const sb = saved.activities?.skyBox
+    if (sb) {
+      const c = cfg.activities.skyBox
+      c.sharePct = num(sb.sharePct, c.sharePct)
+      c.hitRate = num(sb.hitRate, c.hitRate)
+      if (Array.isArray(sb.tiers) && sb.tiers.length > 0) {
+        c.tiers = sb.tiers.map((x: any) => ({ min: num(x?.min, 0), max: num(x?.max, 0), bonusMin: num(x?.bonusMin, 0), bonusMax: num(x?.bonusMax, 0) }))
+      }
+      c.lastResult = sb.lastResult && typeof sb.lastResult === 'object' ? sb.lastResult : null
+      c.stdResult = sb.stdResult && typeof sb.stdResult === 'object' ? sb.stdResult : null
     }
     const nb = saved.activities?.newbie
     if (nb) {

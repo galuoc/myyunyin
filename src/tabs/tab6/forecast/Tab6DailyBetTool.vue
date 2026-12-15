@@ -330,7 +330,8 @@ const diffText = (a: number, b: number) => `${a - b > 0 ? '+' : ''}${money(a - b
         <button class="btn-mini" @click="period = periodOf(todayUtc7())">{{ thisLabel }}</button>
         <span v-if="isCurrentPeriod" class="fc-tag gray">{{ thisLabel }}还没过完，只算到现在</span>
         <span v-if="isBet" class="fc-label fc-right">打码口径</span>
-        <span v-else class="fc-hint fc-right">亏损 = 当天输赢取负（会员输的钱）</span>
+        <span v-else-if="isLoss" class="fc-hint fc-right">亏损 = 当天输赢取负（会员输的钱）</span>
+        <span v-else class="fc-hint fc-right">充值 = 当天成功充值合计</span>
         <div v-if="isBet" class="fc-seg">
           <button :class="{ active: act.betField === 'validBet' }" @click="act.betField = 'validBet'">有效投注</button>
           <button :class="{ active: act.betField === 'bet' }" @click="act.betField = 'bet'">打码量 (bet)</button>

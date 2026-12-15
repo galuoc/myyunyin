@@ -288,6 +288,19 @@ export class RewardRepository {
     return rows.map((r) => ({ date: String(r.d), amount: Number(r.amt), count: Number(r.n), users: Number(r.u) }))
   }
 
+  /** 天降宝箱（活动领取-神秘彩金宝箱 6-53）每天实际发放：次数、人数、金额（排除测试会员） */
+  public skyBoxActual(startDate: string, endDate: string) {
+    const rows: any[] = this.db
+      .prepare(
+        `SELECT event_date AS d, COUNT(*) AS n, COUNT(DISTINCT user_id) AS u, COALESCE(SUM(prize_amount), 0) AS amt FROM rewards
+         WHERE task_type = 6 AND task_son_type = 53 AND prize_amount > 0 AND event_date >= ? AND event_date <= ?
+           AND user_id NOT IN (SELECT user_id FROM users WHERE is_test = 1)
+         GROUP BY 1`
+      )
+      .all(startDate, endDate)
+    return rows.map((r) => ({ date: String(r.d), count: Number(r.n), users: Number(r.u), amount: Number(Number(r.amt).toFixed(2)) }))
+  }
+
   /** 某个大类 / 小类在创建日期段内的条数、会员数、金额（排除测试会员） */
   public sumByTypeAndDate(taskType: number, taskSonType: number, startDate: string, endDate: string) {
     const row: any = this.db
