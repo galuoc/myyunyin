@@ -1,5 +1,5 @@
 import { buildWorksheetXml, triggerMultiSheetXlsxDownload, type ExcelCellItem } from '../../tab3/utils/excelExport'
-import { ACTIVITY_DEFS, NEWBIE_STAGE_LABELS, PATRON_TIER_LABELS, PERIOD_DAYS, activityDailyBudgetFor, dailyBonusBudget, type ForecastConfig } from './forecastStore'
+import { ACTIVITY_DEFS, newbieStageLabel, PATRON_TIER_LABELS, PERIOD_DAYS, activityDailyBudgetFor, dailyBonusBudget, type ForecastConfig } from './forecastStore'
 
 /**
  * 活动预测导出成一个 Excel：第一页「预测汇总」（总预算 + 各活动预算和测算），第二页「VIP」（升级 / 周俸禄 / 月俸禄按等级并排），
@@ -257,18 +257,21 @@ export function exportForecastExcel(cfg: ForecastConfig, siteId: string) {
   })
 
   // ===== 每日累计投注 / 亏损 =====
-  for (const id of ['dailyBet', 'dailyLoss'] as const) {
+  for (const id of ['dailyBet', 'dailyLoss', 'dailyRecharge'] as const) {
     const db = cfg.activities[id]
     const isLoss = id === 'dailyLoss'
-    const name = isLoss ? '每日累计亏损' : '每日累计投注'
-    const m = isLoss ? '亏损' : '打码'
+    const isRecharge = id === 'dailyRecharge'
+    const name = isLoss ? '每日累计亏损' : isRecharge ? '每日累计充值' : '每日累计投注'
+    const m = isLoss ? '亏损' : isRecharge ? '充值' : '打码'
     sheets.push({
       name,
       xml: sheet(
         `${name}规则`,
         [
           ['占活动彩金', P(db.sharePct / 100)],
-          [isLoss ? '亏损口径' : '打码口径', isLoss ? '当天输赢取负（会员输的钱）' : db.betField === 'validBet' ? '有效投注' : '打码量 (bet)'],
+          isRecharge
+            ? ['充值口径', '当天成功充值合计']
+            : [isLoss ? '亏损口径' : '打码口径', isLoss ? '当天输赢取负（会员输的钱）' : db.betField === 'validBet' ? '有效投注' : '打码量 (bet)'],
           ['领取方式', `当天${m}够哪一档发哪一档，只发最高一档，第二天发`],
           ['彩金流水倍数', `${db.turnover} 倍`],
           ['测算', `${per(db.stdResult)}，${db.stdResult?.users ?? 0} 人领取`],
@@ -296,7 +299,7 @@ export function exportForecastExcel(cfg: ForecastConfig, siteId: string) {
   nb.stages.forEach((st, si) => {
     st.forEach((t, ti) => {
       nbRows.push([
-        ti === 0 ? NEWBIE_STAGE_LABELS[si] ?? `第 ${si + 1} 笔` : '',
+        ti === 0 ? newbieStageLabel(si) : '',
         t.deposit,
         t.reward,
         P(t.deposit > 0 ? t.reward / t.deposit : null),

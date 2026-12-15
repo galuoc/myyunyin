@@ -3,7 +3,8 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { formatNumberWithCommas } from '../../tab3/utils/formatters'
 import { useVirtualRows } from '../../../composables/useVirtualRows'
 import {
-  NEWBIE_STAGE_LABELS,
+  NEWBIE_MAX_STAGES,
+  newbieStageLabel,
   activityDailyBudget,
   addDays,
   daysBetween,
@@ -16,7 +17,7 @@ import {
 } from './forecastStore'
 
 /**
- * 新人存款测算：会员第 1 ~ 5 笔成功充值，按这一笔是第几笔用对应的档位，金额够哪一档发哪一档（只发最高一档），充值时马上发。
+ * 新人存款测算：会员前几笔（默认 5 笔，可以改）成功充值，按这一笔是第几笔用对应的档位，金额够哪一档发哪一档（只发最高一档），充值时马上发。
  * 拿一段时间的充值记录按规则算，乘领取率（充了没领的本地判断不了），和优惠明细里实际的新人福利充值（9-0）对照
  */
 
@@ -76,7 +77,7 @@ async function load() {
   error.value = ''
   const [startDate, endDate] = period.value
   try {
-    const res: any = await window.browserAPI.tab6.queryAnalytics({ menu: 'forecast', startDate, endDate, filters: { newbie: true } })
+    const res: any = await window.browserAPI.tab6.queryAnalytics({ menu: 'forecast', startDate, endDate, filters: { newbie: act.value.stages.length } })
     if (my !== seq) return
     if (!res?.ok) {
       throw new Error(
@@ -91,7 +92,8 @@ async function load() {
     if (my === seq) loading.value = false
   }
 }
-watch(period, () => void load(), { immediate: true })
+// 存款次数变了要重新查（后台只查到第几笔）
+watch([period, () => act.value.stages.length], () => void load(), { immediate: true })
 onBeforeUnmount(() => {
   seq++
 })
@@ -177,7 +179,7 @@ watch(
       recharge: periodRecharge.value,
       computedAt: Date.now(),
       breakdown: sim.value.perStage.map((x, i) => ({
-        label: NEWBIE_STAGE_LABELS[i] ?? `第 ${i + 1} 笔`,
+        label: newbieStageLabel(i),
         count: Math.round(x.count * claim.value),
         payout: Number((x.raw * claim.value).toFixed(2)),
       })),
@@ -198,9 +200,21 @@ function addTier(si: number) {
 function removeTier(si: number) {
   if (act.value.stages[si].length > 1) act.value.stages[si].pop()
 }
+/** 加一存：照最后一存的档位 */
+function addStage() {
+  const list = act.value.stages
+  if (list.length >= NEWBIE_MAX_STAGES) return
+  list.push((list[list.length - 1] ?? [{ deposit: 10_000, reward: 0 }]).map((t) => ({ ...t })))
+}
+function removeStage() {
+  const list = act.value.stages
+  if (list.length <= 1 || !confirm(`删掉${newbieStageLabel(list.length - 1)}？`)) return
+  list.pop()
+}
 /** 把首存的档位复制到其他几笔 */
 function copyFirst() {
-  if (!confirm('把首存的档位复制到二存 ~ 五存？')) return
+  if (act.value.stages.length <= 1) return
+  if (!confirm(`把首存的档位复制到二存 ~ ${newbieStageLabel(act.value.stages.length - 1)}？`)) return
   act.value.stages = act.value.stages.map((s, i) => (i === 0 ? s : act.value.stages[0].map((t) => ({ ...t }))))
 }
 
@@ -303,14 +317,19 @@ const diffText = (a: number, b: number) => `${a - b > 0 ? '+' : ''}${money(a - b
       <div class="panel-header">
         <span>📐 新人存款规则（这一笔是第几笔充值用哪张表，金额够哪一档发哪一档，只发最高一档；改了马上重算并自动保存）</span>
         <div class="header-tools">
-          <button class="btn-mini" @click="copyFirst">首存档位复制到其他</button>
+          <span class="fc-hint">活动到第</span>
+          <button class="btn-mini" :disabled="act.stages.length <= 1" @click="removeStage">－</button>
+          <b class="mono">{{ act.stages.length }}</b>
+          <button class="btn-mini" :disabled="act.stages.length >= NEWBIE_MAX_STAGES" @click="addStage">＋</button>
+          <span class="fc-hint">存（最多 {{ NEWBIE_MAX_STAGES }}）</span>
+          <button class="btn-mini" :disabled="act.stages.length <= 1" @click="copyFirst">首存档位复制到其他</button>
           <button class="btn-mini" @click="resetRules">恢复后台规则</button>
         </div>
       </div>
       <div class="nb-grid">
         <div v-for="(st, si) in act.stages" :key="si" class="nb-stage">
           <div class="nb-stage-head">
-            <b>{{ NEWBIE_STAGE_LABELS[si] ?? `第 ${si + 1} 笔` }}</b>
+            <b>{{ newbieStageLabel(si) }}</b>
             <span class="fc-hint">
               {{ formatNumberWithCommas(Math.round((sim.perStage[si]?.count || 0) * claim)) }} 笔 · {{ money((sim.perStage[si]?.raw || 0) * claim) }}
             </span>
@@ -340,7 +359,7 @@ const diffText = (a: number, b: number) => `${a - b > 0 ? '+' : ''}${money(a - b
         </div>
       </div>
       <div class="fc-note">
-        会员第 1 ~ 5 笔成功充值（按完成时间排），这一笔金额够哪一档就发哪一档，只发最高一档，充值时马上发；测试会员不算，首存不在本地充值记录里的会员（第几笔数不准）不算。
+        会员第 1 ~ {{ act.stages.length }} 笔成功充值（按完成时间排），这一笔金额够哪一档就发哪一档，只发最高一档，充值时马上发；测试会员不算，首存不在本地充值记录里的会员（第几笔数不准）不算。
         笔数是按规则全部应发的；有些会员充了没领（比如没参加活动、连着充值第二笔没算），本地判断不了，所以派发再乘领取率，可以点「用同期实际」按优惠明细校准。
       </div>
     </div>
@@ -391,7 +410,7 @@ const diffText = (a: number, b: number) => `${a - b > 0 ? '+' : ''}${money(a - b
         </div>
         <div class="nb-grid">
           <div v-for="(st, si) in suggestion.list" :key="si" class="nb-stage">
-            <div class="nb-stage-head"><b>{{ NEWBIE_STAGE_LABELS[si] ?? `第 ${si + 1} 笔` }}</b></div>
+            <div class="nb-stage-head"><b>{{ newbieStageLabel(si) }}</b></div>
             <table class="data-table">
               <thead>
                 <tr>
@@ -444,7 +463,7 @@ const diffText = (a: number, b: number) => `${a - b > 0 ? '+' : ''}${money(a - b
                 <td class="mono">{{ r.date }}</td>
                 <td class="mono">{{ r.userId }}</td>
                 <td>{{ r.account }}</td>
-                <td>{{ NEWBIE_STAGE_LABELS[r.nth - 1] }}</td>
+                <td>{{ newbieStageLabel(r.nth - 1) }}</td>
                 <td class="text-right mono">{{ money(r.amount) }}</td>
                 <td class="text-right mono">第 {{ r.tier + 1 }} 档</td>
                 <td class="text-right mono font-bold">{{ money(r.reward) }}</td>

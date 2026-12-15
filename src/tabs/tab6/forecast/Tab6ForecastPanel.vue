@@ -150,7 +150,7 @@ const fmtTime = (ts: number) => {
         <Tab6CheckinTool v-if="d.id === 'checkin'" v-show="tab === d.id" :site-id="siteId" />
         <Tab6PatronTool v-else-if="d.id === 'patron'" v-show="tab === d.id" :site-id="siteId" />
         <Tab6VipUpgradeTool v-else-if="d.id === 'vipUpgrade'" v-show="tab === d.id" :site-id="siteId" />
-        <Tab6DailyBetTool v-else-if="d.id === 'dailyBet' || d.id === 'dailyLoss'" v-show="tab === d.id" :site-id="siteId" :activity-id="d.id" />
+        <Tab6DailyBetTool v-else-if="d.id === 'dailyBet' || d.id === 'dailyLoss' || d.id === 'dailyRecharge'" v-show="tab === d.id" :site-id="siteId" :activity-id="d.id" />
         <Tab6NewbieTool v-else-if="d.id === 'newbie'" v-show="tab === d.id" :site-id="siteId" />
         <Tab6VipSalaryTool v-else-if="d.id === 'vipWeekly' || d.id === 'vipMonthly'" v-show="tab === d.id" :site-id="siteId" :activity-id="d.id" />
       </template>
@@ -165,6 +165,7 @@ const fmtTime = (ts: number) => {
       <Tab6PatronTool std :site-id="siteId" />
       <Tab6DailyBetTool std :site-id="siteId" activity-id="dailyBet" />
       <Tab6DailyBetTool std :site-id="siteId" activity-id="dailyLoss" />
+      <Tab6DailyBetTool std :site-id="siteId" activity-id="dailyRecharge" />
       <Tab6NewbieTool std :site-id="siteId" />
     </template>
     <Tab6VipOverview v-if="stdOn" v-show="tab === 'vip'" :site-id="siteId" />

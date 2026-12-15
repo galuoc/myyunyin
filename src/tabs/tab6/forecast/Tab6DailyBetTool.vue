@@ -17,7 +17,7 @@ import {
 
 /**
  * 每日累计投注 / 每日累计亏损测算：会员当天（UTC+7）打码（亏损 = −输赢）≥ 某一档门槛就发这一档奖励，只发达到的最高一档（不叠加），第二天 00:15 左右发。
- * 拿一段时间每个会员每天的打码 / 亏损按规则算派发，和优惠明细里实际发的（任务中心 10-31 / 10-36，按发放日期 − 1 天对回投注日期）对照
+ * 拿一段时间每个会员每天的打码 / 亏损 / 充值按规则算派发，和优惠明细里实际发的（任务中心 10-31 / 10-36 / 10-29，按发放日期 − 1 天对回投注日期）对照
  */
 
 const props = defineProps<{ siteId: string; activityId: DailyTaskId; /** 固定周期测算（不显示界面，结果写到 stdResult，预测统计 / 导出用） */ std?: boolean }>()
@@ -25,9 +25,15 @@ const props = defineProps<{ siteId: string; activityId: DailyTaskId; /** 固定�
 const cfg = useForecastConfig(props.siteId)
 const act = computed(() => cfg.value.activities[props.activityId])
 const isLoss = computed(() => props.activityId === 'dailyLoss')
-/** 门槛叫什么：打码 / 亏损 */
-const metric = computed(() => (isLoss.value ? '亏损' : '打码'))
-const title = computed(() => (isLoss.value ? '每日累计亏损' : '每日累计投注'))
+const isRecharge = computed(() => props.activityId === 'dailyRecharge')
+/** 按打码算（有打码口径可选） */
+const isBet = computed(() => !isLoss.value && !isRecharge.value)
+/** 门槛叫什么：打码 / 亏损 / 充值 */
+const metric = computed(() => (isLoss.value ? '亏损' : isRecharge.value ? '充值' : '打码'))
+const title = computed(() => (isLoss.value ? '每日累计亏损' : isRecharge.value ? '每日累计充值' : '每日累计投注'))
+const icon = computed(() => (isLoss.value ? '🛟' : isRecharge.value ? '💳' : '🎯'))
+/** 优惠明细里的任务类型 */
+const taskCode = computed(() => (isLoss.value ? '10-36' : isRecharge.value ? '10-29' : '10-31'))
 
 interface DailyUser {
   userId: string
@@ -100,7 +106,7 @@ async function load(sync = false) {
       endDate,
       filters: {
         sync,
-        dailyBet: { minBet: Number.isFinite(minBet.value) ? minBet.value : 0, betField: act.value.betField, metric: isLoss.value ? 'loss' : 'bet' },
+        dailyBet: { minBet: Number.isFinite(minBet.value) ? minBet.value : 0, betField: act.value.betField, metric: isLoss.value ? 'loss' : isRecharge.value ? 'recharge' : 'bet' },
       },
     })
     if (startDate !== period.value[0]) return
@@ -303,7 +309,7 @@ const diffText = (a: number, b: number) => `${a - b > 0 ? '+' : ''}${money(a - b
   <div v-else class="fc-wrap">
     <div class="panel-card">
       <div class="panel-header">
-        <span>{{ isLoss ? '🛟' : '🎯' }} {{ title }} · 按每天{{ metric }}算</span>
+        <span>{{ icon }} {{ title }} · 按每天{{ metric }}算</span>
         <div class="header-tools">
           <button class="btn-mini" :disabled="loading || data?.syncing" title="让数据端马上从后台拉这段时间每天的会员投注（没拉过的天 + 最近 3 天），拉完自动刷新" @click="load(true)">
             {{ data?.syncing ? '⏳ 同步中...' : '⬇️ 同步本期投注' }}
@@ -323,9 +329,9 @@ const diffText = (a: number, b: number) => `${a - b > 0 ? '+' : ''}${money(a - b
         <button class="btn-mini" @click="period = lastPeriod()">{{ lastLabel }}</button>
         <button class="btn-mini" @click="period = periodOf(todayUtc7())">{{ thisLabel }}</button>
         <span v-if="isCurrentPeriod" class="fc-tag gray">{{ thisLabel }}还没过完，只算到现在</span>
-        <span v-if="!isLoss" class="fc-label fc-right">打码口径</span>
+        <span v-if="isBet" class="fc-label fc-right">打码口径</span>
         <span v-else class="fc-hint fc-right">亏损 = 当天输赢取负（会员输的钱）</span>
-        <div v-if="!isLoss" class="fc-seg">
+        <div v-if="isBet" class="fc-seg">
           <button :class="{ active: act.betField === 'validBet' }" @click="act.betField = 'validBet'">有效投注</button>
           <button :class="{ active: act.betField === 'bet' }" @click="act.betField = 'bet'">打码量 (bet)</button>
         </div>
@@ -357,7 +363,7 @@ const diffText = (a: number, b: number) => `${a - b > 0 ? '+' : ''}${money(a - b
         <div class="fc-kpi">
           <span>同期实际发放</span><b class="mono">{{ money(actual.payout) }}</b>
           <small>
-            {{ formatNumberWithCommas(actual.count) }} 次，测算差 {{ diffText(sim.payout, actual.payout) }}（优惠明细 {{ isLoss ? '10-36' : '10-31' }}，第二天发，已对回投注日期）
+            {{ formatNumberWithCommas(actual.count) }} 次，测算差 {{ diffText(sim.payout, actual.payout) }}（优惠明细 {{ taskCode }}，第二天发，已对回{{ metric }}日期）
           </small>
         </div>
         <div class="fc-kpi" :class="{ warn: budgetUse !== null && budgetUse > 1 }">

@@ -122,23 +122,24 @@ export class UserDailyBetRepository {
   }
 
   /**
-   * 每日累计亏损测算用：日期段内每个会员每天的亏损（= −输赢，只要亏损 ≥ minLoss 的天），
-   * days = 「日期:0:亏损,…」（和 getPeriodDaily 一样的格式）；排除测试会员
+   * 每日累计亏损 / 充值测算用：日期段内每个会员每天的亏损（= −输赢）或充值，只要 ≥ minValue 的天，
+   * days = 「日期:0:数值,…」（和 getPeriodDaily 一样的格式）；排除测试会员
    */
-  public getPeriodDailyLoss(startDate: string, endDate: string, minLoss: number) {
+  public getPeriodDailyLoss(startDate: string, endDate: string, minValue: number, metric: 'loss' | 'recharge' = 'loss') {
+    const expr = metric === 'recharge' ? 'recharge' : '-win_lose'
     const rows: any[] = this.db
       .prepare(
         `SELECT user_id AS userId, MAX(account) AS account, MAX(vip_level) AS vipLevel,
-                GROUP_CONCAT(date || ':0:' || ROUND(-win_lose, 2)) AS days
+                GROUP_CONCAT(date || ':0:' || ROUND(${expr}, 2)) AS days
          FROM (
            SELECT * FROM user_daily_bets
-           WHERE date >= ? AND date <= ? AND -win_lose >= ?
+           WHERE date >= ? AND date <= ? AND ${expr} >= ?
              AND user_id NOT IN (SELECT user_id FROM users WHERE is_test = 1)
            ORDER BY user_id, date
          )
          GROUP BY user_id`
       )
-      .all(startDate, endDate, minLoss)
+      .all(startDate, endDate, minValue)
     return rows.map((r) => ({
       userId: String(r.userId),
       account: String(r.account ?? ''),

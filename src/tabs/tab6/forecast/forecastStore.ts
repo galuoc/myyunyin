@@ -169,8 +169,17 @@ export const defaultDailyLossTiers = (): DailyBetTier[] => [
   { bet: 10_000_000, reward: 388_000 },
   { bet: 100_000_000, reward: 4_888_000 },
 ]
-export type DailyTaskId = 'dailyBet' | 'dailyLoss'
-export const defaultDailyTaskTiers = (id: DailyTaskId) => (id === 'dailyLoss' ? defaultDailyLossTiers() : defaultDailyBetTiers())
+/** 后台当前的每日累计充值规则（任务中心-每日累计充值 10-29，按优惠明细反推；bet 这里是充值门槛） */
+export const defaultDailyRechargeTiers = (): DailyBetTier[] => [
+  { bet: 30_000, reward: 200 },
+  { bet: 50_000, reward: 400 },
+  { bet: 100_000, reward: 800 },
+  { bet: 1_000_000, reward: 18_000 },
+  { bet: 10_000_000, reward: 288_000 },
+]
+export type DailyTaskId = 'dailyBet' | 'dailyLoss' | 'dailyRecharge'
+export const defaultDailyTaskTiers = (id: DailyTaskId) =>
+  id === 'dailyLoss' ? defaultDailyLossTiers() : id === 'dailyRecharge' ? defaultDailyRechargeTiers() : defaultDailyBetTiers()
 
 /** 新人存款一档：这一笔充值 ≥ 门槛 → 发这一档奖励（只发达到的最高一档） */
 export interface NewbieTier {
@@ -190,7 +199,10 @@ export interface NewbieConfig {
   /** 固定周期的测算（导出 / 预测统计用：周俸禄上周、月俸禄上月、其他昨天） */
   stdResult: ForecastResult | null
 }
-export const NEWBIE_STAGE_LABELS = ['首存', '二存', '三存', '四存', '五存']
+/** 最多设几存 */
+export const NEWBIE_MAX_STAGES = 10
+/** 第 i 笔（从 0 开始）的叫法：首存、二存 … 十存 */
+export const newbieStageLabel = (i: number) => (i === 0 ? '首存' : i < 10 ? `${'二三四五六七八九十'[i - 1]}存` : `第 ${i + 1} 存`)
 const NEWBIE_ALL: [number, number][] = [
   [10_000, 300], [30_000, 1_000], [50_000, 4_000], [100_000, 10_000], [500_000, 60_000], [1_000_000, 150_000], [5_000_000, 1_000_000], [10_000_000, 2_500_000],
 ]
@@ -199,17 +211,17 @@ export const defaultNewbieStages = (): NewbieTier[][] =>
   [NEWBIE_ALL, NEWBIE_ALL.slice(0, 7), NEWBIE_ALL, NEWBIE_ALL.slice(1), NEWBIE_ALL.slice(1)].map((list) => list.map(([deposit, reward]) => ({ deposit, reward })))
 
 export type VipActivityId = 'vipWeekly' | 'vipMonthly'
-export type ActivityId = VipActivityId | 'checkin' | 'patron' | 'vipUpgrade' | 'dailyBet' | 'dailyLoss' | 'newbie'
+export type ActivityId = VipActivityId | 'checkin' | 'patron' | 'vipUpgrade' | 'dailyBet' | 'dailyLoss' | 'dailyRecharge' | 'newbie'
 
 export interface ForecastConfig {
   avgDailyRecharge: number | null
   /** 总充值的百分之多少做活动彩金 */
   bonusPct: number
-  activities: { vipWeekly: VipSalaryConfig; vipMonthly: VipSalaryConfig; checkin: CheckinConfig; patron: PatronConfig; vipUpgrade: VipUpgradeConfig; dailyBet: DailyBetConfig; dailyLoss: DailyBetConfig; newbie: NewbieConfig }
+  activities: { vipWeekly: VipSalaryConfig; vipMonthly: VipSalaryConfig; checkin: CheckinConfig; patron: PatronConfig; vipUpgrade: VipUpgradeConfig; dailyBet: DailyBetConfig; dailyLoss: DailyBetConfig; dailyRecharge: DailyBetConfig; newbie: NewbieConfig }
 }
 
 /** 已做的活动工具；后面加养客等往这里加 */
-export const ACTIVITY_DEFS: { id: ActivityId; label: string; icon: string; period: 'day' | 'week' | 'month'; kind: 'vip' | 'checkin' | 'patron' | 'vipUpgrade' | 'dailyBet' | 'dailyLoss' | 'newbie' }[] = [
+export const ACTIVITY_DEFS: { id: ActivityId; label: string; icon: string; period: 'day' | 'week' | 'month'; kind: 'vip' | 'checkin' | 'patron' | 'vipUpgrade' | 'dailyBet' | 'dailyLoss' | 'dailyRecharge' | 'newbie' }[] = [
   { id: 'vipUpgrade', label: 'VIP升级', icon: '⬆️', period: 'day', kind: 'vipUpgrade' },
   { id: 'vipWeekly', label: 'VIP周俸禄', icon: '📅', period: 'week', kind: 'vip' },
   { id: 'vipMonthly', label: 'VIP月俸禄', icon: '🗓️', period: 'month', kind: 'vip' },
@@ -218,6 +230,7 @@ export const ACTIVITY_DEFS: { id: ActivityId; label: string; icon: string; perio
   { id: 'newbie', label: '新人存款', icon: '💰', period: 'day', kind: 'newbie' },
   { id: 'dailyBet', label: '每日累计投注', icon: '🎯', period: 'day', kind: 'dailyBet' },
   { id: 'dailyLoss', label: '每日累计亏损', icon: '🛟', period: 'day', kind: 'dailyLoss' },
+  { id: 'dailyRecharge', label: '每日累计充值', icon: '💳', period: 'day', kind: 'dailyRecharge' },
 ]
 
 /** 预算按多少天算一个周期 */
@@ -285,6 +298,7 @@ const defaultConfig = (): ForecastConfig => ({
     vipUpgrade: { sharePct: 10, betField: 'bet', needMode: 'incremental', startProgress: 0, levels: defaultUpgradeLevels(), lastResult: null, stdResult: null },
     dailyBet: { sharePct: 10, betField: 'validBet', tiers: defaultDailyBetTiers(), turnover: 3, lastResult: null, stdResult: null },
     dailyLoss: { sharePct: 10, betField: 'validBet', tiers: defaultDailyLossTiers(), turnover: 3, lastResult: null, stdResult: null },
+    dailyRecharge: { sharePct: 10, betField: 'validBet', tiers: defaultDailyRechargeTiers(), turnover: 3, lastResult: null, stdResult: null },
     newbie: { sharePct: 10, stages: defaultNewbieStages(), turnoverMode: 'bonus', turnover: 3, claimRate: 100, lastResult: null, stdResult: null },
   },
 })
@@ -364,7 +378,7 @@ function loadConfig(siteId: string): ForecastConfig {
       c.lastResult = vu.lastResult && typeof vu.lastResult === 'object' ? vu.lastResult : null
       c.stdResult = vu.stdResult && typeof vu.stdResult === 'object' ? vu.stdResult : null
     }
-    for (const id of ['dailyBet', 'dailyLoss'] as const) {
+    for (const id of ['dailyBet', 'dailyLoss', 'dailyRecharge'] as const) {
       const db = saved.activities?.[id]
       if (!db) continue
       const c = cfg.activities[id]
@@ -380,7 +394,7 @@ function loadConfig(siteId: string): ForecastConfig {
       const c = cfg.activities.newbie
       c.sharePct = num(nb.sharePct, c.sharePct)
       if (Array.isArray(nb.stages) && nb.stages.length > 0) {
-        c.stages = nb.stages.map((list: any) => (Array.isArray(list) ? list.map((x: any) => ({ deposit: num(x?.deposit, 0), reward: num(x?.reward, 0) })) : []))
+        c.stages = nb.stages.slice(0, NEWBIE_MAX_STAGES).map((list: any) => (Array.isArray(list) ? list.map((x: any) => ({ deposit: num(x?.deposit, 0), reward: num(x?.reward, 0) })) : []))
       }
       c.turnoverMode = nb.turnoverMode === 'bonusPrincipal' ? 'bonusPrincipal' : 'bonus'
       c.turnover = num(nb.turnover, c.turnover)

@@ -1010,13 +1010,14 @@ export class Tab5Controller {
     patron = false,
     vipUpgrade?: { betField?: string } | boolean | null,
     dailyBet?: { minBet?: number; betField?: string; metric?: string } | null,
-    newbie = false
+    /** 新人存款：查到第几笔充值（0 = 不是新人存款） */
+    newbie = 0
   ) {
     const daily = this.db.dailyOp.getRange(startDate, endDate).map((r) => ({ date: r.reportDate, recharge: r.totalDeposit }))
     // 只要每天的总充值（算平均日充值用）
     if (rechargeOnly) return { daily }
     // 新人存款：每一笔是会员第几笔充值（前 5 笔）+ 同期实际发的新人福利充值
-    if (newbie) return { ...this.db.patronForecast.getNthDeposits(startDate, endDate, 5), daily }
+    if (newbie > 0) return { ...this.db.patronForecast.getNthDeposits(startDate, endDate, Math.min(20, Math.floor(newbie))), daily }
     // 养客：新会员首存 / 二存 / 三存（不用会员投注）
     if (patron) return { ...this.db.patronForecast.getDeposits(startDate, endDate), daily }
     const synced = this.db.userDailyBets.syncedDays(startDate, endDate)
@@ -1025,16 +1026,18 @@ export class Tab5Controller {
     for (let d = startDate; d <= endDate && d <= today; d = addDaysToDate(d, 1)) if (!synced.has(d)) missingDays.push(d)
     // 补拉：没拉的天 + 最近 3 天（后台还会更新）都重拉
     if (sync) void this.syncUserDailyBets(startDate, endDate > today ? today : endDate, 'Tab6 同步')
-    // 每日累计投注 / 亏损：每个会员每天的打码或亏损（只要够最低一档的天）+ 同期实际发放（任务中心 10-31 / 10-36，按投注日期）
+    // 每日累计投注 / 亏损 / 充值：每个会员每天的打码或亏损（只要够最低一档的天）+ 同期实际发放（任务中心 10-31 / 10-36，按投注日期）
     if (dailyBet) {
-      const isLoss = dailyBet.metric === 'loss'
+      const metric = dailyBet.metric === 'loss' || dailyBet.metric === 'recharge' ? dailyBet.metric : 'bet'
       const min = Math.max(0.01, Number(dailyBet.minBet) || 0)
       return {
         users: [],
-        dailyUsers: isLoss
-          ? this.db.userDailyBets.getPeriodDailyLoss(startDate, endDate, min)
-          : this.db.userDailyBets.getPeriodDaily(startDate, endDate, 0, min, dailyBet.betField === 'bet' ? 'bet' : 'validBet'),
-        actualDailyBet: this.db.rewards.dailyTaskActual(isLoss ? 36 : 31, startDate, endDate),
+        dailyUsers:
+          metric !== 'bet'
+            ? this.db.userDailyBets.getPeriodDailyLoss(startDate, endDate, min, metric)
+            : this.db.userDailyBets.getPeriodDaily(startDate, endDate, 0, min, dailyBet.betField === 'bet' ? 'bet' : 'validBet'),
+        // 任务中心 10-31 投注 / 10-36 亏损 / 10-29 充值
+        actualDailyBet: this.db.rewards.dailyTaskActual(metric === 'loss' ? 36 : metric === 'recharge' ? 29 : 31, startDate, endDate),
         syncedDays: synced.size,
         missingDays,
         syncing: !!this.userBetSyncing,
@@ -4972,7 +4975,7 @@ export class Tab5Controller {
         break
       // 活动预测：会员打码量（VIP 周 / 月俸禄）、每天总充值
       case 'forecast':
-        data = this.getForecastData(startDate, endDate, !!input.filters?.sync, !!input.filters?.rechargeOnly, input.filters?.checkin, !!input.filters?.patron, input.filters?.vipUpgrade, input.filters?.dailyBet && typeof input.filters.dailyBet === 'object' ? input.filters.dailyBet : null, !!input.filters?.newbie)
+        data = this.getForecastData(startDate, endDate, !!input.filters?.sync, !!input.filters?.rechargeOnly, input.filters?.checkin, !!input.filters?.patron, input.filters?.vipUpgrade, input.filters?.dailyBet && typeof input.filters.dailyBet === 'object' ? input.filters.dailyBet : null, input.filters?.newbie === true ? 5 : Math.max(0, Number(input.filters?.newbie) || 0))
         break
     }
 
