@@ -645,6 +645,7 @@ export type Tab5AnalyticsMenu =
   | 'sourceMembers'
   | 'depositSeq'
   | 'betRatio'
+  | 'forecast'
   | 'sql'
   | 'ai'
   | 'local'

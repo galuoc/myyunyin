@@ -19,6 +19,7 @@ import Tab5RawOrdersPanel, { type Tab5RawFilterState } from '../tab5/components/
 import Tab5FourTabComparePanel from '../tab5/components/Tab5FourTabComparePanel.vue'
 import Tab5ChannelsPanel from '../tab5/components/Tab5ChannelsPanel.vue'
 import Tab6RecallPanel from './Tab6RecallPanel.vue'
+import Tab6ForecastPanel from './forecast/Tab6ForecastPanel.vue'
 import { isSiteAllowed } from '../../allowedSites'
 import Tab6RecallClaimsPanel from './Tab6RecallClaimsPanel.vue'
 import Tab6OpsAnalysisPanel, { type OpsSubTab } from './Tab6OpsAnalysisPanel.vue'
@@ -29,7 +30,7 @@ import Tab6HomeBoard from './Tab6HomeBoard.vue'
  * 平时本机不存业务数据。隐藏功能（Shift+Alt+K）可把对方的库整库同步到本机 Tab5
  */
 
-type Tab6Menu = 'overview' | 'orders' | 'compare' | 'ops' | 'channels' | 'rewards' | 'recallClaims' | 'recall'
+type Tab6Menu = 'overview' | 'orders' | 'compare' | 'ops' | 'channels' | 'rewards' | 'recallClaims' | 'recall' | 'forecast'
 
 const MENU_ITEMS: { id: Tab6Menu; icon: string; label: string; desc: string }[] = [
   { id: 'overview', icon: '📊', label: '原始数据纵览', desc: '核心 KPI 与充提、优惠概况' },
@@ -40,6 +41,7 @@ const MENU_ITEMS: { id: Tab6Menu; icon: string; label: string; desc: string }[] 
   { id: 'rewards', icon: '🎁', label: '优惠彩金结构', desc: '各优惠类型金额、领取率与占比' },
   { id: 'recallClaims', icon: '📬', label: '赠送领取', desc: '活动赠送配送后的领取、超级加倍和回充情况' },
   { id: 'recall', icon: '🔥', label: '活动赠送', desc: '超级加倍：筛选会员（召回 / 某几天有充值）、分档算赠送、配送' },
+  { id: 'forecast', icon: '🔮', label: '活动预测', desc: '活动彩金预算、VIP 周 / 月俸禄测算与建议、预测统计' },
 ]
 
 // ===== 连接设置 =====
@@ -472,7 +474,7 @@ async function loadAnalytics() {
   const page = activePage.value
   page.stale = false
   // 召回赠送不按日期查，由面板自己按筛选条件查询
-  if (page.menu === 'recall' || page.menu === 'recallClaims') {
+  if (page.menu === 'recall' || page.menu === 'recallClaims' || page.menu === 'forecast') {
     void refreshInfo()
     return
   }
@@ -779,7 +781,7 @@ onMounted(async () => {
           <span v-if="isConnected" class="query-badge mono" :title="`${dataSideLabel}电脑上的 SQLite 查询耗时`">SQL {{ lastQueryMs }}ms</span>
         </div>
 
-        <div v-if="activeMenu !== 'recall' && activeMenu !== 'recallClaims'" class="topbar-filters">
+        <div v-if="activeMenu !== 'recall' && activeMenu !== 'recallClaims' && activeMenu !== 'forecast'" class="topbar-filters">
           <div class="quick-range-group">
             <button class="range-btn" :class="{ active: activeQuickRange === 'today' }" @click="applyQuickRange('today')">
               今天
@@ -929,6 +931,7 @@ onMounted(async () => {
               :local="useLocal"
             />
             <Tab6RecallPanel v-else-if="p.menu === 'recall'" :key="`${activeSiteId}-${useLocal}`" :site-id="activeSiteId" />
+            <Tab6ForecastPanel v-else-if="p.menu === 'forecast'" :key="`forecast-${activeSiteId}-${useLocal}`" :site-id="activeSiteId" />
 
             <Tab5RawOrdersPanel
               v-else-if="p.menu === 'orders'"

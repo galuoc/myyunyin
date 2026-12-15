@@ -310,6 +310,12 @@ async function handleResyncChannelStats(payload: { startDate: string; endDate: s
   if (updated) warehouseState.value = updated
 }
 
+async function handleRefreshVipLevels() {
+  const res = await window.browserAPI.tab5.refreshVipLevels()
+  if (!res) return
+  window.alert(res.ok ? `已按优惠明细的 VIP 升级奖励更新会员等级：调高了 ${res.changed} 个会员` : `更新失败：${res.error}`)
+}
+
 async function handleClearChannelStats() {
   const updated = await window.browserAPI.tab5.clearChannelStats()
   if (updated) warehouseState.value = updated
@@ -606,6 +612,7 @@ onUnmounted(() => {
           @clear-table="handleClearTable"
           @resync-channel-stats="handleResyncChannelStats"
           @clear-channel-stats="handleClearChannelStats"
+          @refresh-vip-levels="handleRefreshVipLevels"
           @close-missing="missingCheckResult = null"
         />
 

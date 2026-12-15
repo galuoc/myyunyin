@@ -348,6 +348,30 @@ function createTablesAndMigrate(db: DatabaseSync): void {
       created_at INTEGER NOT NULL DEFAULT 0
     );
   `)
+  // 会员每日投注（后台会员综合报表按天拉）：活动预测的 VIP 周 / 月俸禄按打码量算
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS user_daily_bets (
+      date TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      account TEXT NOT NULL DEFAULT '',
+      vip_level INTEGER NOT NULL DEFAULT 0,
+      bet REAL NOT NULL DEFAULT 0,
+      valid_bet REAL NOT NULL DEFAULT 0,
+      win_lose REAL NOT NULL DEFAULT 0,
+      recharge REAL NOT NULL DEFAULT 0,
+      withdraw REAL NOT NULL DEFAULT 0,
+      reward REAL NOT NULL DEFAULT 0,
+      vip_reward REAL NOT NULL DEFAULT 0,
+      PRIMARY KEY (date, user_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_user_daily_bets_user ON user_daily_bets(user_id, date);
+    CREATE TABLE IF NOT EXISTS user_daily_bet_days (
+      date TEXT PRIMARY KEY,
+      rows INTEGER NOT NULL DEFAULT 0,
+      total INTEGER NOT NULL DEFAULT 0,
+      synced_at INTEGER NOT NULL DEFAULT 0
+    );
+  `)
   // 会员也存测试层级（is_test = 1），统计时排除；旧库补字段
   try {
     db.exec(`ALTER TABLE users ADD COLUMN is_test INTEGER NOT NULL DEFAULT 0;`)

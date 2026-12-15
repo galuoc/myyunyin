@@ -1581,6 +1581,7 @@ export class ViewManager {
       this.tab5Controller?.resyncChannelStats(input?.startDate, input?.endDate) ?? null
     )
     ipcMain.handle('tab5:clear-channel-stats', () => this.tab5Controller?.clearChannelStats() ?? null)
+    ipcMain.handle('tab5:refresh-vip-levels', () => this.tab5Controller?.refreshVipLevelsFromRewards() ?? null)
     ipcMain.handle('tab5:query-analytics', (_, input: any) =>
       this.tab5Controller?.queryAnalytics(input) ?? null
     )

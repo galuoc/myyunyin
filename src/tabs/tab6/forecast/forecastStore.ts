@@ -1,0 +1,173 @@
+import { ref, watch, type Ref } from 'vue'
+
+/**
+ * 活动预测的配置：平均日总充值、活动彩金占比、每个活动占活动彩金的比例和规则。
+ * 每个人想法不同，只存在这台电脑（localStorage，按站点分开），改了自动保存
+ */
+
+/** VIP 俸禄一个等级的规则：打码达标（≥ 门槛）后 俸禄 = 打码 × 比例 + 固定值，不超过封顶（封顶 0 = 不封顶） */
+export interface VipRule {
+  threshold: number
+  /** 比例（小数，0.002 = 0.2%） */
+  pct: number
+  fixed: number
+  cap: number
+}
+
+export type BetField = 'bet' | 'validBet'
+
+/** 一次测算的结果（预测统计用） */
+export interface ForecastResult {
+  startDate: string
+  endDate: string
+  days: number
+  payout: number
+  users: number
+  /** 这段时间的总充值（日运营报表） */
+  recharge: number
+  computedAt: number
+}
+
+export interface VipSalaryConfig {
+  /** 占活动彩金的百分比 */
+  sharePct: number
+  betField: BetField
+  /** 下标 = VIP 等级 */
+  rules: VipRule[]
+  lastResult: ForecastResult | null
+}
+
+export type ActivityId = 'vipWeekly' | 'vipMonthly'
+
+export interface ForecastConfig {
+  avgDailyRecharge: number | null
+  /** 总充值的百分之多少做活动彩金 */
+  bonusPct: number
+  activities: Record<ActivityId, VipSalaryConfig>
+}
+
+/** 已做的活动工具；后面加签到、养客等往这里加 */
+export const ACTIVITY_DEFS: { id: ActivityId; label: string; icon: string; period: 'week' | 'month' }[] = [
+  { id: 'vipWeekly', label: 'VIP周俸禄', icon: '📅', period: 'week' },
+  { id: 'vipMonthly', label: 'VIP月俸禄', icon: '🗓️', period: 'month' },
+]
+
+/** 预算按多少天算一个周期 */
+export const PERIOD_DAYS = { week: 7, month: 30 } as const
+
+const r = (threshold: number, pct: number, cap: number): VipRule => ({ threshold, pct, fixed: 0, cap })
+
+/** 后台当前的月俸禄规则（VIP0 ~ VIP24） */
+export const DEFAULT_MONTHLY_RULES: VipRule[] = [
+  r(0, 0, 0), r(100_000, 0.002, 6_000), r(300_000, 0.002, 10_000), r(500_000, 0.002, 16_000), r(800_000, 0.002, 20_000),
+  r(1e6, 0.002, 60_000), r(3e6, 0.002, 100_000), r(5e6, 0.002, 160_000), r(8e6, 0.002, 200_000), r(1e7, 0.002, 600_000),
+  r(3e7, 0.002, 1e6), r(5e7, 0.003, 2.4e6), r(8e7, 0.003, 3e6), r(1e8, 0.003, 9e6), r(3e8, 0.003, 1.5e7),
+  r(5e8, 0.003, 2.4e7), r(8e8, 0.003, 3e7), r(1e9, 0.003, 9e7), r(3e9, 0.003, 1.5e8), r(5e9, 0.003, 2.4e8),
+  r(8e9, 0.003, 3e8), r(1e10, 0.004, 8e8), r(2e10, 0.004, 1.2e9), r(3e10, 0.004, 1.6e9), r(4e10, 0.004, 2e9),
+]
+
+/** 后台当前的周俸禄规则（VIP0 ~ VIP24） */
+export const DEFAULT_WEEKLY_RULES: VipRule[] = [
+  r(0, 0, 0), r(0, 0, 0), r(30_000, 0.001, 5_000), r(50_000, 0.001, 8_000), r(80_000, 0.001, 10_000),
+  r(100_000, 0.001, 30_000), r(300_000, 0.001, 50_000), r(500_000, 0.001, 80_000), r(800_000, 0.001, 100_000), r(1e6, 0.001, 300_000),
+  r(3e6, 0.001, 500_000), r(5e6, 0.001, 800_000), r(8e6, 0.001, 1e6), r(1e7, 0.001, 3e6), r(3e7, 0.001, 5e6),
+  r(5e7, 0.001, 8e6), r(8e7, 0.0015, 1.5e7), r(1e8, 0.0015, 4.5e7), r(3e8, 0.0015, 7.5e7), r(5e8, 0.0015, 1.2e8),
+  r(8e8, 0.0015, 1.5e8), r(1e9, 0.0015, 3e8), r(2e9, 0.0015, 4.5e8), r(3e9, 0.0015, 6e8), r(4e9, 0.0015, 7.5e8),
+]
+
+export const defaultRules = (id: ActivityId) => (id === 'vipWeekly' ? DEFAULT_WEEKLY_RULES : DEFAULT_MONTHLY_RULES).map((x) => ({ ...x }))
+
+const defaultActivity = (id: ActivityId, sharePct: number): VipSalaryConfig => ({
+  sharePct,
+  betField: 'bet',
+  rules: defaultRules(id),
+  lastResult: null,
+})
+
+const defaultConfig = (): ForecastConfig => ({
+  avgDailyRecharge: null,
+  bonusPct: 25,
+  activities: { vipWeekly: defaultActivity('vipWeekly', 10), vipMonthly: defaultActivity('vipMonthly', 10) },
+})
+
+const num = (v: any, d: number) => (typeof v === 'number' && Number.isFinite(v) ? v : d)
+
+function loadConfig(siteId: string): ForecastConfig {
+  const cfg = defaultConfig()
+  try {
+    const saved = JSON.parse(localStorage.getItem(`tab6Forecast_${siteId}`) || 'null')
+    if (!saved || typeof saved !== 'object') return cfg
+    cfg.avgDailyRecharge = typeof saved.avgDailyRecharge === 'number' ? saved.avgDailyRecharge : null
+    cfg.bonusPct = num(saved.bonusPct, 25)
+    for (const def of ACTIVITY_DEFS) {
+      const a = saved.activities?.[def.id]
+      if (!a) continue
+      const c = cfg.activities[def.id]
+      c.sharePct = num(a.sharePct, c.sharePct)
+      c.betField = a.betField === 'validBet' ? 'validBet' : 'bet'
+      if (Array.isArray(a.rules) && a.rules.length > 0) {
+        c.rules = a.rules.map((x: any) => ({ threshold: num(x?.threshold, 0), pct: num(x?.pct, 0), fixed: num(x?.fixed, 0), cap: num(x?.cap, 0) }))
+      }
+      c.lastResult = a.lastResult && typeof a.lastResult === 'object' ? a.lastResult : null
+    }
+  } catch {}
+  return cfg
+}
+
+const configs = new Map<string, Ref<ForecastConfig>>()
+
+/** 同一个站点的几个页面共用一份配置，改了自动存 */
+export function useForecastConfig(siteId: string): Ref<ForecastConfig> {
+  let cfg = configs.get(siteId)
+  if (!cfg) {
+    const created = ref(loadConfig(siteId)) as Ref<ForecastConfig>
+    watch(
+      created,
+      (v) => {
+        try {
+          localStorage.setItem(`tab6Forecast_${siteId}`, JSON.stringify(v))
+        } catch {}
+      },
+      { deep: true }
+    )
+    configs.set(siteId, created)
+    cfg = created
+  }
+  return cfg
+}
+
+/** 每天的活动彩金预算 = 平均日总充值 × 活动彩金占比 */
+export const dailyBonusBudget = (c: ForecastConfig) => ((c.avgDailyRecharge ?? 0) * c.bonusPct) / 100
+/** 某个活动每天的预算 */
+export const activityDailyBudget = (c: ForecastConfig, id: ActivityId) => (dailyBonusBudget(c) * c.activities[id].sharePct) / 100
+
+/** 一个会员按规则算的俸禄：VIP 等级没有规则 / 打码不够 → 0 */
+export function salaryOf(rule: VipRule | undefined, bet: number): { amount: number; capped: boolean } {
+  if (!rule || bet <= 0 || bet < rule.threshold || (rule.pct <= 0 && rule.fixed <= 0)) return { amount: 0, capped: false }
+  const raw = bet * rule.pct + rule.fixed
+  if (rule.cap > 0 && raw >= rule.cap) return { amount: rule.cap, capped: true }
+  return { amount: raw, capped: false }
+}
+
+/** UTC+7 今天 */
+export function todayUtc7(): string {
+  return new Date(Date.now() + 7 * 3_600_000).toISOString().slice(0, 10)
+}
+export function addDays(d: string, n: number): string {
+  return new Date(Date.parse(`${d}T00:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10)
+}
+export function daysBetween(a: string, b: string): number {
+  return Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 86_400_000) + 1
+}
+/** 含这天的那一周（周一 ~ 周日） */
+export function weekOf(d: string): [string, string] {
+  const wd = new Date(`${d}T00:00:00Z`).getUTCDay() // 0 = 周日
+  const start = addDays(d, -((wd + 6) % 7))
+  return [start, addDays(start, 6)]
+}
+/** 含这天的那个月 */
+export function monthOf(d: string): [string, string] {
+  const start = `${d.slice(0, 7)}-01`
+  const next = new Date(Date.UTC(Number(d.slice(0, 4)), Number(d.slice(5, 7)), 1)).toISOString().slice(0, 10)
+  return [start, addDays(next, -1)]
+}

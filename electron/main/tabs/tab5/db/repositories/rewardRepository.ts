@@ -92,7 +92,48 @@ export class RewardRepository {
         )
       }
     })
+    // 有 VIP 升级奖励：会员表的等级可能还是旧的，按升级奖励补上
+    const upgradedUsers = records.filter((r) => r.taskType === 2 && r.userId && r.taskName.includes('VIP升级')).map((r) => r.userId)
+    if (upgradedUsers.length > 0) this.raiseVipLevelsFromUpgrades(upgradedUsers)
     return { insertedOrUpdated: records.length - keptClaimed, inserted, changed, changedKeys, keptClaimed }
+  }
+
+  /**
+   * 按 VIP 升级奖励补会员表的 VIP 等级（只往上调，不往下改；会员同步拿到后台的等级时照常覆盖）：
+   * 每升一级发一条「VIP领取 / VIP升级」，各级金额不同（如 3000 = VIP1、8000 = VIP2），
+   * 把库里出现过的升级金额从小到大排成 VIP1、VIP2…，会员领过的最大金额对应的等级就是至少到过的等级；
+   * 再和他的升级奖励条数取大的。userIds 不传 = 全部会员
+   */
+  public raiseVipLevelsFromUpgrades(userIds?: string[]): number {
+    const ids = userIds ? [...new Set(userIds)] : null
+    if (ids && ids.length === 0) return 0
+    const UPGRADE = `task_type = 2 AND task_name LIKE '%VIP升级%' AND prize_amount > 0`
+    let changed = 0
+    const run = (part: string[] | null) => {
+      const userFilter = part ? `AND r.user_id IN (${part.map(() => '?').join(',')})` : `AND r.user_id <> ''`
+      const res = this.db
+        .prepare(
+          `WITH ladder AS (
+             SELECT amt, ROW_NUMBER() OVER (ORDER BY amt) AS lv
+             FROM (SELECT DISTINCT prize_amount AS amt FROM rewards WHERE ${UPGRADE})
+           ),
+           up AS (
+             SELECT r.user_id, MAX(MAX(l.lv), COUNT(*)) AS lv
+             FROM rewards r JOIN ladder l ON l.amt = r.prize_amount
+             WHERE r.task_type = 2 AND r.task_name LIKE '%VIP升级%' AND r.prize_amount > 0 ${userFilter}
+             GROUP BY r.user_id
+           )
+           UPDATE users SET vip_level = (SELECT lv FROM up WHERE up.user_id = users.user_id)
+           WHERE user_id IN (SELECT user_id FROM up)
+             AND vip_level < (SELECT lv FROM up WHERE up.user_id = users.user_id)`
+        )
+        .run(...(part ?? []))
+      changed += Number(res.changes || 0)
+    }
+    if (!ids) run(null)
+    // SQLite 参数个数有上限，分批
+    else for (let i = 0; i < ids.length; i += 500) run(ids.slice(i, i + 500))
+    return changed
   }
 
   /**

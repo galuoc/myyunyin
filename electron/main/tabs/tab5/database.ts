@@ -10,6 +10,7 @@ import { OrderRepository } from './db/repositories/orderRepository'
 import { RewardRepository } from './db/repositories/rewardRepository'
 import { PatronRepository } from './db/repositories/patronRepository'
 import { DailyOpReportRepository } from './db/repositories/dailyOpReportRepository'
+import { UserDailyBetRepository } from './db/repositories/userDailyBetRepository'
 import { MaintenanceRepository } from './db/repositories/maintenanceRepository'
 import { FirstDepositPatronSnapshotRepository } from './db/repositories/firstDepositPatronSnapshotRepository'
 import { ChannelStatsRepository } from './db/repositories/channelStatsRepository'
@@ -52,6 +53,8 @@ export class Tab5Database {
   public readonly patrons: PatronRepository
   /** 日运营报表 */
   public readonly dailyOp: DailyOpReportRepository
+  /** 会员每日投注（活动预测用） */
+  public readonly userDailyBets: UserDailyBetRepository
   /** 跨表维护：条数、主键、清理 */
   public readonly maintenance: MaintenanceRepository
   /** 首充养客统计每日快照 */
@@ -96,6 +99,7 @@ export class Tab5Database {
     this.rewards = new RewardRepository(this.db)
     this.patrons = new PatronRepository(this.db)
     this.dailyOp = new DailyOpReportRepository(this.db)
+    this.userDailyBets = new UserDailyBetRepository(this.db)
     this.maintenance = new MaintenanceRepository(this.db, this.dbPath)
     this.patronSnapshots = new FirstDepositPatronSnapshotRepository(this.db)
     this.channelStats = new ChannelStatsRepository(this.db)
@@ -112,6 +116,10 @@ export class Tab5Database {
     this.ranking = new RankingAnalytics(this.db)
     this.report = new ReportAnalytics(this.db, this.dailyOp, this.patronSnapshots)
     this.sql = new SqlQuery(this.db)
+    // 以前拉的 VIP 升级奖励还没补到会员等级上：启动时整体补一次（只往上调）
+    try {
+      this.rewards.raiseVipLevelsFromUpgrades()
+    } catch {}
   }
 
   public close(): void {

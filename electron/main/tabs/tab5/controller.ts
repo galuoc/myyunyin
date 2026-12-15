@@ -35,6 +35,7 @@ import { normalizeSource } from './db/repositories/recallDistributionRepository'
 import type { WithdrawFlowGame, WithdrawFlowStart } from './db/repositories/withdrawFlowRepository'
 import type { BetRatioSourceRow } from './db/analytics/betRatioAnalytics'
 import type { RetentionKind } from './db/analytics/rechargeTierAnalytics'
+import type { UserDailyBetRecord } from './db/repositories/userDailyBetRepository'
 import type { Tab5AiContext } from './aiAnalyst'
 
 export interface Tab5SyncLogItem {
@@ -296,6 +297,8 @@ function pickMoney(row: any, keys: string[], re?: RegExp): number | null {
 
 /** 投注充值比：每页条数、最多页数、一次查询最多等多久（再久就先回进度）、拉完缓存多久 */
 const BET_RATIO_PAGE_SIZE = 500
+/** 会员当日投注最多往回拉多少天（够算上个月的月俸禄） */
+const USER_BET_MAX_DAYS = 62
 const BET_RATIO_MAX_PAGES = 400
 const BET_RATIO_WAIT_MS = 40_000
 const BET_RATIO_CACHE_MS = 10 * 60_000
@@ -379,6 +382,9 @@ export class Tab5Controller {
   private dailyOpLastSyncDate = ''
   private dailyOpLastSyncText = '尚未同步'
   private isSyncingDailyOp = false
+  /** 会员每日投注（活动预测用）正在拉 / 拉到哪天 */
+  private userBetSyncing: Promise<void> | null = null
+  private userBetSyncText = ''
   private statusText = `待启动（点击「启动定时拉取」每 ${TAB5_SYNC_INTERVAL_MS / 60_000} 分钟自动同步）`
   private lastSyncTimeText = '尚未同步'
   private logs: Tab5SyncLogItem[] = []
@@ -790,6 +796,8 @@ export class Tab5Controller {
         true,
         `[日运营报表·${triggerLabel}] 同步 ${startDate} ~ ${endDate} 成功，入库 ${upserted} 天（含活跃/投注/盈亏/留存）`
       )
+      // 顺便按天拉会员当日投注（活动预测用），在后台跑，不卡日报表
+      void this.syncUserDailyBets(startDate, endDate, triggerLabel)
       return { ok: true, count: upserted, startDate, endDate, state: this.getPayload() }
     } catch (err: any) {
       const msg = err?.message || '同步日运营报表失败'
@@ -798,6 +806,111 @@ export class Tab5Controller {
     } finally {
       this.isSyncingDailyOp = false
       this.broadcastState()
+    }
+  }
+
+  /**
+   * 按天拉后台会员综合报表（/report/userAllList）存每个会员当天的打码量 / 有效投注（活动预测的 VIP 周 / 月俸禄用）：
+   * 最多往回 USER_BET_MAX_DAYS 天；拉过的日期跳过，最近 3 天（后台还会更新）每次都重拉
+   */
+  public syncUserDailyBets(startDate: string, endDate: string, triggerLabel = '手动'): Promise<void> {
+    if (this.userBetSyncing) return this.userBetSyncing
+    const run = async () => {
+      const earliest = getUtc7DateString(-USER_BET_MAX_DAYS)
+      const recent = getUtc7DateString(-3)
+      const from = startDate < earliest ? earliest : startDate
+      const synced = this.db.userDailyBets.syncedDays(from, endDate)
+      const days: string[] = []
+      for (let d = from; d <= endDate; d = addDaysToDate(d, 1)) {
+        if (!synced.has(d) || d >= recent) days.push(d)
+      }
+      if (days.length === 0) return
+      let done = 0
+      let rowsTotal = 0
+      try {
+        for (const d of days) {
+          this.userBetSyncText = `正在拉会员当日投注 ${d}（${done + 1}/${days.length}）`
+          rowsTotal += await this.fetchUserDailyBetsOfDay(d)
+          done++
+        }
+        this.pushLog(true, `[会员当日投注·${triggerLabel}] ${days[0]} ~ ${days[days.length - 1]} 共 ${done} 天，入库 ${rowsTotal} 行`)
+      } catch (err: any) {
+        this.pushLog(false, `[会员当日投注·${triggerLabel}] 拉到第 ${done + 1}/${days.length} 天失败: ${err?.message || err}`)
+      }
+    }
+    this.userBetSyncing = run().finally(() => {
+      this.userBetSyncing = null
+      this.userBetSyncText = ''
+    })
+    return this.userBetSyncing
+  }
+
+  /** 拉某一天全部会员的当日投注，整天替换入库，返回行数 */
+  private async fetchUserDailyBetsOfDay(day: string): Promise<number> {
+    let limit = BET_RATIO_PAGE_SIZE
+    let offset = 0
+    let total = 0
+    const records: UserDailyBetRecord[] = []
+    for (let page = 0; page < BET_RATIO_MAX_PAGES; page++) {
+      const res = await this.requestWithTimeFallback(
+        (s, e) =>
+          `/report/userAllList?offset=${offset}&limit=${limit}&pageSize=${limit}&pageNumber=${Math.floor(offset / limit) + 1}&startTime=${encodeURIComponent(
+            s
+          )}&endTime=${encodeURIComponent(e)}&channelId=&gamePrefTagId=&searchField=userId&searchValue=&_=${Date.now()}`,
+        `${day} 00:00:00`,
+        `${day} 23:59:59`
+      )
+      const list = findRespRows(res.resp) ?? []
+      const d = res.resp?.data
+      total = Number(d?.total ?? d?.totalCount ?? d?.count ?? res.resp?.total ?? 0) || total
+      offset += list.length
+      for (const r of list) {
+        records.push({
+          userId: String(r?.userId ?? '').trim(),
+          account: String(r?.account ?? ''),
+          // 「VIP 1」→ 1
+          vipLevel: Number(String(r?.vipLevel ?? '').replace(/\D+/g, '')) || 0,
+          bet: pickMoney(r, BET_KEYS, BET_RE) ?? 0,
+          validBet: pickMoney(r, VALID_BET_KEYS, VALID_BET_RE) ?? 0,
+          winLose: pickMoney(r, WIN_LOSS_KEYS, WIN_LOSS_RE) ?? 0,
+          recharge: parseMoney(r?.rechargeAmount),
+          withdraw: parseMoney(r?.withdrawAmount),
+          reward: parseMoney(r?.rewardAmount),
+          vipReward: parseMoney(r?.vipRewardAmount),
+        })
+      }
+      if (list.length === 0 || (total > 0 && offset >= total)) break
+      // 后台限制了每页条数：按实际返回的条数翻页
+      if (list.length < limit) {
+        if (total <= 0) break
+        limit = list.length
+      }
+      await new Promise((r) => setTimeout(r, 150))
+    }
+    return this.db.userDailyBets.replaceDay(day, records, total)
+  }
+
+  /**
+   * 活动预测（VIP 周 / 月俸禄）：日期段内每个会员的打码量合计 + 哪些天还没拉会员投注 + 每天的总充值（日运营报表）；
+   * sync = true 时把没拉的天补上（后台跑，前端隔几秒再查）
+   */
+  private getForecastData(startDate: string, endDate: string, sync: boolean, rechargeOnly = false) {
+    const daily = this.db.dailyOp.getRange(startDate, endDate).map((r) => ({ date: r.reportDate, recharge: r.totalDeposit }))
+    // 只要每天的总充值（算平均日充值用）
+    if (rechargeOnly) return { daily }
+    const synced = this.db.userDailyBets.syncedDays(startDate, endDate)
+    const today = getUtc7DateString(0)
+    const missingDays: string[] = []
+    for (let d = startDate; d <= endDate && d <= today; d = addDaysToDate(d, 1)) if (!synced.has(d)) missingDays.push(d)
+    if (sync && missingDays.length > 0) void this.syncUserDailyBets(missingDays[0], missingDays[missingDays.length - 1], 'Tab6 补拉')
+    return {
+      users: this.db.userDailyBets.getPeriodUsers(startDate, endDate),
+      syncedDays: synced.size,
+      missingDays,
+      syncing: !!this.userBetSyncing,
+      syncText: this.userBetSyncText,
+      maxDays: USER_BET_MAX_DAYS,
+      daily,
     }
   }
 
@@ -4483,6 +4596,20 @@ export class Tab5Controller {
     return this.getPayload()
   }
 
+  /** 按本地优惠明细里的 VIP 升级奖励，把会员表的 VIP 等级补上（只往上调） */
+  public refreshVipLevelsFromRewards(): { ok: boolean; changed: number; error?: string } {
+    try {
+      const changed = this.db.rewards.raiseVipLevelsFromUpgrades()
+      this.pushLog(true, `按优惠明细的 VIP 升级奖励更新会员等级：调高了 ${changed} 个会员`)
+      this.broadcastState()
+      return { ok: true, changed }
+    } catch (err: any) {
+      const msg = err?.message || String(err)
+      this.pushLog(false, `按 VIP 升级奖励更新会员等级失败: ${msg}`)
+      return { ok: false, changed: 0, error: msg }
+    }
+  }
+
   public clearChannelStats(): Tab5StatePayload {
     if (this.isSyncingChannelStats) return this.getPayload()
     this.db.channelStats.clear()
@@ -4494,7 +4621,7 @@ export class Tab5Controller {
   }
 
   public async queryAnalytics(input: {
-    menu: 'overview' | 'daily' | 'sameTime' | 'channels' | 'rewards' | 'users' | 'orders' | 'compare' | 'recall' | 'abuse' | 'rechargeTier' | 'retentionUsers' | 'sourceMembers' | 'depositSeq' | 'betRatio' | 'sql' | 'ai' | 'local' | 'telegram'
+    menu: 'overview' | 'daily' | 'sameTime' | 'channels' | 'rewards' | 'users' | 'orders' | 'compare' | 'recall' | 'abuse' | 'rechargeTier' | 'retentionUsers' | 'sourceMembers' | 'depositSeq' | 'betRatio' | 'forecast' | 'sql' | 'ai' | 'local' | 'telegram'
     startDate?: string
     endDate?: string
     sortBy?: 'recharge' | 'withdraw' | 'net' | 'reward'
@@ -4632,6 +4759,10 @@ export class Tab5Controller {
       }
       case 'sql':
         data = { schema: this.db.sql.getSchemaInfo() }
+        break
+      // 活动预测：会员打码量（VIP 周 / 月俸禄）、每天总充值
+      case 'forecast':
+        data = this.getForecastData(startDate, endDate, !!input.filters?.sync, !!input.filters?.rechargeOnly)
         break
     }
 

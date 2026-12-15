@@ -375,6 +375,8 @@ export interface BrowserAPI {
     }>
     resyncChannelStats: (startDate?: string, endDate?: string) => Promise<Tab5WarehouseState | null>
     clearChannelStats: () => Promise<Tab5WarehouseState | null>
+    /** 按本地优惠明细的 VIP 升级奖励更新会员 VIP 等级（只往上调），返回调高了几个会员 */
+    refreshVipLevels: () => Promise<{ ok: boolean; changed: number; error?: string } | null>
     queryAnalytics: (input: {
       menu: Tab5AnalyticsMenu
       startDate?: string
@@ -478,7 +480,7 @@ export interface BrowserAPI {
     }) => Promise<Tab6PublicConfig>
     getInfo: () => Promise<{ ok: true; sites: Tab5WarehouseState[] } | Tab6Error>
     queryAnalytics: (input: {
-      menu: 'overview' | 'daily' | 'sameTime' | 'orders' | 'compare' | 'channels' | 'rewards' | 'recall' | 'abuse' | 'rechargeTier' | 'retentionUsers' | 'sourceMembers' | 'depositSeq' | 'betRatio'
+      menu: 'overview' | 'daily' | 'sameTime' | 'orders' | 'compare' | 'channels' | 'rewards' | 'recall' | 'abuse' | 'rechargeTier' | 'retentionUsers' | 'sourceMembers' | 'depositSeq' | 'betRatio' | 'forecast'
       startDate?: string
       endDate?: string
       keyword?: string

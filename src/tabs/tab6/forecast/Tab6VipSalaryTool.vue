@@ -1,0 +1,531 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { formatNumberWithCommas } from '../../tab3/utils/formatters'
+import { useVirtualRows } from '../../../composables/useVirtualRows'
+import {
+  ACTIVITY_DEFS,
+  activityDailyBudget,
+  addDays,
+  daysBetween,
+  defaultRules,
+  monthOf,
+  salaryOf,
+  todayUtc7,
+  useForecastConfig,
+  weekOf,
+  type ActivityId,
+  type VipRule,
+} from './forecastStore'
+
+/**
+ * VIP 周 / 月俸禄测算：拿一段时间（周一~周日 / 自然月）每个会员的打码量，按每个 VIP 等级的规则
+ * （打码 ≥ 门槛后 打码 × 比例 + 固定值，不超过封顶）算俸禄，看总派发和预算；
+ * 规则可以直接改着试，也可以按「目标总额」或「某一级的比例 / 封顶」让程序建议整套规则
+ */
+
+const props = defineProps<{ siteId: string; activityId: ActivityId }>()
+
+const cfg = useForecastConfig(props.siteId)
+const act = computed(() => cfg.value.activities[props.activityId])
+const def = computed(() => ACTIVITY_DEFS.find((d) => d.id === props.activityId)!)
+const isWeek = computed(() => def.value.period === 'week')
+const unitLabel = computed(() => (isWeek.value ? '周' : '月'))
+
+interface ForecastUser {
+  userId: string
+  account: string
+  vipLevel: number
+  bet: number
+  validBet: number
+  recharge: number
+  vipReward: number
+  days: number
+}
+interface ForecastData {
+  users: ForecastUser[]
+  syncedDays: number
+  missingDays: string[]
+  syncing: boolean
+  syncText: string
+  maxDays: number
+  daily: { date: string; recharge: number }[]
+}
+
+// ===== 测算周期：默认上一个完整的周 / 月 =====
+const periodOf = (d: string): [string, string] => (isWeek.value ? weekOf(d) : monthOf(d))
+const lastPeriod = (): [string, string] => (isWeek.value ? weekOf(addDays(todayUtc7(), -7)) : monthOf(addDays(monthOf(todayUtc7())[0], -1)))
+const period = ref<[string, string]>(lastPeriod())
+const periodDays = computed(() => daysBetween(period.value[0], period.value[1]))
+const isCurrentPeriod = computed(() => period.value[1] >= todayUtc7())
+function shiftPeriod(dir: -1 | 1) {
+  period.value = periodOf(dir < 0 ? addDays(period.value[0], -1) : addDays(period.value[1], 1))
+}
+
+const data = ref<ForecastData | null>(null)
+const loading = ref(false)
+const error = ref('')
+let pollTimer: ReturnType<typeof setTimeout> | null = null
+
+async function load(sync = false) {
+  if (pollTimer) clearTimeout(pollTimer)
+  pollTimer = null
+  loading.value = true
+  error.value = ''
+  const [startDate, endDate] = period.value
+  try {
+    const res: any = await window.browserAPI.tab6.queryAnalytics({ menu: 'forecast', startDate, endDate, filters: { sync } })
+    // 查询期间换了周期，结果作废
+    if (startDate !== period.value[0]) return
+    if (!res?.ok) {
+      throw new Error(
+        /不允许查询这个页面/.test(String(res?.error)) ? '查数据的程序还是旧版本，不支持活动预测。本机请完全退出程序再打开；连远程的请对方更新程序并重启' : res?.error || '查询失败'
+      )
+    }
+    if (!res.data || !Array.isArray(res.data.users)) throw new Error('查数据的程序还是旧版本，不支持活动预测，请先更新')
+    data.value = res.data
+    // 正在补拉会员投注：隔几秒再查，拉完自动刷新
+    if (res.data.syncing) pollTimer = setTimeout(() => void load(), 4000)
+  } catch (err: any) {
+    error.value = err?.message || String(err)
+  } finally {
+    loading.value = false
+  }
+}
+watch(period, () => void load(), { immediate: true })
+onBeforeUnmount(() => {
+  if (pollTimer) clearTimeout(pollTimer)
+})
+
+// ===== 按规则测算 =====
+const rules = computed(() => act.value.rules)
+const users = computed(() => data.value?.users ?? [])
+const betOf = (u: ForecastUser) => (act.value.betField === 'validBet' ? u.validBet : u.bet)
+
+function payoutWith(list: VipRule[]): number {
+  let sum = 0
+  for (const u of users.value) sum += salaryOf(list[u.vipLevel], betOf(u)).amount
+  return sum
+}
+
+interface UserRow extends ForecastUser {
+  betUsed: number
+  salary: number
+  capped: boolean
+}
+const userRows = computed<UserRow[]>(() =>
+  users.value.map((u) => {
+    const s = salaryOf(rules.value[u.vipLevel], betOf(u))
+    return { ...u, betUsed: betOf(u), salary: s.amount, capped: s.capped }
+  })
+)
+
+const levelStats = computed(() => {
+  const n = Math.max(rules.value.length, ...users.value.map((u) => u.vipLevel + 1), 0)
+  const out = Array.from({ length: n }, () => ({ users: 0, eligible: 0, capped: 0, payout: 0, bet: 0 }))
+  for (const r of userRows.value) {
+    const s = out[r.vipLevel]
+    s.users++
+    s.bet += r.betUsed
+    if (r.salary > 0) {
+      s.eligible++
+      s.payout += r.salary
+      if (r.capped) s.capped++
+    }
+  }
+  return out
+})
+const totalPayout = computed(() => levelStats.value.reduce((s, x) => s + x.payout, 0))
+const totalEligible = computed(() => levelStats.value.reduce((s, x) => s + x.eligible, 0))
+const totalCapped = computed(() => levelStats.value.reduce((s, x) => s + x.capped, 0))
+/** 这段时间的总充值（日运营报表） */
+const periodRecharge = computed(() => (data.value?.daily ?? []).reduce((s, d) => s + Number(d.recharge || 0), 0))
+const rechargeDays = computed(() => (data.value?.daily ?? []).length)
+/** 本期预算 = 这个活动每天的预算 × 周期天数 */
+const dailyBudget = computed(() => activityDailyBudget(cfg.value, props.activityId))
+const periodBudget = computed(() => dailyBudget.value * periodDays.value)
+const budgetUse = computed(() => (periodBudget.value > 0 ? totalPayout.value / periodBudget.value : null))
+/** 会员实际领到的 VIP 奖励（后台会员综合报表的 vipRewardAmount，含升级 / 周 / 月俸禄，仅参考） */
+const actualVipReward = computed(() => users.value.reduce((s, u) => s + u.vipReward, 0))
+
+// 测算结果存起来，预测统计里汇总
+watch(
+  [totalPayout, totalEligible, () => data.value],
+  () => {
+    if (!data.value) return
+    act.value.lastResult = {
+      startDate: period.value[0],
+      endDate: period.value[1],
+      days: periodDays.value,
+      payout: Number(totalPayout.value.toFixed(2)),
+      users: totalEligible.value,
+      recharge: periodRecharge.value,
+      computedAt: Date.now(),
+    }
+  }
+)
+
+// ===== 规则编辑 =====
+function resetRules() {
+  if (!confirm(`把${def.value.label}规则恢复成后台现在的规则？`)) return
+  act.value.rules = defaultRules(props.activityId)
+}
+function addLevel() {
+  const last = rules.value[rules.value.length - 1]
+  act.value.rules.push(last ? { ...last } : { threshold: 0, pct: 0, fixed: 0, cap: 0 })
+}
+function removeLevel() {
+  if (rules.value.length > 1) act.value.rules.pop()
+}
+const pctLabel = (p: number) => `${Number((p * 100).toFixed(4))}%`
+
+// ===== 建议 =====
+type SugMode = 'total' | 'level'
+const sugMode = ref<SugMode>('total')
+/** 按总额：目标派发；空 = 用本期预算 */
+const sugTarget = ref<number | null>(null)
+const sugTargetValue = computed(() => (sugTarget.value && sugTarget.value > 0 ? sugTarget.value : periodBudget.value))
+/** 按某一级：哪一级、调比例还是封顶、设成多少 */
+const firstPaidLevel = computed(() => Math.max(0, rules.value.findIndex((r) => r.pct > 0 || r.fixed > 0)))
+const sugLevel = ref<number | null>(null)
+const sugLevelValue = computed(() => sugLevel.value ?? firstPaidLevel.value)
+const sugField = ref<'pct' | 'cap'>('pct')
+const sugValue = ref<number | null>(null)
+/** 一起按同样倍数调整的项 */
+const scalePct = ref(true)
+const scaleCap = ref(true)
+const scaleFixed = ref(false)
+
+const roundPct = (p: number) => Number(p.toFixed(6))
+const roundMoney = (v: number) => (v >= 10_000 ? Math.round(v / 100) * 100 : Math.round(v))
+function scaled(k: number): VipRule[] {
+  return rules.value.map((r) => ({
+    threshold: r.threshold,
+    pct: scalePct.value ? roundPct(r.pct * k) : r.pct,
+    fixed: scaleFixed.value ? roundMoney(r.fixed * k) : r.fixed,
+    cap: scaleCap.value ? roundMoney(r.cap * k) : r.cap,
+  }))
+}
+/** 不取整的派发（二分用，单调） */
+function payoutAt(k: number): number {
+  let sum = 0
+  for (const u of users.value) {
+    const r = rules.value[u.vipLevel]
+    if (!r) continue
+    sum += salaryOf(
+      { threshold: r.threshold, pct: scalePct.value ? r.pct * k : r.pct, fixed: scaleFixed.value ? r.fixed * k : r.fixed, cap: scaleCap.value ? r.cap * k : r.cap },
+      betOf(u)
+    ).amount
+  }
+  return sum
+}
+
+const suggestion = computed<{ k: number; rules: VipRule[]; payout: number; note: string } | null>(() => {
+  if (!data.value || users.value.length === 0) return null
+  if (!scalePct.value && !scaleCap.value && !scaleFixed.value) return null
+  let k: number
+  let note = ''
+  if (sugMode.value === 'total') {
+    const target = sugTargetValue.value
+    if (!(target > 0)) return null
+    let hi = 1
+    while (payoutAt(hi) < target && hi < 1e4) hi *= 2
+    if (payoutAt(hi) < target) note = '调到很大也到不了目标（达标的人太少，或者没勾选会被封顶卡住的项），下面是能调到的最大值'
+    let lo = 0
+    for (let i = 0; i < 50; i++) {
+      const mid = (lo + hi) / 2
+      if (payoutAt(mid) < target) lo = mid
+      else hi = mid
+    }
+    k = hi
+  } else {
+    const base = rules.value[sugLevelValue.value]?.[sugField.value] ?? 0
+    if (!sugValue.value || sugValue.value <= 0 || base <= 0) return null
+    k = sugValue.value / base
+  }
+  const list = scaled(k)
+  return { k, rules: list, payout: payoutWith(list), note }
+})
+function applySuggestion() {
+  if (!suggestion.value) return
+  if (!confirm(`按建议把规则整体 × ${suggestion.value.k.toFixed(4)}？（改了还可以「恢复后台规则」）`)) return
+  act.value.rules = suggestion.value.rules.map((r) => ({ ...r }))
+}
+
+// ===== 会员明细 =====
+const onlyPaid = ref(true)
+const keyword = ref('')
+const listRows = computed(() => {
+  const kw = keyword.value.trim().toLowerCase()
+  return userRows.value
+    .filter((r) => (!onlyPaid.value || r.salary > 0) && (!kw || r.userId.includes(kw) || r.account.toLowerCase().includes(kw)))
+    .sort((a, b) => b.salary - a.salary || b.betUsed - a.betUsed)
+})
+const ROW_H = 32
+const { containerRef, onScroll, visibleRows, padTop, padBottom } = useVirtualRows(listRows, ROW_H)
+
+const money = (v: number) => formatNumberWithCommas(Number(v.toFixed(2)))
+const pctText = (v: number | null) => (v === null ? '-' : `${(v * 100).toFixed(2)}%`)
+</script>
+
+<template>
+  <div class="fc-wrap">
+    <div class="panel-card">
+      <div class="panel-header">
+        <span>{{ def.icon }} {{ def.label }} · 按历史打码测算</span>
+        <button class="btn-mini" :disabled="loading" @click="load()">{{ loading ? '查询中...' : '🔄 刷新' }}</button>
+      </div>
+      <div class="fc-bar">
+        <span class="fc-label">测算周期</span>
+        <button class="btn-mini" @click="shiftPeriod(-1)">◀</button>
+        <span class="mono font-bold">{{ period[0] }} ~ {{ period[1] }}</span>
+        <button class="btn-mini" @click="shiftPeriod(1)">▶</button>
+        <button class="btn-mini" @click="period = lastPeriod()">上{{ unitLabel }}</button>
+        <button class="btn-mini" @click="period = periodOf(todayUtc7())">本{{ unitLabel }}</button>
+        <span v-if="isCurrentPeriod" class="fc-tag gray">本{{ unitLabel }}还没过完，只算到今天</span>
+        <span class="fc-label fc-right">打码口径</span>
+        <div class="fc-seg">
+          <button :class="{ active: act.betField === 'bet' }" @click="act.betField = 'bet'">打码量 (bet)</button>
+          <button :class="{ active: act.betField === 'validBet' }" @click="act.betField = 'validBet'">有效投注</button>
+        </div>
+      </div>
+      <div class="fc-bar">
+        <span class="fc-label">占活动彩金</span>
+        <input v-model.number="act.sharePct" type="number" min="0" step="0.5" class="fc-input fc-num" />
+        <span class="fc-hint">%</span>
+        <span class="fc-hint">
+          → 每天预算 <b class="mono">{{ money(dailyBudget) }}</b>，本期 {{ periodDays }} 天预算
+          <b class="mono highlight-blue">{{ money(periodBudget) }}</b>
+          <template v-if="!cfg.avgDailyRecharge">（还没填平均日总充值，在上面填）</template>
+        </span>
+      </div>
+    </div>
+
+    <div v-if="error" class="fc-warn fc-bad">⚠️ {{ error }}</div>
+    <div v-if="data && (data.missingDays.length > 0 || data.syncing)" class="fc-warn">
+      <template v-if="data.syncing">⏳ {{ data.syncText || '正在拉会员当日投注' }}，拉完自动刷新</template>
+      <template v-else>
+        这段时间有 {{ data.missingDays.length }} 天还没拉会员当日投注（{{ data.missingDays[0] }}{{ data.missingDays.length > 1 ? ` ~ ${data.missingDays[data.missingDays.length - 1]}` : '' }}），算出来会偏少。
+        日运营报表同步时会自动拉；也可以现在补拉（最多往回 {{ data.maxDays }} 天）
+        <button class="btn-mini" @click="load(true)">⬇️ 补拉</button>
+      </template>
+    </div>
+
+    <div v-if="data" class="panel-card">
+      <div class="fc-kpis">
+        <div class="fc-kpi accent">
+          <span>测算派发合计</span><b class="mono">{{ money(totalPayout) }}</b>
+          <small>{{ formatNumberWithCommas(totalEligible) }} 人达标，{{ formatNumberWithCommas(totalCapped) }} 人封顶</small>
+        </div>
+        <div class="fc-kpi" :class="{ warn: budgetUse !== null && budgetUse > 1 }">
+          <span>占本期预算</span><b class="mono">{{ pctText(budgetUse) }}</b>
+          <small>预算 {{ money(periodBudget) }}<template v-if="budgetUse !== null">，{{ budgetUse > 1 ? '超出' : '剩余' }} {{ money(Math.abs(periodBudget - totalPayout)) }}</template></small>
+        </div>
+        <div class="fc-kpi">
+          <span>占本期总充值</span><b class="mono">{{ pctText(periodRecharge > 0 ? totalPayout / periodRecharge : null) }}</b>
+          <small>总充值 {{ money(periodRecharge) }}（{{ rechargeDays }} 天日报表）</small>
+        </div>
+        <div class="fc-kpi">
+          <span>有打码的会员</span><b class="mono">{{ formatNumberWithCommas(users.length) }}</b>
+          <small>已拉 {{ data.syncedDays }} / {{ periodDays }} 天，测试会员不算</small>
+        </div>
+        <div class="fc-kpi">
+          <span>后台实际 VIP 奖励</span><b class="mono">{{ money(actualVipReward) }}</b>
+          <small>含升级 / 周 / 月俸禄，仅参考</small>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel-card">
+      <div class="panel-header">
+        <span>📐 {{ def.label }}规则（下标 = VIP 等级，改了马上重算并自动保存）</span>
+        <div class="header-tools">
+          <button class="btn-mini" @click="addLevel">＋ 加一级</button>
+          <button class="btn-mini" :disabled="rules.length <= 1" @click="removeLevel">删最后一级</button>
+          <button class="btn-mini" @click="resetRules">恢复后台规则</button>
+        </div>
+      </div>
+      <div class="table-wrap fc-rules">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>VIP</th>
+              <th class="text-right">当{{ unitLabel }}打码 ≥</th>
+              <th class="text-right">比例</th>
+              <th class="text-right">固定值</th>
+              <th class="text-right">封顶（0 = 不封顶）</th>
+              <th class="text-right">会员数</th>
+              <th class="text-right">达标</th>
+              <th class="text-right">封顶人数</th>
+              <th class="text-right">派发</th>
+              <th class="text-right">人均</th>
+              <th class="text-right">占派发</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="(s, lv) in levelStats" :key="lv" :class="{ 'fc-dim': !rules[lv] || (rules[lv].pct <= 0 && rules[lv].fixed <= 0) }">
+              <td class="mono font-bold">VIP{{ lv }}</td>
+              <template v-if="rules[lv]">
+                <td><input v-model.number="act.rules[lv].threshold" type="number" min="0" class="fc-cell-input" /></td>
+                <td :title="pctLabel(rules[lv].pct)">
+                  <input v-model.number="act.rules[lv].pct" type="number" min="0" step="0.0001" class="fc-cell-input" />
+                </td>
+                <td><input v-model.number="act.rules[lv].fixed" type="number" min="0" class="fc-cell-input" /></td>
+                <td><input v-model.number="act.rules[lv].cap" type="number" min="0" class="fc-cell-input" /></td>
+              </template>
+              <td v-else colspan="4" class="text-muted">没有规则（会员等级比规则多，点「加一级」）</td>
+              <td class="text-right mono">{{ formatNumberWithCommas(s.users) }}</td>
+              <td class="text-right mono">{{ formatNumberWithCommas(s.eligible) }}</td>
+              <td class="text-right mono">{{ formatNumberWithCommas(s.capped) }}</td>
+              <td class="text-right mono font-bold">{{ money(s.payout) }}</td>
+              <td class="text-right mono">{{ s.eligible ? money(s.payout / s.eligible) : '-' }}</td>
+              <td class="text-right mono">{{ pctText(totalPayout > 0 ? s.payout / totalPayout : null) }}</td>
+            </tr>
+          </tbody>
+          <tfoot>
+            <tr class="fc-total">
+              <td>合计</td>
+              <td colspan="4"></td>
+              <td class="text-right mono">{{ formatNumberWithCommas(users.length) }}</td>
+              <td class="text-right mono">{{ formatNumberWithCommas(totalEligible) }}</td>
+              <td class="text-right mono">{{ formatNumberWithCommas(totalCapped) }}</td>
+              <td class="text-right mono">{{ money(totalPayout) }}</td>
+              <td class="text-right mono">{{ totalEligible ? money(totalPayout / totalEligible) : '-' }}</td>
+              <td class="text-right mono">100%</td>
+            </tr>
+          </tfoot>
+        </table>
+      </div>
+      <div class="fc-note">
+        规则：会员这{{ unitLabel }}的打码 ≥ 自己 VIP 等级的门槛，俸禄 = 打码 × 比例 + 固定值，超过封顶按封顶；比例填小数，0.002 = 0.2%。
+        VIP 等级取这段时间最后一天的；VIP0 / 比例和固定值都是 0 的等级不发。
+      </div>
+    </div>
+
+    <div class="panel-card">
+      <div class="panel-header">
+        <span>💡 建议规则（按 {{ period[0] }} ~ {{ period[1] }} 的打码算）</span>
+      </div>
+      <div class="fc-bar">
+        <div class="fc-seg">
+          <button :class="{ active: sugMode === 'total' }" @click="sugMode = 'total'">按派发总额</button>
+          <button :class="{ active: sugMode === 'level' }" @click="sugMode = 'level'">按某一级的设置</button>
+        </div>
+        <template v-if="sugMode === 'total'">
+          <span class="fc-label">目标派发</span>
+          <input v-model.number="sugTarget" type="number" min="0" class="fc-input fc-wide" :placeholder="`本期预算 ${money(periodBudget)}`" />
+          <span class="fc-hint">空 = 用本期预算；程序把规则整体按同一个倍数放大 / 缩小，让派发刚好到这个数</span>
+        </template>
+        <template v-else>
+          <select v-model.number="sugLevel" class="fc-input">
+            <option :value="null">VIP{{ firstPaidLevel }}（最低有俸禄的一级）</option>
+            <option v-for="(_, lv) in rules" :key="lv" :value="lv">VIP{{ lv }}</option>
+          </select>
+          <select v-model="sugField" class="fc-input">
+            <option value="pct">比例</option>
+            <option value="cap">封顶</option>
+          </select>
+          <span class="fc-label">设成</span>
+          <input v-model.number="sugValue" type="number" min="0" class="fc-input fc-wide" :placeholder="String(rules[sugLevelValue]?.[sugField] ?? '')" />
+          <span class="fc-hint">其他等级按同样倍数跟着调，保持原来的梯度</span>
+        </template>
+      </div>
+      <div class="fc-bar">
+        <span class="fc-label">一起调整</span>
+        <label class="fc-hint"><input v-model="scalePct" type="checkbox" /> 比例</label>
+        <label class="fc-hint"><input v-model="scaleCap" type="checkbox" /> 封顶</label>
+        <label class="fc-hint"><input v-model="scaleFixed" type="checkbox" /> 固定值</label>
+        <span class="fc-hint">（打码门槛不变）</span>
+      </div>
+      <template v-if="suggestion">
+        <div class="fc-bar">
+          <span>
+            建议整体 × <b class="mono highlight-blue">{{ suggestion.k.toFixed(4) }}</b>，派发
+            <b class="mono">{{ money(suggestion.payout) }}</b>（现在 {{ money(totalPayout) }}，
+            <span :class="suggestion.payout > totalPayout ? 'fc-up' : 'fc-down'">{{ suggestion.payout >= totalPayout ? '+' : '' }}{{ money(suggestion.payout - totalPayout) }}</span>），
+            占本期预算 {{ pctText(periodBudget > 0 ? suggestion.payout / periodBudget : null) }}，占本期总充值
+            {{ pctText(periodRecharge > 0 ? suggestion.payout / periodRecharge : null) }}
+          </span>
+          <button class="btn-mini btn-primary fc-right" @click="applySuggestion">套用建议</button>
+        </div>
+        <div v-if="suggestion.note" class="fc-warn">{{ suggestion.note }}</div>
+        <div class="table-wrap fc-rules">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>VIP</th>
+                <th class="text-right">打码 ≥</th>
+                <th class="text-right">比例：现在 → 建议</th>
+                <th class="text-right">固定值：现在 → 建议</th>
+                <th class="text-right">封顶：现在 → 建议</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(r, lv) in suggestion.rules" :key="lv" :class="{ 'fc-dim': r.pct <= 0 && r.fixed <= 0 }">
+                <td class="mono font-bold">VIP{{ lv }}</td>
+                <td class="text-right mono">{{ formatNumberWithCommas(r.threshold) }}</td>
+                <td class="text-right mono">{{ rules[lv].pct }} → <b>{{ r.pct }}</b></td>
+                <td class="text-right mono">{{ formatNumberWithCommas(rules[lv].fixed) }} → <b>{{ formatNumberWithCommas(r.fixed) }}</b></td>
+                <td class="text-right mono">{{ formatNumberWithCommas(rules[lv].cap) }} → <b>{{ formatNumberWithCommas(r.cap) }}</b></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </template>
+      <div v-else class="fc-note">
+        {{ !data || users.length === 0 ? '这段时间还没有会员打码数据' : sugMode === 'total' ? '先填目标派发（或填上面的平均日总充值得到预算）' : '填这一级要设成多少' }}
+      </div>
+    </div>
+
+    <div v-if="data" class="panel-card">
+      <div class="panel-header">
+        <span>👤 会员明细（{{ formatNumberWithCommas(listRows.length) }} 人）</span>
+        <div class="header-tools">
+          <input v-model="keyword" class="fc-input" placeholder="搜会员ID / 账号" />
+          <label class="fc-hint"><input v-model="onlyPaid" type="checkbox" /> 只看有俸禄的</label>
+        </div>
+      </div>
+      <div ref="containerRef" class="table-wrap fc-list" @scroll="onScroll">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>会员ID</th>
+              <th>账号</th>
+              <th class="text-right">VIP</th>
+              <th class="text-right">打码量</th>
+              <th class="text-right">有效投注</th>
+              <th class="text-right">充值</th>
+              <th class="text-right">有投注天数</th>
+              <th class="text-right">{{ unitLabel }}俸禄</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="listRows.length === 0">
+              <td colspan="9" class="empty-cell">{{ loading ? '查询中...' : '没有会员' }}</td>
+            </tr>
+            <template v-else>
+              <tr v-if="padTop > 0" :style="{ height: `${padTop}px` }"><td colspan="9"></td></tr>
+              <tr v-for="{ row: r, index: i } in visibleRows" :key="r.userId" :style="{ height: `${ROW_H}px` }">
+                <td class="mono">{{ i + 1 }}</td>
+                <td class="mono">{{ r.userId }}</td>
+                <td>{{ r.account }}</td>
+                <td class="text-right mono">{{ r.vipLevel }}</td>
+                <td class="text-right mono">{{ money(r.bet) }}</td>
+                <td class="text-right mono">{{ money(r.validBet) }}</td>
+                <td class="text-right mono">{{ money(r.recharge) }}</td>
+                <td class="text-right mono">{{ r.days }}</td>
+                <td class="text-right mono font-bold">
+                  {{ r.salary > 0 ? money(r.salary) : '-' }}<span v-if="r.capped" class="fc-tag gray">封顶</span>
+                </td>
+              </tr>
+              <tr v-if="padBottom > 0" :style="{ height: `${padBottom}px` }"><td colspan="9"></td></tr>
+            </template>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped src="../../tab5/styles/tab5Shared.css"></style>
+<style scoped src="./forecast.css"></style>

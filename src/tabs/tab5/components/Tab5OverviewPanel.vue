@@ -41,6 +41,7 @@ const emit = defineEmits<{
   (e: 'clear-table', source: Tab5SyncSource): void
   (e: 'resync-channel-stats', payload: { startDate: string; endDate: string }): void
   (e: 'clear-channel-stats'): void
+  (e: 'refresh-vip-levels'): void
   (e: 'close-missing'): void
 }>()
 
@@ -532,6 +533,15 @@ const rebateSummary = computed(() => {
                         @click="openDateModal('sonTypesMissing', s.source, '缺小类的日期')"
                       >
                         ↻ 补缺小类
+                      </button>
+                      <button
+                        v-if="s.source === 'rewards'"
+                        class="btn-mini btn-resync"
+                        :disabled="Boolean(checkingSource) || warehouseState.isSyncing"
+                        title="不请求后台：按本地优惠明细里的「VIP领取 / VIP升级」奖励（每升一级一条，金额对应等级），把会员表里还是旧等级的会员调上去，只往上调"
+                        @click="emit('refresh-vip-levels')"
+                      >
+                        ⬆️ 更新VIP等级
                       </button>
                       <button
                         class="btn-mini btn-danger"
