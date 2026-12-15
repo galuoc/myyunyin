@@ -365,6 +365,19 @@ function createTablesAndMigrate(db: DatabaseSync): void {
       PRIMARY KEY (date, user_id)
     );
     CREATE INDEX IF NOT EXISTS idx_user_daily_bets_user ON user_daily_bets(user_id, date);
+    -- 会员历史总打码底数：开站 ~ as_of 的累计（VIP 升级按历史总打码算；as_of 之后的加每日投注）
+    CREATE TABLE IF NOT EXISTS user_bet_baseline (
+      user_id TEXT PRIMARY KEY,
+      bet REAL NOT NULL DEFAULT 0,
+      valid_bet REAL NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS user_bet_baseline_meta (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      start_date TEXT NOT NULL DEFAULT '',
+      as_of TEXT NOT NULL DEFAULT '',
+      rows INTEGER NOT NULL DEFAULT 0,
+      fetched_at INTEGER NOT NULL DEFAULT 0
+    );
     CREATE TABLE IF NOT EXISTS user_daily_bet_days (
       date TEXT PRIMARY KEY,
       rows INTEGER NOT NULL DEFAULT 0,

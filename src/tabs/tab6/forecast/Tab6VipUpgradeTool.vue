@@ -15,10 +15,11 @@ import {
 } from './forecastStore'
 
 /**
- * VIP 升级测算：拿一段时间每个会员的打码量，从这段时间开始时的等级往上升（每一级要再打够「晋级需再打码」），
- * 每升一级发这一级的晋级奖金，看总派发和预算。
- * 开始时的等级 = 会员表现在的等级 − 这段时间开始后领到的升级奖励条数；开始时离下一级打了多少本地不知道，
- * 用「起始进度」假设（可以按同期实际发的升级奖励校准）
+ * VIP 升级测算（每天发）：拿一段时间每个会员每天的打码，从这段时间开始时的等级一天天往上升（每一级要再打够「晋级需再打码」），
+ * 哪天够了哪天升、发这一级的晋级奖金，看每天和合计的派发、预算。
+ * 升级看的是会员历史总打码（不是这段时间的）：开始前的历史总打码 = 历史底数（开站 ~ 底数截止日，从后台一次拉好）+ 之后的每日投注，
+ * 开始等级取「历史总打码够到的等级」和「会员表等级 − 这段时间开始后领到的升级奖励条数」里大的；
+ * 还没拉历史底数时，退回用「起始进度」假设（可以按同期实际发的升级奖励校准）
  */
 
 const props = defineProps<{ siteId: string }>()
@@ -35,6 +36,13 @@ interface UpgradeUser {
 }
 interface UpgradeData {
   users: UpgradeUser[]
+  /** 每个会员每天的打码：日期:充值:打码,… */
+  dailyUsers?: { userId: string; account: string; days: string }[]
+  /** 开始前的历史总打码（底数 + 每日投注）；还没拉底数是 null */
+  lifetime?: { startDate: string; asOf: string; rows: number; fetchedAt: number; usable: boolean; gapDays: number; before: Record<string, number> } | null
+  baselineSyncing?: boolean
+  baselineText?: string
+  baselineError?: string
   vipUpgrade?: { upgradesSince: Record<string, number>; actual: { records: number; users: number; amount: number } }
   syncedDays: number
   missingDays: string[]
@@ -44,19 +52,27 @@ interface UpgradeData {
   daily: { date: string; recharge: number }[]
 }
 
-// ===== 测算周期 =====
-const unit = ref<'week' | 'month'>('week')
-const unitLabel = computed(() => (unit.value === 'week' ? '周' : '月'))
-const periodOf = (d: string): [string, string] => (unit.value === 'week' ? weekOf(d) : monthOf(d))
-const lastPeriod = (): [string, string] => (unit.value === 'week' ? weekOf(addDays(todayUtc7(), -7)) : monthOf(addDays(monthOf(todayUtc7())[0], -1)))
+// ===== 测算周期：默认按天（昨天），也可以按周 / 月看每天发多少 =====
+type Unit = 'day' | 'week' | 'month'
+const unit = ref<Unit>('day')
+const unitLabel = computed(() => ({ day: '天', week: '周', month: '月' })[unit.value])
+const periodOf = (d: string): [string, string] => (unit.value === 'day' ? [d, d] : unit.value === 'week' ? weekOf(d) : monthOf(d))
+const lastPeriod = (): [string, string] =>
+  unit.value === 'day'
+    ? periodOf(addDays(todayUtc7(), -1))
+    : unit.value === 'week'
+      ? weekOf(addDays(todayUtc7(), -7))
+      : monthOf(addDays(monthOf(todayUtc7())[0], -1))
 const period = ref<[string, string]>(lastPeriod())
-function setUnit(u: 'week' | 'month') {
+function setUnit(u: Unit) {
   unit.value = u
   period.value = lastPeriod()
 }
 function shiftPeriod(dir: -1 | 1) {
   period.value = periodOf(dir < 0 ? addDays(period.value[0], -1) : addDays(period.value[1], 1))
 }
+const lastLabel = computed(() => (unit.value === 'day' ? '昨天' : `上${unitLabel.value}`))
+const thisLabel = computed(() => (unit.value === 'day' ? '今天' : `本${unitLabel.value}`))
 const periodDays = computed(() => daysBetween(period.value[0], period.value[1]))
 const isCurrentPeriod = computed(() => period.value[1] >= todayUtc7())
 
@@ -64,23 +80,23 @@ const data = ref<UpgradeData | null>(null)
 const loading = ref(false)
 const error = ref('')
 let pollTimer: ReturnType<typeof setTimeout> | null = null
-async function load(sync = false) {
+async function load(sync = false, syncBaseline = false) {
   if (pollTimer) clearTimeout(pollTimer)
   pollTimer = null
   loading.value = true
   error.value = ''
   const [startDate, endDate] = period.value
   try {
-    const res: any = await window.browserAPI.tab6.queryAnalytics({ menu: 'forecast', startDate, endDate, filters: { sync, vipUpgrade: true } })
+    const res: any = await window.browserAPI.tab6.queryAnalytics({ menu: 'forecast', startDate, endDate, filters: { sync, vipUpgrade: { betField: act.value.betField, syncBaseline } } })
     if (startDate !== period.value[0]) return
     if (!res?.ok) {
       throw new Error(
         /不允许查询这个页面/.test(String(res?.error)) ? '查数据的程序还是旧版本，不支持活动预测。本机请完全退出程序再打开；连远程的请对方更新程序并重启' : res?.error || '查询失败'
       )
     }
-    if (!res.data || !Array.isArray(res.data.users) || !res.data.vipUpgrade) throw new Error('查数据的程序还是旧版本，不支持 VIP 升级测算，请先更新')
+    if (!res.data || !Array.isArray(res.data.users) || !res.data.vipUpgrade || !Array.isArray(res.data.dailyUsers)) throw new Error('查数据的程序还是旧版本，不支持 VIP 升级测算，请先更新')
     data.value = res.data
-    if (res.data.syncing) pollTimer = setTimeout(() => void load(), 4000)
+    if (res.data.syncing || res.data.baselineSyncing) pollTimer = setTimeout(() => void load(), 4000)
   } catch (err: any) {
     error.value = err?.message || String(err)
   } finally {
@@ -88,6 +104,8 @@ async function load(sync = false) {
   }
 }
 watch(period, () => void load(), { immediate: true })
+// 每天的打码按口径取，换口径要重新查
+watch(() => act.value.betField, () => void load())
 onBeforeUnmount(() => {
   if (pollTimer) clearTimeout(pollTimer)
 })
@@ -107,41 +125,81 @@ interface SimRow {
   to: number
   bonus: number
 }
-/** progress：开始时离下一级已打的比例（0~1）；k：奖金倍数 */
+/** 每个会员每天的打码（按日期从早到晚） */
+const dailyBets = computed(() => {
+  const map = new Map<string, { date: string; bet: number }[]>()
+  for (const u of data.value?.dailyUsers ?? []) {
+    const list: { date: string; bet: number }[] = []
+    for (const part of u.days.split(',')) {
+      const [d, , b] = part.split(':')
+      if (d) list.push({ date: d, bet: Number(b) || 0 })
+    }
+    map.set(u.userId, list)
+  }
+  return map
+})
+/** 有能用的历史总打码 */
+const lifetime = computed(() => (data.value?.lifetime?.usable ? data.value.lifetime : null))
+/** 每一级要的历史总打码：表里是每级再打码时累加起来 */
+function cumNeeds(list: VipUpgradeLevel[]): number[] {
+  if (act.value.needMode === 'cumulative') return list.map((l) => Number(l.need) || 0)
+  let sum = 0
+  return list.map((l, i) => (i === 0 ? 0 : (sum += Number(l.need) || 0)))
+}
+/** 历史总打码够到哪一级 */
+function levelByTotal(cum: number[], list: VipUpgradeLevel[], total: number): number {
+  let lv = 0
+  for (let i = 1; i < list.length; i++) {
+    if ((Number(list[i].need) || 0) <= 0 || total < cum[i]) break
+    lv = i
+  }
+  return lv
+}
+/** 一天天模拟升级。progress：没有历史总打码时，开始时离下一级已打的比例（0~1）；k：奖金倍数 */
 function simulate(list: VipUpgradeLevel[], progress: number, k = 1) {
   const perLevel = list.map(() => ({ count: 0, bonus: 0 }))
+  const perDate = new Map<string, { users: number; upgrades: number; bonus: number }>()
   const rows: SimRow[] = []
   let payout = 0
   let upgrades = 0
-  const cumulative = act.value.needMode === 'cumulative'
+  const cum = cumNeeds(list)
+  const lt = lifetime.value
   for (const u of users.value) {
-    const from = startLevelOf(u)
+    let from: number
+    // acc = 开始前的历史总打码
+    let acc: number
+    if (lt) {
+      acc = lt.before[u.userId] ?? 0
+      from = Math.max(levelByTotal(cum, list, acc), startLevelOf(u))
+    } else {
+      from = startLevelOf(u)
+      const cur = cum[from] ?? 0
+      const next = cum[from + 1] ?? cur
+      acc = cur + (next - cur) * progress
+    }
     let lv = from
     let bonus = 0
-    const bet = betOf(u)
-    if (cumulative) {
-      // 表里是累计打码：开始时已打 = 这一级的累计 + 到下一级差额 × 进度
-      const cur = list[lv]?.need ?? 0
-      const next = list[lv + 1]?.need ?? cur
-      const total = cur + (next - cur) * progress + bet
-      while (list[lv + 1] && total >= list[lv + 1].need && list[lv + 1].need > 0) {
+    let bet = 0
+    for (const day of dailyBets.value.get(u.userId) ?? []) {
+      bet += day.bet
+      acc += day.bet
+      let dayUp = 0
+      let dayBonus = 0
+      while (list[lv + 1] && (Number(list[lv + 1].need) || 0) > 0 && acc >= cum[lv + 1]) {
         lv++
         const b = list[lv].bonus * k
-        bonus += b
+        dayUp++
+        dayBonus += b
         perLevel[lv].count++
         perLevel[lv].bonus += b
       }
-    } else {
-      let left = bet
-      let need = (list[lv + 1]?.need ?? 0) * (1 - progress)
-      while (list[lv + 1] && list[lv + 1].need > 0 && left >= need) {
-        left -= need
-        lv++
-        const b = list[lv].bonus * k
-        bonus += b
-        perLevel[lv].count++
-        perLevel[lv].bonus += b
-        need = list[lv + 1]?.need ?? 0
+      if (dayUp > 0) {
+        const pd = perDate.get(day.date) ?? { users: 0, upgrades: 0, bonus: 0 }
+        pd.users++
+        pd.upgrades += dayUp
+        pd.bonus += dayBonus
+        perDate.set(day.date, pd)
+        bonus += dayBonus
       }
     }
     if (lv > from) {
@@ -150,7 +208,7 @@ function simulate(list: VipUpgradeLevel[], progress: number, k = 1) {
       upgrades += lv - from
     }
   }
-  return { perLevel, rows, payout, upgrades }
+  return { perLevel, perDate: [...perDate.entries()].sort((a, b) => a[0].localeCompare(b[0])), rows, payout, upgrades }
 }
 const progress = computed(() => Math.min(99.99, Math.max(0, Number(act.value.startProgress) || 0)) / 100)
 const sim = computed(() => simulate(levels.value, progress.value))
@@ -184,6 +242,11 @@ const periodRecharge = computed(() => (data.value?.daily ?? []).reduce((s, d) =>
 const dailyBudget = computed(() => activityDailyBudget(cfg.value, 'vipUpgrade'))
 const periodBudget = computed(() => dailyBudget.value * periodDays.value)
 const budgetUse = computed(() => (periodBudget.value > 0 ? sim.value.payout / periodBudget.value : null))
+/** 到今天为止算了几天（日均用） */
+const simDays = computed(() => {
+  const end = period.value[1] < todayUtc7() ? period.value[1] : todayUtc7()
+  return Math.max(1, daysBetween(period.value[0], end))
+})
 /** 开始时各等级人数 */
 const startCounts = computed(() => {
   const out = levels.value.map(() => 0)
@@ -276,15 +339,16 @@ const pctText = (v: number | null) => (v === null || !Number.isFinite(v) ? '-' :
       </div>
       <div class="fc-bar">
         <div class="fc-seg">
+          <button :class="{ active: unit === 'day' }" @click="setUnit('day')">按天</button>
           <button :class="{ active: unit === 'week' }" @click="setUnit('week')">按周</button>
           <button :class="{ active: unit === 'month' }" @click="setUnit('month')">按月</button>
         </div>
         <button class="btn-mini" @click="shiftPeriod(-1)">◀</button>
-        <span class="mono font-bold">{{ period[0] }} ~ {{ period[1] }}</span>
+        <span class="mono font-bold">{{ period[0] === period[1] ? period[0] : `${period[0]} ~ ${period[1]}` }}</span>
         <button class="btn-mini" @click="shiftPeriod(1)">▶</button>
-        <button class="btn-mini" @click="period = lastPeriod()">上{{ unitLabel }}</button>
-        <button class="btn-mini" @click="period = periodOf(todayUtc7())">本{{ unitLabel }}</button>
-        <span v-if="isCurrentPeriod" class="fc-tag gray">本{{ unitLabel }}还没过完，只算到今天</span>
+        <button class="btn-mini" @click="period = lastPeriod()">{{ lastLabel }}</button>
+        <button class="btn-mini" @click="period = periodOf(todayUtc7())">{{ thisLabel }}</button>
+        <span v-if="isCurrentPeriod" class="fc-tag gray">{{ thisLabel }}还没过完，只算到现在</span>
         <span class="fc-label fc-right">打码口径</span>
         <div class="fc-seg">
           <button :class="{ active: act.betField === 'bet' }" @click="act.betField = 'bet'">打码量 (bet)</button>
@@ -297,11 +361,27 @@ const pctText = (v: number | null) => (v === null || !Number.isFinite(v) ? '-' :
           <button :class="{ active: act.needMode === 'incremental' }" title="每一级要从上一级起再打这么多码" @click="act.needMode = 'incremental'">每级再打码</button>
           <button :class="{ active: act.needMode === 'cumulative' }" title="表里的数是从 0 开始累计的打码" @click="act.needMode = 'cumulative'">累计打码</button>
         </div>
-        <span class="fc-label">起始进度</span>
-        <input v-model.lazy.number="act.startProgress" type="number" min="0" max="99.99" step="1" class="fc-input fc-num" />
-        <span class="fc-hint">%</span>
-        <button class="btn-mini" :disabled="!data" @click="calibrate">按同期实际校准</button>
-        <span class="fc-hint">{{ calibrateNote || '周期开始时离下一级已经打了多少，本地不知道；0 = 都从头打' }}</span>
+        <template v-if="lifetime">
+          <span class="fc-tag">按历史总打码</span>
+          <span class="fc-hint">
+            底数 {{ lifetime.startDate }} ~ {{ lifetime.asOf }}（{{ formatNumberWithCommas(lifetime.rows) }} 人）+ 之后的每日投注
+            <b v-if="lifetime.gapDays > 0" class="fc-bad">，中间缺 {{ lifetime.gapDays }} 天每日投注，会偏少</b>
+          </span>
+          <button class="btn-mini" :disabled="data?.baselineSyncing" @click="load(false, true)">{{ data?.baselineSyncing ? '⏳ 拉取中...' : '重新拉历史底数' }}</button>
+        </template>
+        <template v-else>
+          <button class="btn-mini btn-primary" :disabled="!data || data.baselineSyncing" @click="load(false, true)">
+            {{ data?.baselineSyncing ? '⏳ 拉取中...' : '⬇️ 拉历史总打码' }}
+          </button>
+          <span class="fc-hint fc-bad">
+            {{ data?.lifetime && !data.lifetime.usable ? `历史底数截至 ${data.lifetime.asOf}，比这段时间晚，选更近的日期或重新拉` : '还没有历史总打码，先用「起始进度」假设' }}
+          </span>
+          <span class="fc-label">起始进度</span>
+          <input v-model.lazy.number="act.startProgress" type="number" min="0" max="99.99" step="1" class="fc-input fc-num" />
+          <span class="fc-hint">%</span>
+          <button class="btn-mini" :disabled="!data" @click="calibrate">按同期实际校准</button>
+          <span v-if="calibrateNote" class="fc-hint">{{ calibrateNote }}</span>
+        </template>
         <span class="fc-label fc-right">占活动彩金</span>
         <input v-model.lazy.number="act.sharePct" type="number" min="0" step="0.5" class="fc-input fc-num" />
         <span class="fc-hint">% → 本期 {{ periodDays }} 天预算 <b class="mono highlight-blue">{{ money(periodBudget) }}</b></span>
@@ -309,6 +389,8 @@ const pctText = (v: number | null) => (v === null || !Number.isFinite(v) ? '-' :
     </div>
 
     <div v-if="error" class="fc-warn fc-bad">⚠️ {{ error }}</div>
+    <div v-if="data?.baselineSyncing" class="fc-warn">⏳ {{ data.baselineText || '正在拉历史总打码' }}，拉完自动刷新</div>
+    <div v-else-if="data?.baselineError" class="fc-warn fc-bad">⚠️ 拉历史总打码失败：{{ data.baselineError }}</div>
     <div v-if="data && (data.missingDays.length > 0 || data.syncing)" class="fc-warn">
       <template v-if="data.syncing">⏳ {{ data.syncText || '正在拉会员当日投注' }}，拉完自动刷新</template>
       <template v-else>
@@ -321,6 +403,10 @@ const pctText = (v: number | null) => (v === null || !Number.isFinite(v) ? '-' :
         <div class="fc-kpi accent">
           <span>测算晋级奖金</span><b class="mono">{{ money(sim.payout) }}</b>
           <small>{{ formatNumberWithCommas(sim.rows.length) }} 人升级 {{ formatNumberWithCommas(sim.upgrades) }} 次</small>
+        </div>
+        <div v-if="simDays > 1" class="fc-kpi accent">
+          <span>每天平均支出</span><b class="mono">{{ money(sim.payout / simDays) }}</b>
+          <small>{{ simDays }} 天；每天预算 {{ money(dailyBudget) }}</small>
         </div>
         <div class="fc-kpi">
           <span>同期实际升级奖励</span><b class="mono">{{ money(actual.amount) }}</b>
@@ -338,6 +424,32 @@ const pctText = (v: number | null) => (v === null || !Number.isFinite(v) ? '-' :
           <span>有打码的会员</span><b class="mono">{{ formatNumberWithCommas(users.length) }}</b>
           <small>已拉 {{ data.syncedDays }} / {{ periodDays }} 天，测试会员不算</small>
         </div>
+      </div>
+    </div>
+
+    <div v-if="data && sim.perDate.length > 0 && period[0] !== period[1]" class="panel-card">
+      <div class="panel-header"><span>📆 每天晋级奖金支出</span></div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>日期</th>
+              <th class="text-right">升级人数</th>
+              <th class="text-right">升级次数</th>
+              <th class="text-right">晋级奖金</th>
+              <th class="text-right">占每天预算</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="[d, v] in sim.perDate" :key="d">
+              <td class="mono">{{ d }}</td>
+              <td class="text-right mono">{{ formatNumberWithCommas(v.users) }}</td>
+              <td class="text-right mono">{{ formatNumberWithCommas(v.upgrades) }}</td>
+              <td class="text-right mono font-bold">{{ money(v.bonus) }}</td>
+              <td class="text-right mono" :class="{ 'fc-bad': dailyBudget > 0 && v.bonus > dailyBudget }">{{ pctText(dailyBudget > 0 ? v.bonus / dailyBudget : null) }}</td>
+            </tr>
+          </tbody>
+        </table>
       </div>
     </div>
 
@@ -389,7 +501,8 @@ const pctText = (v: number | null) => (v === null || !Number.isFinite(v) ? '-' :
         </table>
       </div>
       <div class="fc-note">
-        开始时的等级 = 会员表现在的等级 − 这段时间开始后领到的 VIP 升级奖励条数；这段时间的打码从开始等级往上一级一级升，每升一级发那一级的晋级奖金（一次打码多可以连升几级）。
+        升级按历史总打码：开始前的历史总打码 = 历史底数 + 之后的每日投注，开始等级取它够到的等级和「会员表等级 − 这段时间开始后领到的升级奖励条数」里大的；
+        「每级再打码」时每一级要的历史总打码 = 前面各级加起来。按天累加打码，哪天够了下一级就那天升级、发那一级的晋级奖金（一天打码多可以连升几级）。
         保级条件都是 0，不考虑降级。
       </div>
     </div>

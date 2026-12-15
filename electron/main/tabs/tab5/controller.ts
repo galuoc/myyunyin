@@ -388,6 +388,10 @@ export class Tab5Controller {
   /** 会员每日投注（活动预测用）正在拉 / 拉到哪天 */
   private userBetSyncing: Promise<void> | null = null
   private userBetSyncText = ''
+  /** 会员历史总打码底数（VIP 升级用）正在拉 */
+  private baselineSyncing: Promise<void> | null = null
+  private baselineText = ''
+  private baselineError = ''
   private statusText = `待启动（点击「启动定时拉取」每 ${TAB5_SYNC_INTERVAL_MS / 60_000} 分钟自动同步）`
   private lastSyncTimeText = '尚未同步'
   private logs: Tab5SyncLogItem[] = []
@@ -840,6 +844,8 @@ export class Tab5Controller {
           done++
         }
         this.pushLog(true, `[会员当日投注·${triggerLabel}] ${days[0]} ~ ${days[days.length - 1]} 共 ${done} 天，入库 ${rowsTotal} 行`)
+        // 还没有历史总打码底数：接着拉一次（VIP 升级按历史总打码算）
+        if (!this.db.userDailyBets.getBaselineMeta()) void this.syncUserBetBaseline()
       } catch (err: any) {
         this.pushLog(false, `[会员当日投注·${triggerLabel}] 拉到第 ${done + 1}/${days.length} 天失败: ${err?.message || err}`)
       }
@@ -850,6 +856,100 @@ export class Tab5Controller {
       this.broadcastState()
     })
     return this.userBetSyncing
+  }
+
+  /**
+   * 拉会员历史总打码底数：开站（最早注册日）~ 最早一天每日投注的前一天，每个会员的打码合计；
+   * 之后的历史总打码 = 底数 + 每日投注。后台不支持这么长的时间段就按月分段拉再加起来
+   */
+  public syncUserBetBaseline(): Promise<void> {
+    if (this.baselineSyncing) return this.baselineSyncing
+    const run = async () => {
+      const start = this.db.userDailyBets.siteStartDate()
+      const first = this.db.userDailyBets.firstSyncedDay()
+      const asOf = first ? addDaysToDate(first, -1) : getUtc7DateString(-USER_BET_MAX_DAYS - 1)
+      if (!start || start > asOf) {
+        this.db.userDailyBets.replaceBaseline(start || asOf, asOf, new Map())
+        return
+      }
+      this.baselineError = ''
+      const totals = new Map<string, { bet: number; validBet: number }>()
+      const add = (rows: Map<string, { bet: number; validBet: number }>) => {
+        for (const [u, t] of rows) {
+          const x = totals.get(u) ?? { bet: 0, validBet: 0 }
+          x.bet += t.bet
+          x.validBet += t.validBet
+          totals.set(u, x)
+        }
+      }
+      try {
+        try {
+          this.baselineText = `正在拉历史总打码 ${start} ~ ${asOf}`
+          this.broadcastState()
+          add(await this.fetchUsersBetRange(start, asOf))
+        } catch {
+          // 时间段太长：按月分段
+          totals.clear()
+          for (let s = start; s <= asOf; ) {
+            const e0 = addDaysToDate(s, 29)
+            const e = e0 > asOf ? asOf : e0
+            this.baselineText = `正在分段拉历史总打码 ${s} ~ ${e}`
+            this.broadcastState()
+            add(await this.fetchUsersBetRange(s, e))
+            s = addDaysToDate(e, 1)
+          }
+        }
+        const n = this.db.userDailyBets.replaceBaseline(start, asOf, totals)
+        this.pushLog(true, `[会员历史总打码] ${start} ~ ${asOf} 入库 ${n} 个会员`)
+      } catch (err: any) {
+        this.baselineError = err?.message || String(err)
+        this.pushLog(false, `[会员历史总打码] 失败: ${this.baselineError}`)
+      }
+    }
+    this.baselineSyncing = run().finally(() => {
+      this.baselineSyncing = null
+      this.baselineText = ''
+      this.broadcastState()
+    })
+    return this.baselineSyncing
+  }
+
+  /** 后台会员综合报表一个时间段内每个会员的打码合计（翻完所有页） */
+  private async fetchUsersBetRange(start: string, end: string): Promise<Map<string, { bet: number; validBet: number }>> {
+    let limit = BET_RATIO_PAGE_SIZE
+    let offset = 0
+    let total = 0
+    const out = new Map<string, { bet: number; validBet: number }>()
+    for (let page = 0; page < BET_RATIO_MAX_PAGES; page++) {
+      const res = await this.requestWithTimeFallback(
+        (s, e) =>
+          `/report/userAllList?offset=${offset}&limit=${limit}&pageSize=${limit}&pageNumber=${Math.floor(offset / limit) + 1}&startTime=${encodeURIComponent(
+            s
+          )}&endTime=${encodeURIComponent(e)}&channelId=&gamePrefTagId=&searchField=userId&searchValue=&_=${Date.now()}`,
+        `${start} 00:00:00`,
+        `${end} 23:59:59`
+      )
+      const list = findRespRows(res.resp) ?? []
+      const d = res.resp?.data
+      total = Number(d?.total ?? d?.totalCount ?? d?.count ?? res.resp?.total ?? 0) || total
+      offset += list.length
+      for (const r of list) {
+        const userId = String(r?.userId ?? '').trim()
+        if (!userId) continue
+        const x = out.get(userId) ?? { bet: 0, validBet: 0 }
+        x.bet += pickMoney(r, BET_KEYS, BET_RE) ?? 0
+        x.validBet += pickMoney(r, VALID_BET_KEYS, VALID_BET_RE) ?? 0
+        out.set(userId, x)
+      }
+      if (this.baselineSyncing) this.baselineText = `正在拉历史总打码 ${start} ~ ${end}（${offset}${total ? ` / ${total}` : ''}）`
+      if (list.length === 0 || (total > 0 && offset >= total)) break
+      if (list.length < limit) {
+        if (total <= 0) break
+        limit = list.length
+      }
+      await new Promise((r) => setTimeout(r, 150))
+    }
+    return out
   }
 
   /** 拉某一天全部会员的当日投注，整天替换入库，返回行数 */
@@ -908,7 +1008,7 @@ export class Tab5Controller {
     rechargeOnly = false,
     checkin?: { minRecharge?: number; minBet?: number; betField?: string } | null,
     patron = false,
-    vipUpgrade = false
+    vipUpgrade?: { betField?: string } | boolean | null
   ) {
     const daily = this.db.dailyOp.getRange(startDate, endDate).map((r) => ({ date: r.reportDate, recharge: r.totalDeposit }))
     // 只要每天的总充值（算平均日充值用）
@@ -945,7 +1045,30 @@ export class Tab5Controller {
     return {
       users: this.db.userDailyBets.getPeriodUsers(startDate, endDate),
       // VIP升级：这段时间开始后每人领了几条升级奖励（推算开始时的等级）+ 同期实际发的升级奖励
-      ...(vipUpgrade ? { vipUpgrade: this.db.rewards.vipUpgradeStats(startDate, endDate) } : {}),
+      ...(vipUpgrade
+        ? {
+            vipUpgrade: this.db.rewards.vipUpgradeStats(startDate, endDate),
+            // 历史总打码：这段时间开始前每人累计打了多少（底数 + 每日投注）；syncBaseline 时重新拉底数
+            ...(() => {
+              const field = typeof vipUpgrade === 'object' && vipUpgrade.betField === 'validBet' ? 'validBet' : 'bet'
+              if (typeof vipUpgrade === 'object' && (vipUpgrade as any).syncBaseline) void this.syncUserBetBaseline()
+              return {
+                lifetime: this.db.userDailyBets.lifetimeBefore(startDate, endDate, field),
+                baselineSyncing: !!this.baselineSyncing,
+                baselineText: this.baselineText,
+                baselineError: this.baselineError,
+              }
+            })(),
+            // 每个会员每天的打码（VIP 升级按天模拟，看每天发多少）
+            dailyUsers: this.db.userDailyBets.getPeriodDaily(
+              startDate,
+              endDate,
+              0,
+              0.01,
+              typeof vipUpgrade === 'object' && vipUpgrade.betField === 'validBet' ? 'validBet' : 'bet'
+            ),
+          }
+        : {}),
       syncedDays: synced.size,
       missingDays,
       syncing: !!this.userBetSyncing,
@@ -4809,7 +4932,7 @@ export class Tab5Controller {
         break
       // 活动预测：会员打码量（VIP 周 / 月俸禄）、每天总充值
       case 'forecast':
-        data = this.getForecastData(startDate, endDate, !!input.filters?.sync, !!input.filters?.rechargeOnly, input.filters?.checkin, !!input.filters?.patron, !!input.filters?.vipUpgrade)
+        data = this.getForecastData(startDate, endDate, !!input.filters?.sync, !!input.filters?.rechargeOnly, input.filters?.checkin, !!input.filters?.patron, input.filters?.vipUpgrade)
         break
     }
 

@@ -43,6 +43,70 @@ export class UserDailyBetRepository {
     return records.length
   }
 
+  /** 整体替换历史总打码底数（开站 startDate ~ asOf 的累计） */
+  public replaceBaseline(startDate: string, asOf: string, totals: Map<string, { bet: number; validBet: number }>): number {
+    const stmt = this.db.prepare(`INSERT OR REPLACE INTO user_bet_baseline (user_id, bet, valid_bet) VALUES (?, ?, ?)`)
+    withTransaction(this.db, () => {
+      this.db.exec(`DELETE FROM user_bet_baseline`)
+      for (const [userId, t] of totals) if (userId) stmt.run(userId, t.bet, t.validBet)
+      this.db
+        .prepare(`INSERT OR REPLACE INTO user_bet_baseline_meta (id, start_date, as_of, rows, fetched_at) VALUES (1, ?, ?, ?, ?)`)
+        .run(startDate, asOf, totals.size, Date.now())
+    })
+    return totals.size
+  }
+
+  public getBaselineMeta(): { startDate: string; asOf: string; rows: number; fetchedAt: number } | null {
+    const r: any = this.db.prepare(`SELECT * FROM user_bet_baseline_meta WHERE id = 1`).get()
+    return r ? { startDate: String(r.start_date), asOf: String(r.as_of), rows: Number(r.rows), fetchedAt: Number(r.fetched_at) } : null
+  }
+
+  /**
+   * 日期段 [startDate, endDate] 里有打码的会员，在 startDate 之前的历史总打码 = 底数 + 底数之后到 startDate 前一天的每日投注；
+   * 返回 userId → 总打码，以及中间缺了几天每日投注（缺了会偏少）
+   */
+  public lifetimeBefore(startDate: string, endDate: string, betField: 'bet' | 'validBet') {
+    const meta = this.getBaselineMeta()
+    if (!meta) return null
+    const col = betField === 'validBet' ? 'valid_bet' : 'bet'
+    const rows: any[] = this.db
+      .prepare(
+        `WITH p AS (SELECT DISTINCT user_id FROM user_daily_bets WHERE date >= ? AND date <= ?),
+         d AS (
+           SELECT user_id, SUM(${col}) AS s FROM user_daily_bets
+           WHERE date > ? AND date < ? AND user_id IN (SELECT user_id FROM p)
+           GROUP BY user_id
+         )
+         SELECT p.user_id AS u, COALESCE(b.${col}, 0) + COALESCE(d.s, 0) AS t
+         FROM p LEFT JOIN user_bet_baseline b ON b.user_id = p.user_id LEFT JOIN d ON d.user_id = p.user_id`
+      )
+      .all(startDate, endDate, meta.asOf, startDate)
+    // 底数之后到 startDate 前一天应该有几天每日投注、实际拉了几天
+    const expected = Math.max(0, Math.round((Date.parse(`${startDate}T00:00:00Z`) - Date.parse(`${meta.asOf}T00:00:00Z`)) / 86_400_000) - 1)
+    const got: any = this.db
+      .prepare(`SELECT COUNT(*) AS c FROM user_daily_bet_days WHERE date > ? AND date < ?`)
+      .get(meta.asOf, startDate)
+    return {
+      ...meta,
+      /** startDate 早于底数截止日：底数里已经含了这段时间的打码，不能用 */
+      usable: startDate > meta.asOf,
+      gapDays: Math.max(0, expected - Number(got?.c ?? 0)),
+      before: Object.fromEntries(rows.map((r) => [String(r.u), Number(Number(r.t ?? 0).toFixed(2))])) as Record<string, number>,
+    }
+  }
+
+  /** 开站日期（最早的注册日期） */
+  public siteStartDate(): string {
+    const r: any = this.db.prepare(`SELECT MIN(register_date) AS d FROM users WHERE register_date <> ''`).get()
+    return String(r?.d ?? '')
+  }
+
+  /** 最早拉过每日投注的日期 */
+  public firstSyncedDay(): string {
+    const r: any = this.db.prepare(`SELECT MIN(date) AS d FROM user_daily_bet_days`).get()
+    return String(r?.d ?? '')
+  }
+
   /** 拉过多少天 */
   public countDays(): number {
     const row: any = this.db.prepare(`SELECT COUNT(*) AS c FROM user_daily_bet_days`).get()

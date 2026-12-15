@@ -129,8 +129,8 @@ export interface ForecastConfig {
 }
 
 /** 已做的活动工具；后面加养客等往这里加 */
-export const ACTIVITY_DEFS: { id: ActivityId; label: string; icon: string; period: 'week' | 'month'; kind: 'vip' | 'checkin' | 'patron' | 'vipUpgrade' }[] = [
-  { id: 'vipUpgrade', label: 'VIP升级', icon: '⬆️', period: 'week', kind: 'vipUpgrade' },
+export const ACTIVITY_DEFS: { id: ActivityId; label: string; icon: string; period: 'day' | 'week' | 'month'; kind: 'vip' | 'checkin' | 'patron' | 'vipUpgrade' }[] = [
+  { id: 'vipUpgrade', label: 'VIP升级', icon: '⬆️', period: 'day', kind: 'vipUpgrade' },
   { id: 'vipWeekly', label: 'VIP周俸禄', icon: '📅', period: 'week', kind: 'vip' },
   { id: 'vipMonthly', label: 'VIP月俸禄', icon: '🗓️', period: 'month', kind: 'vip' },
   { id: 'checkin', label: '签到', icon: '✅', period: 'week', kind: 'checkin' },
@@ -138,7 +138,7 @@ export const ACTIVITY_DEFS: { id: ActivityId; label: string; icon: string; perio
 ]
 
 /** 预算按多少天算一个周期 */
-export const PERIOD_DAYS = { week: 7, month: 30 } as const
+export const PERIOD_DAYS = { day: 1, week: 7, month: 30 } as const
 
 const r = (threshold: number, pct: number, cap: number): VipRule => ({ threshold, pct, fixed: 0, cap })
 

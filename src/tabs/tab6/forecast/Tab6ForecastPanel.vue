@@ -180,7 +180,7 @@ const fmtTime = (ts: number) => {
               <td class="font-bold">{{ r.icon }} {{ r.label }}</td>
               <td class="text-right"><input v-model.lazy.number="cfg.activities[r.id].sharePct" type="number" min="0" step="0.5" class="fc-cell-input" style="width: 80px" /> %</td>
               <td class="text-right mono">{{ money(r.daily) }}</td>
-              <td class="text-right mono">{{ money(r.periodBudget) }}<span class="fc-hint">/{{ r.period === 'week' ? '周' : '月' }}</span></td>
+              <td class="text-right mono">{{ money(r.periodBudget) }}<span class="fc-hint">/{{ r.period === 'day' ? '天' : r.period === 'week' ? '周' : '月' }}</span></td>
               <td class="mono">
                 <template v-if="r.result">{{ r.result.startDate }} ~ {{ r.result.endDate }} <span class="fc-hint">（{{ fmtTime(r.result.computedAt) }} 算）</span></template>
                 <span v-else class="text-muted">还没测算，点右边去算</span>
@@ -211,7 +211,7 @@ const fmtTime = (ts: number) => {
         </table>
       </div>
       <div class="fc-note">
-        每天预算 = 平均日总充值 × 活动彩金占比 × 这个活动的占比；每期预算周按 7 天、月按 30 天算。
+        每天预算 = 平均日总充值 × 活动彩金占比 × 这个活动的占比；每期预算按天、周 7 天、月 30 天算。
         测算派发用的是各工具页最近一次打开的周期和规则（按历史打码算），折合每天 = 派发 ÷ 周期天数。以后加的工具也会列在这里。
       </div>
     </div>
