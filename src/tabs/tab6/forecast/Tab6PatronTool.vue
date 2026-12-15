@@ -42,12 +42,20 @@ interface PatronData {
 }
 
 // ===== 测算周期 =====
-const unit = ref<'week' | 'month'>('week')
-const unitLabel = computed(() => (unit.value === 'week' ? '周' : '月'))
-const periodOf = (d: string): [string, string] => (unit.value === 'week' ? weekOf(d) : monthOf(d))
-const lastPeriod = (): [string, string] => (unit.value === 'week' ? weekOf(addDays(todayUtc7(), -7)) : monthOf(addDays(monthOf(todayUtc7())[0], -1)))
+type Unit = 'day' | 'week' | 'month'
+const unit = ref<Unit>('day')
+const unitLabel = computed(() => ({ day: '天', week: '周', month: '月' })[unit.value])
+const periodOf = (d: string): [string, string] => (unit.value === 'day' ? [d, d] : unit.value === 'week' ? weekOf(d) : monthOf(d))
+const lastPeriod = (): [string, string] =>
+  unit.value === 'day'
+    ? periodOf(addDays(todayUtc7(), -1))
+    : unit.value === 'week'
+      ? weekOf(addDays(todayUtc7(), -7))
+      : monthOf(addDays(monthOf(todayUtc7())[0], -1))
+const lastLabel = computed(() => (unit.value === 'day' ? '昨天' : `上${unitLabel.value}`))
+const thisLabel = computed(() => (unit.value === 'day' ? '今天' : `本${unitLabel.value}`))
 const period = ref<[string, string]>(lastPeriod())
-function setUnit(u: 'week' | 'month') {
+function setUnit(u: Unit) {
   unit.value = u
   period.value = lastPeriod()
 }
@@ -257,15 +265,16 @@ const pctText = (v: number | null) => (v === null || !Number.isFinite(v) ? '-' :
       </div>
       <div class="fc-bar">
         <div class="fc-seg">
+          <button :class="{ active: unit === 'day' }" @click="setUnit('day')">按天</button>
           <button :class="{ active: unit === 'week' }" @click="setUnit('week')">按周</button>
           <button :class="{ active: unit === 'month' }" @click="setUnit('month')">按月</button>
         </div>
         <button class="btn-mini" @click="shiftPeriod(-1)">◀</button>
-        <span class="mono font-bold">{{ period[0] }} ~ {{ period[1] }}</span>
+        <span class="mono font-bold">{{ period[0] === period[1] ? period[0] : `${period[0]} ~ ${period[1]}` }}</span>
         <button class="btn-mini" @click="shiftPeriod(1)">▶</button>
-        <button class="btn-mini" @click="period = lastPeriod()">上{{ unitLabel }}</button>
-        <button class="btn-mini" @click="period = periodOf(todayUtc7())">本{{ unitLabel }}</button>
-        <span v-if="isCurrentPeriod" class="fc-tag gray">本{{ unitLabel }}还没过完，只算到今天</span>
+        <button class="btn-mini" @click="period = lastPeriod()">{{ lastLabel }}</button>
+        <button class="btn-mini" @click="period = periodOf(todayUtc7())">{{ thisLabel }}</button>
+        <span v-if="isCurrentPeriod" class="fc-tag gray">{{ thisLabel }}还没过完，只算到现在</span>
         <span class="fc-label fc-right">占活动彩金</span>
         <input v-model.lazy.number="act.sharePct" type="number" min="0" step="0.5" class="fc-input fc-num" />
         <span class="fc-hint">% → 每天预算 <b class="mono">{{ money(dailyBudget) }}</b>，本期 {{ periodDays }} 天 <b class="mono highlight-blue">{{ money(periodBudget) }}</b></span>
@@ -391,7 +400,7 @@ const pctText = (v: number | null) => (v === null || !Number.isFinite(v) ? '-' :
       </div>
     </div>
 
-    <div v-if="perDate.length > 0" class="panel-card">
+    <div v-if="perDate.length > 1" class="panel-card">
       <div class="panel-header"><span>📆 每天进养客（未折算）</span></div>
       <div class="table-wrap">
         <table class="data-table">

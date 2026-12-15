@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { formatNumberWithCommas } from '../../tab3/utils/formatters'
 import Tab6VipSalaryTool from './Tab6VipSalaryTool.vue'
 import Tab6CheckinTool from './Tab6CheckinTool.vue'
+import { exportForecastExcel } from './forecastExport'
 import Tab6PatronTool from './Tab6PatronTool.vue'
 import Tab6VipUpgradeTool from './Tab6VipUpgradeTool.vue'
 import { ACTIVITY_DEFS, PERIOD_DAYS, activityDailyBudget, addDays, dailyBonusBudget, todayUtc7, useForecastConfig, type ActivityId } from './forecastStore'
@@ -33,7 +34,12 @@ function switchTab(t: SubTab) {
 }
 /** 打开过的工具页保留（v-show），切回来不重新查 */
 const opened = ref(new Set<SubTab>([tab.value]))
-const isOpened = (t: SubTab) => opened.value.has(t) || tab.value === t
+/** 看过预测统计：所有活动页都在后台打开算一遍，汇总才有每个活动的测算 */
+const allOpened = ref(tab.value === 'summary')
+watch(tab, (t) => {
+  if (t === 'summary') allOpened.value = true
+})
+const isOpened = (t: SubTab) => allOpened.value || opened.value.has(t) || tab.value === t
 const markOpened = (t: SubTab) => {
   opened.value.add(t)
   switchTab(t)
@@ -143,6 +149,7 @@ const fmtTime = (ts: number) => {
     <div v-show="tab === 'summary'" class="panel-card">
       <div class="panel-header">
         <span>📊 预测统计 · 各活动预算和测算派发</span>
+        <button class="btn-mini btn-primary" title="把总预算、各活动预测和每个活动的配置导出成一个 Excel（每个活动一页）" @click="exportForecastExcel(cfg, siteId)">📥 导出 Excel</button>
       </div>
       <div class="fc-kpis">
         <div class="fc-kpi accent">
@@ -212,7 +219,7 @@ const fmtTime = (ts: number) => {
       </div>
       <div class="fc-note">
         每天预算 = 平均日总充值 × 活动彩金占比 × 这个活动的占比；每期预算按天、周 7 天、月 30 天算。
-        测算派发用的是各工具页最近一次打开的周期和规则（按历史打码算），折合每天 = 派发 ÷ 周期天数。以后加的工具也会列在这里。
+        打开这一页时各活动会在后台按各自页面当前的周期（默认昨天）和规则算一遍，折合每天 = 派发 ÷ 周期天数。以后加的工具也会列在这里。
       </div>
     </div>
   </div>

@@ -133,8 +133,8 @@ export const ACTIVITY_DEFS: { id: ActivityId; label: string; icon: string; perio
   { id: 'vipUpgrade', label: 'VIP升级', icon: '⬆️', period: 'day', kind: 'vipUpgrade' },
   { id: 'vipWeekly', label: 'VIP周俸禄', icon: '📅', period: 'week', kind: 'vip' },
   { id: 'vipMonthly', label: 'VIP月俸禄', icon: '🗓️', period: 'month', kind: 'vip' },
-  { id: 'checkin', label: '签到', icon: '✅', period: 'week', kind: 'checkin' },
-  { id: 'patron', label: '养客', icon: '🌱', period: 'week', kind: 'patron' },
+  { id: 'checkin', label: '签到', icon: '✅', period: 'day', kind: 'checkin' },
+  { id: 'patron', label: '养客', icon: '🌱', period: 'day', kind: 'patron' },
 ]
 
 /** 预算按多少天算一个周期 */

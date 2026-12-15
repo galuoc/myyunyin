@@ -42,13 +42,21 @@ interface CheckinData {
   daily: { date: string; recharge: number }[]
 }
 
-// ===== 测算周期：周（默认上周）或月 =====
-const unit = ref<'week' | 'month'>('week')
-const unitLabel = computed(() => (unit.value === 'week' ? '周' : '月'))
-const periodOf = (d: string): [string, string] => (unit.value === 'week' ? weekOf(d) : monthOf(d))
-const lastPeriod = (): [string, string] => (unit.value === 'week' ? weekOf(addDays(todayUtc7(), -7)) : monthOf(addDays(monthOf(todayUtc7())[0], -1)))
+// ===== 测算周期：默认按天（昨天），也可以按周 / 月 =====
+type Unit = 'day' | 'week' | 'month'
+const unit = ref<Unit>('day')
+const unitLabel = computed(() => ({ day: '天', week: '周', month: '月' })[unit.value])
+const periodOf = (d: string): [string, string] => (unit.value === 'day' ? [d, d] : unit.value === 'week' ? weekOf(d) : monthOf(d))
+const lastPeriod = (): [string, string] =>
+  unit.value === 'day'
+    ? periodOf(addDays(todayUtc7(), -1))
+    : unit.value === 'week'
+      ? weekOf(addDays(todayUtc7(), -7))
+      : monthOf(addDays(monthOf(todayUtc7())[0], -1))
+const lastLabel = computed(() => (unit.value === 'day' ? '昨天' : `上${unitLabel.value}`))
+const thisLabel = computed(() => (unit.value === 'day' ? '今天' : `本${unitLabel.value}`))
 const period = ref<[string, string]>(lastPeriod())
-function setUnit(u: 'week' | 'month') {
+function setUnit(u: Unit) {
   unit.value = u
   period.value = lastPeriod()
 }
@@ -57,13 +65,18 @@ function shiftPeriod(dir: -1 | 1) {
 }
 const periodDays = computed(() => daysBetween(period.value[0], period.value[1]))
 const isCurrentPeriod = computed(() => period.value[1] >= todayUtc7())
-/** 模拟的日期（到今天为止） */
+/** 签到进度要从前几天接过来：往前多模拟 WARMUP_DAYS 天，这几天只用来推进度、不算派发 */
+const WARMUP_DAYS = 14
+const queryStart = computed(() => addDays(period.value[0], -WARMUP_DAYS))
+/** 模拟的日期（含往前的预热天，到今天为止） */
 const simDates = computed(() => {
   const out: string[] = []
   const end = period.value[1] < todayUtc7() ? period.value[1] : todayUtc7()
-  for (let d = period.value[0]; d <= end; d = addDays(d, 1)) out.push(d)
+  for (let d = queryStart.value; d <= end; d = addDays(d, 1)) out.push(d)
   return out
 })
+/** 算派发的天数（到今天为止） */
+const countDays = computed(() => simDates.value.filter((d) => d >= period.value[0]).length)
 
 // 数据端只返回达到最低要求的天，要求变了要重新查
 const rules = computed(() => act.value.days)
@@ -81,7 +94,8 @@ async function load(sync = false) {
   pollTimer = null
   loading.value = true
   error.value = ''
-  const [startDate, endDate] = period.value
+  const startDate = queryStart.value
+  const endDate = period.value[1]
   try {
     const res: any = await window.browserAPI.tab6.queryAnalytics({
       menu: 'forecast',
@@ -89,7 +103,7 @@ async function load(sync = false) {
       endDate,
       filters: { sync, checkin: { minRecharge: minRecharge.value, minBet: minBet.value, betField: act.value.betField } },
     })
-    if (startDate !== period.value[0]) return
+    if (startDate !== queryStart.value) return
     if (!res?.ok) {
       throw new Error(
         /不允许查询这个页面/.test(String(res?.error)) ? '查数据的程序还是旧版本，不支持活动预测。本机请完全退出程序再打开；连远程的请对方更新程序并重启' : res?.error || '查询失败'
@@ -146,7 +160,8 @@ function simulate(list: CheckinDay[], k = 1) {
   const mode = act.value.mode
   const dates = simDates.value
   const perDay = list.map(() => ({ count: 0, payout: 0 }))
-  const perDate = new Map<string, { count: number; payout: number }>(dates.map((d) => [d, { count: 0, payout: 0 }]))
+  const from = period.value[0]
+  const perDate = new Map<string, { count: number; payout: number }>(dates.filter((d) => d >= from).map((d) => [d, { count: 0, payout: 0 }]))
   const users: SignRow[] = []
   let payout = 0
   for (const u of parsedUsers.value) {
@@ -165,6 +180,10 @@ function simulate(list: CheckinDay[], k = 1) {
       if (!rule) continue
       const day = u.map.get(d)
       if (!day || day.recharge < rule.recharge || day.bet < rule.bet) continue
+      lastSigned = d
+      if (mode !== 'weekday') pos = (pos + 1) % n
+      // 预热天：只推进度
+      if (d < from) continue
       const r = rewardOf(rule, day.recharge, k)
       amount += r
       perDay[idx].count++
@@ -173,8 +192,6 @@ function simulate(list: CheckinDay[], k = 1) {
       pd.count++
       pd.payout += r
       seq.push(idx + 1)
-      lastSigned = d
-      if (mode !== 'weekday') pos = (pos + 1) % n
     }
     if (seq.length > 0) {
       users.push({ userId: u.userId, account: u.account, vipLevel: u.vipLevel, seq, amount })
@@ -186,7 +203,9 @@ function simulate(list: CheckinDay[], k = 1) {
 const sim = computed(() => simulate(rules.value))
 const totalSigns = computed(() => sim.value.perDay.reduce((s, x) => s + x.count, 0))
 
-const periodRecharge = computed(() => (data.value?.daily ?? []).reduce((s, d) => s + Number(d.recharge || 0), 0))
+const periodRecharge = computed(() =>
+  (data.value?.daily ?? []).filter((d) => d.date >= period.value[0]).reduce((s, d) => s + Number(d.recharge || 0), 0)
+)
 const dailyBudget = computed(() => activityDailyBudget(cfg.value, 'checkin'))
 const periodBudget = computed(() => dailyBudget.value * periodDays.value)
 const budgetUse = computed(() => (periodBudget.value > 0 ? sim.value.payout / periodBudget.value : null))
@@ -198,7 +217,7 @@ watch(
     act.value.lastResult = {
       startDate: period.value[0],
       endDate: period.value[1],
-      days: simDates.value.length || periodDays.value,
+      days: countDays.value || periodDays.value,
       payout: Number(sim.value.payout.toFixed(2)),
       users: sim.value.users.length,
       recharge: periodRecharge.value,
@@ -281,15 +300,16 @@ const WEEKDAYS = ['周一', '周二', '周三', '周四', '周五', '周六', '�
       </div>
       <div class="fc-bar">
         <div class="fc-seg">
+          <button :class="{ active: unit === 'day' }" @click="setUnit('day')">按天</button>
           <button :class="{ active: unit === 'week' }" @click="setUnit('week')">按周</button>
           <button :class="{ active: unit === 'month' }" @click="setUnit('month')">按月</button>
         </div>
         <button class="btn-mini" @click="shiftPeriod(-1)">◀</button>
-        <span class="mono font-bold">{{ period[0] }} ~ {{ period[1] }}</span>
+        <span class="mono font-bold">{{ period[0] === period[1] ? period[0] : `${period[0]} ~ ${period[1]}` }}</span>
         <button class="btn-mini" @click="shiftPeriod(1)">▶</button>
-        <button class="btn-mini" @click="period = lastPeriod()">上{{ unitLabel }}</button>
-        <button class="btn-mini" @click="period = periodOf(todayUtc7())">本{{ unitLabel }}</button>
-        <span v-if="isCurrentPeriod" class="fc-tag gray">本{{ unitLabel }}还没过完，只算到今天</span>
+        <button class="btn-mini" @click="period = lastPeriod()">{{ lastLabel }}</button>
+        <button class="btn-mini" @click="period = periodOf(todayUtc7())">{{ thisLabel }}</button>
+        <span v-if="isCurrentPeriod" class="fc-tag gray">{{ thisLabel }}还没过完，只算到现在</span>
         <span class="fc-label fc-right">打码口径</span>
         <div class="fc-seg">
           <button :class="{ active: act.betField === 'bet' }" @click="act.betField = 'bet'">打码量 (bet)</button>
@@ -398,11 +418,11 @@ const WEEKDAYS = ['周一', '周二', '周三', '周四', '周五', '周六', '�
       </div>
       <div class="fc-note">
         会员某天充值 ≥ 充值要求且打码 ≥ 打码要求就能签到这一天，领奖励金额（或当天充值 × %）+ 额外奖励。充值和打码按当天（UTC+7）算，测试会员不算。
-        连续签到：昨天没签今天从第 1 天开始；签满最后一天后下一次回到第 1 天。周期开始前的签到进度不算（从第 1 天开始模拟）。
+        连续签到：昨天没签今天从第 1 天开始；签满最后一天后下一次回到第 1 天。签到进度从这段时间前 14 天接着往下推（前 14 天只推进度、不算派发）。
       </div>
     </div>
 
-    <div v-if="data && sim.perDate.size > 0" class="panel-card">
+    <div v-if="data && sim.perDate.size > 1" class="panel-card">
       <div class="panel-header"><span>📆 每天签到</span></div>
       <div class="table-wrap">
         <table class="data-table">
