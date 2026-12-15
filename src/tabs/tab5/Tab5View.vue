@@ -624,6 +624,7 @@ onUnmounted(() => {
         <Tab5FourTabComparePanel
           v-else-if="activeMenu === 'compare'"
           :local-data="analyticsData"
+          @adjusted="loadAnalytics"
           :start-date="startDate"
           :end-date="endDate"
         />

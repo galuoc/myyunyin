@@ -222,6 +222,15 @@ function createTablesAndMigrate(db: DatabaseSync): void {
       raw_update_time TEXT NOT NULL DEFAULT '',
       updated_at INTEGER NOT NULL DEFAULT 0
     );
+
+    -- 日运营报表人工调整（剔除异常会员输赢等）：单独存，同步 daily_op_reports 不会覆盖，读的时候套上
+    CREATE TABLE IF NOT EXISTS daily_op_adjustments (
+      report_date TEXT PRIMARY KEY,
+      member_win REAL NOT NULL DEFAULT 0,
+      effective_bet REAL NOT NULL DEFAULT 0,
+      note TEXT NOT NULL DEFAULT '',
+      updated_at INTEGER NOT NULL DEFAULT 0
+    );
   `)
 
   const insertInit = db.prepare(

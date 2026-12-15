@@ -213,6 +213,9 @@ contextBridge.exposeInMainWorld('browserAPI', {
       ipcRenderer.invoke('tab5:sync-daily-op-now', input),
     importUsersExcel: () => ipcRenderer.invoke('tab5:import-users-excel'),
     importRewardsExcel: () => ipcRenderer.invoke('tab5:import-rewards-excel'),
+    listOpAdjustments: () => ipcRenderer.invoke('tab5:list-op-adjustments'),
+    setOpAdjustment: (input: { reportDate: string; memberWin: number; effectiveBet: number; note?: string }) =>
+      ipcRenderer.invoke('tab5:set-op-adjustment', input),
     checkMissing: (
       source: string,
       autoRepair = true,

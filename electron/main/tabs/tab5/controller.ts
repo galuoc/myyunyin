@@ -1723,6 +1723,24 @@ export class Tab5Controller {
     }
   }
 
+  /** 日运营报表人工调整（剔除异常会员输赢）：列表 */
+  public listOpAdjustments() {
+    return this.db.dailyOp.listAdjustments()
+  }
+
+  /** 新增 / 修改一天的调整（金额都填 0 = 删除），返回最新列表；存单独的表，以后同步日运营报表也不会冲掉 */
+  public setOpAdjustment(input: { reportDate: string; memberWin: number; effectiveBet: number; note?: string }) {
+    try {
+      this.db.dailyOp.setAdjustment(input)
+      console.log(
+        `[日运营报表调整] ${input.reportDate} 剔除会员输赢 ${input.memberWin}、有效投注 ${input.effectiveBet}${input.note ? `（${input.note}）` : ''}`
+      )
+      return { ok: true as const, list: this.db.dailyOp.listAdjustments() }
+    } catch (e: any) {
+      return { ok: false as const, error: e?.message || String(e), list: this.db.dailyOp.listAdjustments() }
+    }
+  }
+
   /**
    * 导入后台导出的「优惠明细」.xlsx（可多选）：每行按同步的映射规则入库，本地没有的补进来、状态有变化的刷新；
    * 本地已领取、表格里还是未领取的不覆盖（表格是导出那一刻的旧状态）

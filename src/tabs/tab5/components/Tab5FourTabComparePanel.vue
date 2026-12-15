@@ -8,6 +8,7 @@ import type {
   Tab3RewardTaskCell,
   Tab6ReportHistories,
 } from '../../../types/browser'
+import type { Tab5OpAdjustment } from '../../../vite-env'
 import {
   REWARD_TASK_COLUMNS,
   buildTab5RewardTaskColumns,
@@ -95,6 +96,65 @@ const patronItems = computed(() => moneyDeepToUsd(props.localData?.firstDepositP
 const patronGiftCohort = computed(() => moneyDeepToUsd(props.localData?.newUserGiftCohort || []))
 
 const isRemote = computed(() => props.remoteTab3 !== undefined)
+
+const emit = defineEmits<{ (e: 'adjusted'): void }>()
+
+// ===== 游戏输赢人工调整（剔除异常会员输赢）：存本地库单独的表，同步不覆盖；数据端已经按它改好了 =====
+/** 所选范围内被调整过的日子（远程查看时也有，来自对方电脑） */
+const adjustedDays = computed(() =>
+  (props.localData?.dailyOps || [])
+    .filter((r: any) => r?.opAdjustment)
+    .map((r: any) => ({ reportDate: String(r.reportDate), adj: r.opAdjustment, profit: Number(r.gameProfitLoss ?? 0), bet: Number(r.gameEffectiveBet ?? 0), killRate: String(r.gameKillRate || '') }))
+    .sort((a, b) => a.reportDate.localeCompare(b.reportDate))
+)
+const fmtMoney = (v: number) => formatNumberWithCommas(Number(Number(v).toFixed(2)))
+const showAdjust = ref(false)
+const adjList = ref<Tab5OpAdjustment[]>([])
+const adjForm = ref({ reportDate: '', memberWin: '', effectiveBet: '', note: '' })
+const adjMsg = ref('')
+const adjSaving = ref(false)
+async function openAdjust() {
+  showAdjust.value = !showAdjust.value
+  if (!showAdjust.value || !window.browserAPI?.tab5?.listOpAdjustments) return
+  adjList.value = await window.browserAPI.tab5.listOpAdjustments()
+  if (!adjForm.value.reportDate) adjForm.value.reportDate = props.endDate
+}
+const parseAmount = (s: string) => {
+  const t = String(s ?? '').replace(/[,\s]/g, '')
+  if (t === '') return 0
+  const n = Number(t)
+  return Number.isFinite(n) ? n : NaN
+}
+async function saveAdjust(input?: { reportDate: string; memberWin: number; effectiveBet: number; note: string }) {
+  if (!window.browserAPI?.tab5?.setOpAdjustment) return
+  const req = input ?? {
+    reportDate: adjForm.value.reportDate,
+    memberWin: parseAmount(adjForm.value.memberWin),
+    effectiveBet: parseAmount(adjForm.value.effectiveBet),
+    note: adjForm.value.note,
+  }
+  if (!req.reportDate) return void (adjMsg.value = '先选日期')
+  if (Number.isNaN(req.memberWin) || Number.isNaN(req.effectiveBet)) return void (adjMsg.value = '金额只能填数字')
+  adjSaving.value = true
+  try {
+    const res = await window.browserAPI.tab5.setOpAdjustment(req)
+    if (!res) return
+    adjList.value = res.list
+    adjMsg.value = res.ok ? (input ? `已删除 ${req.reportDate} 的调整` : `已保存 ${req.reportDate}`) : res.error || '保存失败'
+    if (res.ok) {
+      if (!input) adjForm.value = { reportDate: req.reportDate, memberWin: '', effectiveBet: '', note: '' }
+      emit('adjusted')
+    }
+  } finally {
+    adjSaving.value = false
+  }
+}
+function editAdjust(a: Tab5OpAdjustment) {
+  adjForm.value = { reportDate: a.reportDate, memberWin: String(a.memberWin), effectiveBet: a.effectiveBet ? String(a.effectiveBet) : '', note: a.note }
+}
+function removeAdjust(a: Tab5OpAdjustment) {
+  void saveAdjust({ reportDate: a.reportDate, memberWin: 0, effectiveBet: 0, note: '' })
+}
 
 // 顶部两大菜单：① 4-Tab 运营报表 ② 首充养客统计分析
 const activeTopTab = ref<'fourTab' | 'patron'>('fourTab')
@@ -426,6 +486,14 @@ function handleExportFourTabExcel() {
               📥 导出 4-Tab Excel (.xlsx)
             </button>
             <button
+              v-if="!isRemote"
+              class="btn-mini"
+              title="剔除个别异常会员的游戏输赢（如某会员一天赢了几亿），存本地库单独的表，以后同步也不会冲掉"
+              @click="openAdjust"
+            >
+              {{ showAdjust ? '🔼 收起输赢调整' : '🎮 游戏输赢调整' }}
+            </button>
+            <button
               v-if="currentRawOpItem"
               class="btn-mini"
               @click="showRawOpMapping = !showRawOpMapping"
@@ -436,6 +504,59 @@ function handleExportFourTabExcel() {
         </div>
 
         <div class="four-tab-body">
+          <!-- 游戏输赢人工调整：录入 / 列表 -->
+          <div v-if="showAdjust && !isRemote" class="adj-box">
+            <div class="adj-form">
+              <input v-model="adjForm.reportDate" type="date" class="adj-input" />
+              <input
+                v-model="adjForm.memberWin"
+                class="adj-input adj-num"
+                placeholder="剔除会员输赢（会员赢填正数）"
+                title="要剔除的会员输赢：会员赢填正数（如 400000000），会员输填负数；平台游戏输赢 = 后台值 + 它"
+              />
+              <input
+                v-model="adjForm.effectiveBet"
+                class="adj-input adj-num"
+                placeholder="剔除有效投注（可不填）"
+                title="这个会员当天的有效投注，填了会一起从有效投注里减掉，杀率按调整后重算"
+              />
+              <input v-model="adjForm.note" class="adj-input adj-note" placeholder="备注（如会员账号）" />
+              <button class="btn-mini" :disabled="adjSaving" @click="saveAdjust()">保存</button>
+              <span class="adj-hint">{{ adjMsg || '同一天再保存会覆盖；金额都填 0 = 删除' }}</span>
+            </div>
+            <table v-if="adjList.length" class="data-table adj-table">
+              <thead>
+                <tr>
+                  <th>日期</th>
+                  <th class="text-right">剔除会员输赢</th>
+                  <th class="text-right">剔除有效投注</th>
+                  <th>备注</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="a in adjList" :key="a.reportDate">
+                  <td class="mono">{{ a.reportDate }}</td>
+                  <td class="text-right mono">{{ fmtMoney(a.memberWin) }}</td>
+                  <td class="text-right mono">{{ fmtMoney(a.effectiveBet) }}</td>
+                  <td>{{ a.note }}</td>
+                  <td class="text-right">
+                    <button class="btn-mini" @click="editAdjust(a)">改</button>
+                    <button class="btn-mini" :disabled="adjSaving" @click="removeAdjust(a)">删</button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <!-- 被调整过的日子：表里已是调整后的数，这里列出后台原值 -->
+          <div v-if="adjustedDays.length" class="adj-notice">
+            <div v-for="d in adjustedDays" :key="d.reportDate">
+              ⚠️ {{ d.reportDate }} 游戏输赢已人工调整：后台 {{ fmtMoney(d.adj.rawGameProfitLoss) }} → 表里 {{ fmtMoney(d.profit) }}
+              （剔除会员输赢 {{ fmtMoney(d.adj.memberWin) }}<template v-if="d.adj.effectiveBet">；有效投注 {{ fmtMoney(d.adj.rawGameEffectiveBet) }} → {{ fmtMoney(d.bet) }}</template>；杀率 {{ d.adj.rawGameKillRate }} → {{ d.killRate }}）<template v-if="d.adj.note">　备注：{{ d.adj.note }}</template>
+            </div>
+          </div>
+
           <!-- 接口原始 36 项字段对应核对面板 -->
           <RawOpMappingPanel
             v-if="showRawOpMapping && currentRawOpItem"
@@ -497,6 +618,50 @@ function handleExportFourTabExcel() {
 
 <style scoped src="../styles/tab5Shared.css"></style>
 <style scoped>
+.adj-box {
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #f8fafc;
+}
+.adj-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.adj-input {
+  height: 26px;
+  padding: 0 6px;
+  font-size: 12.5px;
+  border: 1px solid #d1d5db;
+  border-radius: 6px;
+  background: #fff;
+}
+.adj-num {
+  width: 200px;
+}
+.adj-note {
+  width: 180px;
+}
+.adj-hint {
+  font-size: 12px;
+  color: #64748b;
+}
+.adj-table {
+  margin-top: 8px;
+}
+.adj-notice {
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  font-size: 12.5px;
+  line-height: 1.7;
+  color: #92400e;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  border-radius: 8px;
+}
 .subtab-bar {
   display: flex;
   align-items: center;
