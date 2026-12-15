@@ -5,9 +5,11 @@ import { effectScope, ref, watch, type Ref } from 'vue'
  * 每个人想法不同，只存在这台电脑（localStorage，按站点分开），改了自动保存
  */
 
-/** VIP 俸禄一个等级的规则：打码达标（≥ 门槛）后 俸禄 = 打码 × 比例 + 固定值，不超过封顶（封顶 0 = 不封顶） */
+/** VIP 俸禄一个等级的规则：打码达标（≥ 门槛）且充值达标（≥ 充值要求）后 俸禄 = 打码 × 比例 + 固定值，不超过封顶（封顶 0 = 不封顶） */
 export interface VipRule {
   threshold: number
+  /** 当周 / 当月充值要求（0 = 不要求） */
+  recharge: number
   /** 比例（小数，0.002 = 0.2%） */
   pct: number
   fixed: number
@@ -36,6 +38,8 @@ export interface VipSalaryConfig {
   /** 占活动彩金的百分比 */
   sharePct: number
   betField: BetField
+  /** fixed：固定金额（比例、封顶都是 0，达标就发固定值）；pct：打码 × 比例 + 固定值，有封顶 */
+  payMode: 'fixed' | 'pct'
   /** 下标 = VIP 等级 */
   rules: VipRule[]
   lastResult: ForecastResult | null
@@ -219,7 +223,7 @@ export const ACTIVITY_DEFS: { id: ActivityId; label: string; icon: string; perio
 /** 预算按多少天算一个周期 */
 export const PERIOD_DAYS = { day: 1, week: 7, month: 30 } as const
 
-const r = (threshold: number, pct: number, cap: number): VipRule => ({ threshold, pct, fixed: 0, cap })
+const r = (threshold: number, pct: number, cap: number): VipRule => ({ threshold, recharge: 0, pct, fixed: 0, cap })
 
 /** 后台当前的月俸禄规则（VIP0 ~ VIP24） */
 export const DEFAULT_MONTHLY_RULES: VipRule[] = [
@@ -256,6 +260,7 @@ export const defaultRules = (id: VipActivityId) => (id === 'vipWeekly' ? DEFAULT
 const defaultActivity = (id: VipActivityId, sharePct: number): VipSalaryConfig => ({
   sharePct,
   betField: 'bet',
+  payMode: 'pct',
   rules: defaultRules(id),
   lastResult: null,
   stdResult: null,
@@ -299,8 +304,15 @@ function loadConfig(siteId: string): ForecastConfig {
       const c = cfg.activities[id]
       c.sharePct = num(a.sharePct, c.sharePct)
       c.betField = a.betField === 'validBet' ? 'validBet' : 'bet'
+      c.payMode = a.payMode === 'fixed' ? 'fixed' : 'pct'
       if (Array.isArray(a.rules) && a.rules.length > 0) {
-        c.rules = a.rules.map((x: any) => ({ threshold: num(x?.threshold, 0), pct: num(x?.pct, 0), fixed: num(x?.fixed, 0), cap: num(x?.cap, 0) }))
+        c.rules = a.rules.map((x: any) => ({
+          threshold: num(x?.threshold, 0),
+          recharge: num(x?.recharge, 0),
+          pct: num(x?.pct, 0),
+          fixed: num(x?.fixed, 0),
+          cap: num(x?.cap, 0),
+        }))
       }
       c.lastResult = a.lastResult && typeof a.lastResult === 'object' ? a.lastResult : null
       c.stdResult = a.stdResult && typeof a.stdResult === 'object' ? a.stdResult : null
@@ -429,9 +441,10 @@ export function activityDailyBudgetFor(c: ForecastConfig, id: ActivityId, res: F
   return activityDailyBudget(c, id)
 }
 
-/** 一个会员按规则算的俸禄：VIP 等级没有规则 / 打码不够 → 0 */
-export function salaryOf(rule: VipRule | undefined, bet: number): { amount: number; capped: boolean } {
+/** 一个会员按规则算的俸禄：VIP 等级没有规则 / 打码不够 / 充值不够 → 0 */
+export function salaryOf(rule: VipRule | undefined, bet: number, recharge: number): { amount: number; capped: boolean } {
   if (!rule || bet <= 0 || bet < rule.threshold || (rule.pct <= 0 && rule.fixed <= 0)) return { amount: 0, capped: false }
+  if (rule.recharge > 0 && recharge < rule.recharge) return { amount: 0, capped: false }
   const raw = bet * rule.pct + rule.fixed
   if (rule.cap > 0 && raw >= rule.cap) return { amount: rule.cap, capped: true }
   return { amount: raw, capped: false }

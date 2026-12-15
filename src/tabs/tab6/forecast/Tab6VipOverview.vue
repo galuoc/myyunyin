@@ -89,16 +89,13 @@ const periodText = (r: ForecastResult | null) => (!r ? '计算中…' : r.startD
               <th class="text-right">晋级奖金</th>
               <th class="text-right">升级人数</th>
               <th class="text-right">奖金</th>
-              <th class="text-right">打码 ≥</th>
-              <th class="text-right">比例</th>
-              <th class="text-right">封顶</th>
-              <th class="text-right">达标</th>
-              <th class="text-right">派发</th>
-              <th class="text-right">打码 ≥</th>
-              <th class="text-right">比例</th>
-              <th class="text-right">封顶</th>
-              <th class="text-right">达标</th>
-              <th class="text-right">派发</th>
+              <template v-for="a in [wk, mo]" :key="a === wk ? 'hw' : 'hm'">
+                <th class="text-right">打码 ≥</th>
+                <th class="text-right">充值 ≥</th>
+                <th class="text-right">{{ a.payMode === 'fixed' ? '固定金额' : '比例 / 封顶' }}</th>
+                <th class="text-right">达标</th>
+                <th class="text-right">派发</th>
+              </template>
               <th class="text-right fc-sum-col">彩金</th>
               <th class="text-right fc-sum-col" title="这个等级三项合计 ÷ 所有等级三项合计">占VIP</th>
               <th class="text-right fc-sum-col" title="这个等级三项合计 ÷ 每月活动彩金（平均日总充值 × 活动彩金% × 30）">占活动彩金</th>
@@ -118,8 +115,11 @@ const periodText = (r: ForecastResult | null) => (!r ? '计算中…' : r.startD
               <template v-for="a in [wk, mo]" :key="a === wk ? 'w' : 'm'">
                 <template v-if="a.rules[lv - 1]">
                   <td class="text-right mono">{{ num(a.rules[lv - 1].threshold) }}</td>
-                  <td class="text-right mono">{{ a.rules[lv - 1].pct }}</td>
-                  <td class="text-right mono">{{ a.rules[lv - 1].cap ? num(a.rules[lv - 1].cap) : '-' }}</td>
+                  <td class="text-right mono">{{ a.rules[lv - 1].recharge ? num(a.rules[lv - 1].recharge) : '-' }}</td>
+                  <td class="text-right mono">
+                    <template v-if="a.payMode === 'fixed'">{{ a.rules[lv - 1].fixed ? num(a.rules[lv - 1].fixed) : '-' }}</template>
+                    <template v-else>{{ a.rules[lv - 1].pct }} / {{ a.rules[lv - 1].cap ? num(a.rules[lv - 1].cap) : '-' }}</template>
+                  </td>
                 </template>
                 <template v-else><td></td><td></td><td></td></template>
                 <td class="text-right mono">{{ bd(a.stdResult, lv - 1)?.count || '-' }}</td>
