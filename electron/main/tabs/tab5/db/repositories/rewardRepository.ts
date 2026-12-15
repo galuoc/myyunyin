@@ -265,7 +265,19 @@ export class RewardRepository {
            AND user_id NOT IN (SELECT user_id FROM users WHERE is_test = 1)`
       )
       .get(startDate, endDate)
+    // 这段时间每个会员实际领到的升级奖励金额（按时间先后），前端按金额对回等级，和测算逐人比
+    const byUser: any[] = this.db
+      .prepare(
+        `SELECT user_id AS u, GROUP_CONCAT(prize_amount) AS a FROM (
+           SELECT user_id, prize_amount FROM rewards
+           WHERE ${UPGRADE} AND event_date >= ? AND event_date <= ? AND user_id <> ''
+             AND user_id NOT IN (SELECT user_id FROM users WHERE is_test = 1)
+           ORDER BY event_ts
+         ) GROUP BY user_id`
+      )
+      .all(startDate, endDate)
     return {
+      actualByUser: Object.fromEntries(byUser.map((r) => [String(r.u), String(r.a ?? '').split(',').map(Number)])) as Record<string, number[]>,
       upgradesSince: Object.fromEntries(since.map((r) => [String(r.u), Number(r.n)])) as Record<string, number>,
       actual: { records: Number(actual?.n ?? 0), users: Number(actual?.u ?? 0), amount: Number(Number(actual?.amt ?? 0).toFixed(2)) },
     }

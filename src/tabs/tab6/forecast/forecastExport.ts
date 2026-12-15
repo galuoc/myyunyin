@@ -96,6 +96,11 @@ export function exportForecastExcel(cfg: ForecastConfig, siteId: string) {
   const mo = cfg.activities.vipMonthly
   const n = Math.max(vu.levels.length, wk.rules.length, mo.rules.length)
   const per = (r: typeof vu.stdResult) => (r ? (r.startDate === r.endDate ? r.startDate : `${r.startDate} ~ ${r.endDate}`) : '还没算出来')
+  // 三项合计：都按各自测算周期的天数折合成每月 30 天再相加
+  const pm = (r: typeof vu.stdResult, i: number) => (r && r.days > 0 ? ((r.breakdown?.[i]?.payout ?? 0) / r.days) * 30 : 0)
+  const lvSum = Array.from({ length: n }, (_, i) => pm(vu.stdResult, i) + pm(wk.stdResult, i) + pm(mo.stdResult, i))
+  const vipMonth = lvSum.reduce((s, x) => s + x, 0)
+  const bonusMonth = bonusDaily * 30
   const vipRows: Cell[][] = []
   for (let i = 0; i < n; i++) {
     const l = vu.levels[i]
@@ -122,6 +127,9 @@ export function exportForecastExcel(cfg: ForecastConfig, siteId: string) {
       m?.cap ?? null,
       mb?.count ?? null,
       mb?.payout ?? null,
+      r2(lvSum[i]),
+      P(vipMonth > 0 ? lvSum[i] / vipMonth : null),
+      P(bonusMonth > 0 ? lvSum[i] / bonusMonth : null),
     ])
   }
   vipRows.push([
@@ -142,6 +150,9 @@ export function exportForecastExcel(cfg: ForecastConfig, siteId: string) {
     null,
     mo.stdResult?.users ?? null,
     mo.stdResult ? r2(mo.stdResult.payout) : null,
+    r2(vipMonth),
+    P(vipMonth > 0 ? 1 : null),
+    P(bonusMonth > 0 ? vipMonth / bonusMonth : null),
   ])
   sheets.push({
     name: 'VIP',
@@ -151,6 +162,7 @@ export function exportForecastExcel(cfg: ForecastConfig, siteId: string) {
         ['VIP升级', `占活动彩金 ${vu.sharePct}%，${vu.needMode === 'cumulative' ? '累计打码' : '每级再打码'}，打码口径 ${vu.betField === 'validBet' ? '有效投注' : 'bet'}，测算 ${per(vu.stdResult)}`],
         ['VIP周俸禄', `占活动彩金 ${wk.sharePct}%，打码口径 ${wk.betField === 'validBet' ? '有效投注' : 'bet'}，测算 ${per(wk.stdResult)}`],
         ['VIP月俸禄', `占活动彩金 ${mo.sharePct}%，打码口径 ${mo.betField === 'validBet' ? '有效投注' : 'bet'}，测算 ${per(mo.stdResult)}`],
+        ['三项合计', '按各自测算周期天数折合成每月 30 天再相加；占活动彩金 = ÷（平均日总充值 × 活动彩金% × 30）'],
       ],
       [
         'VIP',
@@ -170,9 +182,12 @@ export function exportForecastExcel(cfg: ForecastConfig, siteId: string) {
         '月俸禄·封顶',
         '月俸禄·达标（上月）',
         '月俸禄·派发（上月）',
+        '三项合计·折合每月',
+        '三项合计·占VIP',
+        '三项合计·占活动彩金',
       ],
       vipRows,
-      [8, 20, 16, 12, 16, 16, 10, 10, 16, 12, 16, 18, 10, 10, 18, 12, 16]
+      [8, 20, 16, 12, 16, 16, 10, 10, 16, 12, 16, 18, 10, 10, 18, 12, 16, 18, 14, 18]
     ),
   })
 
