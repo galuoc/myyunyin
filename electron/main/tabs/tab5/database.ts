@@ -120,6 +120,10 @@ export class Tab5Database {
     this.ranking = new RankingAnalytics(this.db)
     this.report = new ReportAnalytics(this.db, this.dailyOp, this.patronSnapshots)
     this.sql = new SqlQuery(this.db)
+    // 旧版按升级金额排等级多补了一级的，先改回来（只跑一次）
+    try {
+      this.rewards.repairVipLevelsFromAmountLadderOnce()
+    } catch {}
     // 以前拉的 VIP 升级奖励还没补到会员等级上：启动时整体补一次（只往上调）
     try {
       this.rewards.raiseVipLevelsFromUpgrades()

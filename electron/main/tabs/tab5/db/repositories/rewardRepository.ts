@@ -100,28 +100,22 @@ export class RewardRepository {
 
   /**
    * 按 VIP 升级奖励补会员表的 VIP 等级（只往上调，不往下改；会员同步拿到后台的等级时照常覆盖）：
-   * 每升一级发一条「VIP领取 / VIP升级」，各级金额不同（如 3000 = VIP1、8000 = VIP2），
-   * 把库里出现过的升级金额从小到大排成 VIP1、VIP2…，会员领过的最大金额对应的等级就是至少到过的等级；
-   * 再和他的升级奖励条数取大的。userIds 不传 = 全部会员
+   * 每升一级发一条「VIP领取 / VIP升级」，会员领过几条就至少到过几级。
+   * 以前按「库里出现过的升级金额从小到大排成 VIP1、VIP2…」推，后台改过奖金（106 有一条旧的 3000）就整体错一级，不再按金额推。
+   * userIds 不传 = 全部会员
    */
   public raiseVipLevelsFromUpgrades(userIds?: string[]): number {
     const ids = userIds ? [...new Set(userIds)] : null
     if (ids && ids.length === 0) return 0
-    const UPGRADE = `task_type = 2 AND task_name LIKE '%VIP升级%' AND prize_amount > 0`
     let changed = 0
     const run = (part: string[] | null) => {
-      const userFilter = part ? `AND r.user_id IN (${part.map(() => '?').join(',')})` : `AND r.user_id <> ''`
+      const userFilter = part ? `AND user_id IN (${part.map(() => '?').join(',')})` : `AND user_id <> ''`
       const res = this.db
         .prepare(
-          `WITH ladder AS (
-             SELECT amt, ROW_NUMBER() OVER (ORDER BY amt) AS lv
-             FROM (SELECT DISTINCT prize_amount AS amt FROM rewards WHERE ${UPGRADE})
-           ),
-           up AS (
-             SELECT r.user_id, MAX(MAX(l.lv), COUNT(*)) AS lv
-             FROM rewards r JOIN ladder l ON l.amt = r.prize_amount
-             WHERE r.task_type = 2 AND r.task_name LIKE '%VIP升级%' AND r.prize_amount > 0 ${userFilter}
-             GROUP BY r.user_id
+          `WITH up AS (
+             SELECT user_id, COUNT(*) AS lv FROM rewards
+             WHERE task_type = 2 AND task_name LIKE '%VIP升级%' AND prize_amount > 0 ${userFilter}
+             GROUP BY user_id
            )
            UPDATE users SET vip_level = (SELECT lv FROM up WHERE up.user_id = users.user_id)
            WHERE user_id IN (SELECT user_id FROM up)
@@ -134,6 +128,41 @@ export class RewardRepository {
     // SQLite 参数个数有上限，分批
     else for (let i = 0; i < ids.length; i += 500) run(ids.slice(i, i + 500))
     return changed
+  }
+
+  /**
+   * 一次性修复旧版按金额排等级多补的 VIP 等级：会员表的等级正好等于旧算法推出来的、又比「升级奖励条数」和
+   * 「后台每日报表里最近一次记的等级」都高的，改回这两个里大的。只跑一次（sync_state 里记一行），以后会员同步拿到的真实等级不动
+   */
+  public repairVipLevelsFromAmountLadderOnce(): number {
+    const MARK = 'fix-vip-level-ladder'
+    const done: any = this.db.prepare(`SELECT 1 AS ok FROM sync_state WHERE source = ?`).get(MARK)
+    if (done) return 0
+    const UPGRADE = `task_type = 2 AND task_name LIKE '%VIP升级%' AND prize_amount > 0`
+    const res = this.db
+      .prepare(
+        `WITH ladder AS (
+           SELECT amt, ROW_NUMBER() OVER (ORDER BY amt) AS lv
+           FROM (SELECT DISTINCT prize_amount AS amt FROM rewards WHERE ${UPGRADE})
+         ),
+         old AS (
+           SELECT r.user_id, MAX(MAX(l.lv), COUNT(*)) AS lv, COUNT(*) AS n
+           FROM rewards r JOIN ladder l ON l.amt = r.prize_amount
+           WHERE r.task_type = 2 AND r.task_name LIKE '%VIP升级%' AND r.prize_amount > 0 AND r.user_id <> ''
+           GROUP BY r.user_id
+         ),
+         fix AS (
+           SELECT o.user_id, o.lv AS old_lv,
+                  MAX(o.n, COALESCE((SELECT d.vip_level FROM user_daily_bets d WHERE d.user_id = o.user_id ORDER BY d.date DESC LIMIT 1), 0)) AS lv
+           FROM old o
+         )
+         UPDATE users SET vip_level = (SELECT lv FROM fix WHERE fix.user_id = users.user_id)
+         WHERE user_id IN (SELECT user_id FROM fix WHERE old_lv > lv)
+           AND vip_level = (SELECT old_lv FROM fix WHERE fix.user_id = users.user_id)`
+      )
+      .run()
+    this.db.prepare(`INSERT OR IGNORE INTO sync_state (source, last_sync_at) VALUES (?, ?)`).run(MARK, Date.now())
+    return Number(res.changes || 0)
   }
 
   /**
