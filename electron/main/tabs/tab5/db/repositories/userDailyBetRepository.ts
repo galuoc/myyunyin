@@ -62,6 +62,33 @@ export class UserDailyBetRepository {
   }
 
   /**
+   * 日期段 [startDate, endDate] 里有每日记录的会员，在 startDate 之前的累计存款（VIP 晋级的存款要求用）：
+   * 成功充值订单 startDate 之前的合计；订单没拉全时用 会员表累计充值 − startDate 起的订单，取大的
+   */
+  public rechargeBefore(startDate: string, endDate: string): Record<string, number> {
+    const rows: any[] = this.db
+      .prepare(
+        `WITH p AS (SELECT DISTINCT user_id FROM user_daily_bets WHERE date >= ? AND date <= ?),
+         o AS (
+           SELECT user_id,
+                  SUM(CASE WHEN substr(create_time, 1, 10) < ? THEN actual_money ELSE 0 END) AS before,
+                  SUM(CASE WHEN substr(create_time, 1, 10) >= ? THEN actual_money ELSE 0 END) AS since
+           FROM recharges WHERE is_success = 1 AND user_id IN (SELECT user_id FROM p)
+           GROUP BY user_id
+         )
+         SELECT p.user_id AS u, MAX(COALESCE(o.before, 0), COALESCE(u.total_recharge, 0) - COALESCE(o.since, 0)) AS t
+         FROM p LEFT JOIN o ON o.user_id = p.user_id LEFT JOIN users u ON u.user_id = p.user_id`
+      )
+      .all(startDate, endDate, startDate, startDate)
+    const out: Record<string, number> = {}
+    for (const r of rows) {
+      const t = Number(r.t ?? 0)
+      if (t > 0) out[String(r.u)] = Number(t.toFixed(2))
+    }
+    return out
+  }
+
+  /**
    * 日期段 [startDate, endDate] 里有打码的会员，在 startDate 之前的历史总打码 = 底数 + 底数之后到 startDate 前一天的每日投注；
    * 返回 userId → 总打码，以及中间缺了几天每日投注（缺了会偏少）
    */

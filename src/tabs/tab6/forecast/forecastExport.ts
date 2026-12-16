@@ -199,6 +199,7 @@ export function exportForecastExcel(cfg: ForecastConfig, siteId: string) {
     vipRows.push([
       `VIP${i}`,
       l?.need ?? null,
+      l?.recharge ?? null,
       l?.bonus ?? null,
       ub?.count ?? null,
       ub?.payout ?? null,
@@ -223,6 +224,7 @@ export function exportForecastExcel(cfg: ForecastConfig, siteId: string) {
     H('合计'),
     null,
     null,
+    null,
     vu.stdResult?.breakdown?.reduce((s, x) => s + x.count, 0) ?? null,
     vu.stdResult ? r2(vu.stdResult.payout) : null,
     ...Array(12).fill(null),
@@ -244,6 +246,7 @@ export function exportForecastExcel(cfg: ForecastConfig, siteId: string) {
       [
         'VIP',
         vu.needMode === 'cumulative' ? '需累计打码' : '需再打码',
+        vu.needMode === 'cumulative' ? '需累计存款' : '需再存款',
         '晋级奖金',
         '升级人数（昨天）',
         '奖金（昨天）',
@@ -253,10 +256,10 @@ export function exportForecastExcel(cfg: ForecastConfig, siteId: string) {
         '占活动彩金',
       ],
       vipRows,
-      [8, 18, 14, 12, 14, 14, 12, 8, 10, 12, 14, 14, 12, 8, 10, 12, 14, 16, 10, 12],
+      [8, 18, 14, 14, 12, 14, 14, 12, 8, 10, 12, 14, 14, 12, 8, 10, 12, 14, 16, 10, 12],
       [
         { label: '', span: 1 },
-        { label: `⬆️ VIP升级（${vu.needMode === 'cumulative' ? '累计打码' : '每级再打码'}）`, span: 4 },
+        { label: `⬆️ VIP升级（${vu.needMode === 'cumulative' ? '累计打码 / 存款' : '每级再打码 / 再存款'}）`, span: 5 },
         { label: '📅 周俸禄（每周一 ~ 周日）', span: 6, color: 'green' },
         { label: '🗓️ 月俸禄（每自然月）', span: 6, color: 'orange' },
         { label: '三项合计 · 折合每月（30 天）', span: 3, color: 'purple' },

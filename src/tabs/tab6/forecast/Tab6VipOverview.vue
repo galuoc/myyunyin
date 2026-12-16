@@ -79,13 +79,14 @@ const periodText = (r: ForecastResult | null) => (!r ? '计算中…' : r.startD
           <thead>
             <tr>
               <th rowspan="2">VIP</th>
-              <th colspan="4" class="text-center">VIP升级（{{ up.needMode === 'cumulative' ? '累计打码' : '每级再打码' }}）· 昨天</th>
+              <th colspan="5" class="text-center">VIP升级（{{ up.needMode === 'cumulative' ? '累计打码' : '每级再打码' }}）· 昨天</th>
               <th colspan="6" class="text-center">周俸禄 · 上周</th>
               <th colspan="6" class="text-center">月俸禄 · 上月</th>
               <th colspan="4" class="text-center fc-sum-col">三项合计 · 折合每月（30 天）</th>
             </tr>
             <tr>
               <th class="text-right">晋级打码</th>
+              <th class="text-right">晋级存款</th>
               <th class="text-right">晋级奖金</th>
               <th class="text-right">升级人数</th>
               <th class="text-right">奖金</th>
@@ -108,9 +109,10 @@ const periodText = (r: ForecastResult | null) => (!r ? '计算中…' : r.startD
               <td class="mono font-bold">VIP{{ lv - 1 }}</td>
               <template v-if="up.levels[lv - 1]">
                 <td class="text-right mono">{{ num(up.levels[lv - 1].need) }}</td>
+                <td class="text-right mono">{{ up.levels[lv - 1].recharge ? num(up.levels[lv - 1].recharge) : '-' }}</td>
                 <td class="text-right mono">{{ num(up.levels[lv - 1].bonus) }}</td>
               </template>
-              <template v-else><td></td><td></td></template>
+              <template v-else><td></td><td></td><td></td></template>
               <td class="text-right mono">{{ bd(up.stdResult, lv - 1)?.count || '-' }}</td>
               <td class="text-right mono font-bold">{{ bd(up.stdResult, lv - 1)?.payout ? money(bd(up.stdResult, lv - 1)!.payout) : '-' }}</td>
               <template v-for="a in [wk, mo]" :key="a === wk ? 'w' : 'm'">
@@ -140,7 +142,7 @@ const periodText = (r: ForecastResult | null) => (!r ? '计算中…' : r.startD
           <tfoot>
             <tr class="fc-total">
               <td>合计</td>
-              <td colspan="2"></td>
+              <td colspan="3"></td>
               <td class="text-right mono">{{ up.stdResult ? num(up.stdResult.breakdown?.reduce((s, x) => s + x.count, 0) ?? 0) : '-' }}</td>
               <td class="text-right mono">{{ up.stdResult ? money(up.stdResult.payout) : '-' }}</td>
               <td colspan="4"></td>

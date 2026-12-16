@@ -61,6 +61,8 @@ interface ForecastData {
   daily: { date: string; recharge: number }[]
   /** 这段时间开始前每人的历史总打码（按 VIP升级规则重新定级用） */
   lifetime?: { asOf: string; usable: boolean; gapDays: number; before: Record<string, number> } | null
+  /** 这段时间开始前每人的累计存款（升级规则有存款要求时用；旧版数据端没有） */
+  rechargeBefore?: Record<string, number>
 }
 
 // ===== 测算周期：默认上一个完整的周 / 月 =====
@@ -137,9 +139,13 @@ const users = computed<ForecastUser[]>(() => {
   if (!lt) return list
   const up = cfg.value.activities.vipUpgrade
   const cum = upgradeCumNeeds(up)
+  // 升级规则有存款要求时累计存款也要够（开始前的 + 这段时间的）
+  const rb = data.value?.rechargeBefore
+  const cumR = rb && up.levels.some((l) => (Number(l.recharge) || 0) > 0) ? upgradeCumNeeds(up, 'recharge') : undefined
   return list.map((u) => {
     const total = (lt.before[u.userId] ?? 0) + (up.betField === 'validBet' ? u.validBet : u.bet)
-    const lv = Math.max(u.vipLevel, upgradeLevelByTotal(cum, up.levels, total))
+    const rechargeTotal = cumR ? (rb?.[u.userId] ?? 0) + u.recharge : undefined
+    const lv = Math.max(u.vipLevel, upgradeLevelByTotal(cum, up.levels, total, cumR, rechargeTotal))
     return lv > u.vipLevel ? { ...u, vipLevel: lv, oldLevel: u.vipLevel } : u
   })
 })
@@ -577,7 +583,7 @@ const pctText = (v: number | null) => (v === null ? '-' : `${(v * 100).toFixed(2
       等级按 {{ period[1] }} 结束时算：现在的等级 − 之后领到的 VIP升级 条数。有 {{ formatNumberWithCommas(levelShifted.users) }} 个会员之后又升了级（共 {{ formatNumberWithCommas(levelShifted.levels) }} 级），已经按当时的等级算
     </div>
     <div v-if="data && lifetime" class="fc-note">
-      等级按现在的 VIP升级规则重新定：历史总打码（开始前 + 这段时间）够到的等级比后台等级高时用高的。
+      等级按现在的 VIP升级规则重新定：历史总打码（开始前 + 这段时间）<template v-if="cfg.activities.vipUpgrade.levels.some((l) => l.recharge > 0)">和累计存款都</template>够到的等级比后台等级高时用高的。
       <template v-if="levelRaised.users > 0">有 <b>{{ formatNumberWithCommas(levelRaised.users) }}</b> 个会员按新规则升了（共 {{ formatNumberWithCommas(levelRaised.levels) }} 级），已经按新等级算俸禄。</template>
       <template v-else>没有会员按新规则变高。</template>
       <b v-if="lifetime.gapDays > 0" class="fc-bad">历史总打码中间缺 {{ lifetime.gapDays }} 天每日投注，会偏少。</b>

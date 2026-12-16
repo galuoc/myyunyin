@@ -103,17 +103,19 @@ export interface PatronConfig {
 export const PATRON_TIER_LABELS = ['首存', '二存', '三存']
 export const defaultPatronTiers = (): PatronTier[] => PATRON_TIER_LABELS.map(() => ({ enabled: true, pct: 100, max: 25_000 }))
 
-/** VIP 升级一级的规则：打码够了升到这一级，发晋级奖金 */
+/** VIP 升级一级的规则：打码和存款都够了升到这一级，发晋级奖金 */
 export interface VipUpgradeLevel {
   /** 晋级需（再）打码 */
   need: number
+  /** 晋级需（再）存款：和打码一样按 needMode（每级再存 / 累计存款），0 = 不要求 */
+  recharge: number
   bonus: number
 }
 
 export interface VipUpgradeConfig {
   sharePct: number
   betField: BetField
-  /** incremental：每一级要从上一级起再打这么多码；cumulative：表里是累计打码 */
+  /** incremental：每一级要从上一级起再打这么多码（存款也是再存）；cumulative：表里是累计打码 / 累计存款 */
   needMode: 'incremental' | 'cumulative'
   /** 周期开始时离下一级已经打了百分之几（本地不知道，默认 0，可以按实际校准） */
   startProgress: number
@@ -134,13 +136,13 @@ const UPGRADE_BONUS = [
   2_588_888_000, 5_888_888_000, 12_888_888_000, 25_888_888_000,
 ]
 /** 后台当前的 VIP 晋级规则（VIP0 ~ VIP30） */
-export const defaultUpgradeLevels = (): VipUpgradeLevel[] => UPGRADE_NEED.map((need, i) => ({ need, bonus: UPGRADE_BONUS[i] }))
+export const defaultUpgradeLevels = (): VipUpgradeLevel[] => UPGRADE_NEED.map((need, i) => ({ need, recharge: 0, bonus: UPGRADE_BONUS[i] }))
 
-/** 每一级要的历史总打码：表里是每级再打码时累加起来 */
-export function upgradeCumNeeds(c: Pick<VipUpgradeConfig, 'needMode' | 'levels'>): number[] {
-  if (c.needMode === 'cumulative') return c.levels.map((l) => Number(l.need) || 0)
+/** 每一级要的历史总打码（field = 'recharge' 时是累计存款）：表里是每级再打码 / 再存时累加起来 */
+export function upgradeCumNeeds(c: Pick<VipUpgradeConfig, 'needMode' | 'levels'>, field: 'need' | 'recharge' = 'need'): number[] {
+  if (c.needMode === 'cumulative') return c.levels.map((l) => Number(l[field]) || 0)
   let sum = 0
-  return c.levels.map((l, i) => (i === 0 ? 0 : (sum += Number(l.need) || 0)))
+  return c.levels.map((l, i) => (i === 0 ? 0 : (sum += Number(l[field]) || 0)))
 }
 /** VIP升级规则里本级（同一下标）的再打码；累计模式按本级减上一级 */
 export function upgradeNeedAt(c: Pick<VipUpgradeConfig, 'needMode' | 'levels'>, lv: number): number {
@@ -156,11 +158,15 @@ export function salaryToNeedRatio(up: Pick<VipUpgradeConfig, 'needMode' | 'level
   const amt = salaryRefAmount(a, r)
   return need > 0 && amt > 0 ? amt / need : null
 }
-/** 按 VIP升级规则，历史总打码够到哪一级（cum = upgradeCumNeeds） */
-export function upgradeLevelByTotal(cum: number[], list: VipUpgradeLevel[], total: number): number {
+/**
+ * 按 VIP升级规则，历史总打码够到哪一级（cum = upgradeCumNeeds）；
+ * 传了 cumRecharge / rechargeTotal 时累计存款也要够（rechargeTotal 不知道时不传，只看打码）
+ */
+export function upgradeLevelByTotal(cum: number[], list: VipUpgradeLevel[], total: number, cumRecharge?: number[], rechargeTotal?: number): number {
   let lv = 0
   for (let i = 1; i < list.length; i++) {
     if ((Number(list[i].need) || 0) <= 0 || total < cum[i]) break
+    if (cumRecharge && rechargeTotal !== undefined && rechargeTotal < (cumRecharge[i] ?? 0)) break
     lv = i
   }
   return lv
@@ -679,7 +685,7 @@ function loadConfig(siteId: string): ForecastConfig {
       c.betField = vu.betField === 'validBet' ? 'validBet' : 'bet'
       c.needMode = vu.needMode === 'cumulative' ? 'cumulative' : 'incremental'
       c.startProgress = num(vu.startProgress, 0)
-      if (Array.isArray(vu.levels) && vu.levels.length > 0) c.levels = vu.levels.map((x: any) => ({ need: num(x?.need, 0), bonus: num(x?.bonus, 0) }))
+      if (Array.isArray(vu.levels) && vu.levels.length > 0) c.levels = vu.levels.map((x: any) => ({ need: num(x?.need, 0), recharge: num(x?.recharge, 0), bonus: num(x?.bonus, 0) }))
       c.lastResult = vu.lastResult && typeof vu.lastResult === 'object' ? vu.lastResult : null
       c.stdResult = vu.stdResult && typeof vu.stdResult === 'object' ? vu.stdResult : null
     }

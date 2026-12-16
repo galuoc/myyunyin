@@ -185,28 +185,43 @@ export function parseForecastImport(cfg: ForecastConfig, sheets: { name: string;
       const m = /^VIP(\d+)$/.exec(String(row[0] ?? '').trim())
       if (m) lvRows.push([Number(m[1]), r])
     })
-    // 三块的等级数可能不一样（升级 31 级、俸禄 25 级），各自数到最后一个有数值的等级
-    const levelCount = (c0: number, c1: number) =>
-      Math.max(0, ...lvRows.filter(([, r]) => vip[r]?.slice(c0, c1 + 1).some((x) => String(x ?? '').trim())).map(([lv]) => lv + 1))
-    const levels = rowsFor(vu.levels, levelCount(1, 2), 'VIP升级等级')
-    const wkRules = rowsFor(wk.rules, levelCount(5, 9), '周俸禄等级')
-    const moRules = rowsFor(mo.rules, levelCount(11, 15), '月俸禄等级')
-    for (const [lv, r] of lvRows) {
-      if (levels[lv]) {
-        setNum(levels[lv], 'need', cell(vip, r, 1), `VIP${lv} 升级打码`)
-        setNum(levels[lv], 'bonus', cell(vip, r, 2), `VIP${lv} 晋级奖金`)
-      }
-      for (const [rules, c0, name] of [
-        [wkRules, 5, '周俸禄'],
-        [moRules, 11, '月俸禄'],
-      ] as const) {
-        const rule = rules[lv]
-        if (!rule) continue
-        setNum(rule, 'threshold', cell(vip, r, c0), `${name} VIP${lv} 打码 ≥`)
-        setNum(rule, 'recharge', cell(vip, r, c0 + 1), `${name} VIP${lv} 充值 ≥`)
-        setNum(rule, 'pct', cell(vip, r, c0 + 2), `${name} VIP${lv} 比例`)
-        setNum(rule, 'fixed', cell(vip, r, c0 + 3), `${name} VIP${lv} 固定值`)
-        setNum(rule, 'cap', cell(vip, r, c0 + 4), `${name} VIP${lv} 封顶`)
+    // 按表头找列（旧版导出没有「需再存款」列，周 / 月俸禄的列跟着往前挪）
+    const headRow = vip.find((row) => row.some((x) => String(x ?? '').trim() === '晋级奖金')) ?? []
+    const colOf = (re: RegExp, from = 0) => headRow.findIndex((x, i) => i >= from && re.test(String(x ?? '').trim()))
+    const needCol = colOf(/^需(再|累计)打码$/)
+    const rechargeCol = colOf(/^需(再|累计)存款$/)
+    const bonusCol = colOf(/^晋级奖金$/)
+    const wkCol = colOf(/^打码 ≥$/)
+    const moCol = wkCol >= 0 ? colOf(/^打码 ≥$/, wkCol + 1) : -1
+    if (needCol < 0 || bonusCol < 0 || wkCol < 0 || moCol < 0) {
+      warnings.push('「VIP」找不到表头（需再打码 / 晋级奖金 / 打码 ≥），这一页跳过')
+    } else {
+      // 三块的等级数可能不一样（升级 31 级、俸禄 25 级），各自数到最后一个有数值的等级
+      const levelCount = (cols: number[]) =>
+        Math.max(0, ...lvRows.filter(([, r]) => cols.some((c) => c >= 0 && String(vip[r]?.[c] ?? '').trim())).map(([lv]) => lv + 1))
+      const range = (c0: number, n: number) => Array.from({ length: n }, (_, i) => c0 + i)
+      const levels = rowsFor(vu.levels, levelCount([needCol, rechargeCol, bonusCol]), 'VIP升级等级')
+      const wkRules = rowsFor(wk.rules, levelCount(range(wkCol, 5)), '周俸禄等级')
+      const moRules = rowsFor(mo.rules, levelCount(range(moCol, 5)), '月俸禄等级')
+      for (const [lv, r] of lvRows) {
+        if (levels[lv]) {
+          setNum(levels[lv], 'need', cell(vip, r, needCol), `VIP${lv} 升级打码`)
+          // 旧版导出没有存款列：不动本地的
+          if (rechargeCol >= 0) setNum(levels[lv], 'recharge', cell(vip, r, rechargeCol), `VIP${lv} 升级存款`)
+          setNum(levels[lv], 'bonus', cell(vip, r, bonusCol), `VIP${lv} 晋级奖金`)
+        }
+        for (const [rules, c0, name] of [
+          [wkRules, wkCol, '周俸禄'],
+          [moRules, moCol, '月俸禄'],
+        ] as const) {
+          const rule = rules[lv]
+          if (!rule) continue
+          setNum(rule, 'threshold', cell(vip, r, c0), `${name} VIP${lv} 打码 ≥`)
+          setNum(rule, 'recharge', cell(vip, r, c0 + 1), `${name} VIP${lv} 充值 ≥`)
+          setNum(rule, 'pct', cell(vip, r, c0 + 2), `${name} VIP${lv} 比例`)
+          setNum(rule, 'fixed', cell(vip, r, c0 + 3), `${name} VIP${lv} 固定值`)
+          setNum(rule, 'cap', cell(vip, r, c0 + 4), `${name} VIP${lv} 封顶`)
+        }
       }
     }
   }

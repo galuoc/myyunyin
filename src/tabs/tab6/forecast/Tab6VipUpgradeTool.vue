@@ -46,6 +46,8 @@ interface UpgradeData {
   baselineText?: string
   baselineError?: string
   vipUpgrade?: { upgradesSince: Record<string, number>; actual: { records: number; users: number; amount: number } }
+  /** 开始前每人的累计存款（晋级的存款要求用；旧版数据端没有） */
+  rechargeBefore?: Record<string, number>
   syncedDays: number
   missingDays: string[]
   syncing: boolean
@@ -129,12 +131,12 @@ interface SimRow {
 }
 /** 每个会员每天的打码（按日期从早到晚） */
 const dailyBets = computed(() => {
-  const map = new Map<string, { date: string; bet: number }[]>()
+  const map = new Map<string, { date: string; bet: number; recharge: number }[]>()
   for (const u of data.value?.dailyUsers ?? []) {
-    const list: { date: string; bet: number }[] = []
+    const list: { date: string; bet: number; recharge: number }[] = []
     for (const part of u.days.split(',')) {
-      const [d, , b] = part.split(':')
-      if (d) list.push({ date: d, bet: Number(b) || 0 })
+      const [d, r, b] = part.split(':')
+      if (d) list.push({ date: d, bet: Number(b) || 0, recharge: Number(r) || 0 })
     }
     map.set(u.userId, list)
   }
@@ -142,8 +144,12 @@ const dailyBets = computed(() => {
 })
 /** 有能用的历史总打码 */
 const lifetime = computed(() => (data.value?.lifetime?.usable ? data.value.lifetime : null))
-const cumNeeds = (list: VipUpgradeLevel[]) => upgradeCumNeeds({ needMode: act.value.needMode, levels: list })
+const cumNeeds = (list: VipUpgradeLevel[], field: 'need' | 'recharge' = 'need') => upgradeCumNeeds({ needMode: act.value.needMode, levels: list }, field)
 const levelByTotal = upgradeLevelByTotal
+/** 规则里有存款要求 */
+const hasRechargeRule = computed(() => levels.value.some((l) => (Number(l.recharge) || 0) > 0))
+/** 有存款要求但数据端是旧版（没给累计存款）：只能先不看存款 */
+const rechargeMissing = computed(() => hasRechargeRule.value && !!data.value && !data.value.rechargeBefore)
 /** 一天天模拟升级。progress：没有历史总打码时，开始时离下一级已打的比例（0~1）；k：奖金倍数 */
 function simulate(list: VipUpgradeLevel[], progress: number, k = 1) {
   const perLevel = list.map(() => ({ count: 0, bonus: 0 }))
@@ -156,15 +162,19 @@ function simulate(list: VipUpgradeLevel[], progress: number, k = 1) {
   let payout = 0
   let upgrades = 0
   const cum = cumNeeds(list)
+  // 存款要求：和打码一样按每级再存 / 累计存款，打码和存款都够才升
+  const rb = data.value?.rechargeBefore
+  const cumR = rb && list.some((l) => (Number(l.recharge) || 0) > 0) ? cumNeeds(list, 'recharge') : null
   const lt = lifetime.value
   for (const u of users.value) {
     let from: number
-    // acc = 开始前的历史总打码
+    // acc = 开始前的历史总打码，accR = 开始前的累计存款
     let acc: number
+    let accR = rb?.[u.userId] ?? 0
     if (lt) {
       acc = lt.before[u.userId] ?? 0
       const old = startLevelOf(u)
-      const byRule = levelByTotal(cum, list, acc)
+      const byRule = levelByTotal(cum, list, acc, cumR ?? undefined, cumR ? accR : undefined)
       from = Math.max(byRule, old)
       if (byRule > old) {
         catchUp.users++
@@ -184,9 +194,10 @@ function simulate(list: VipUpgradeLevel[], progress: number, k = 1) {
     for (const day of dailyBets.value.get(u.userId) ?? []) {
       bet += day.bet
       acc += day.bet
+      accR += day.recharge
       let dayUp = 0
       let dayBonus = 0
-      while (list[lv + 1] && (Number(list[lv + 1].need) || 0) > 0 && acc >= cum[lv + 1]) {
+      while (list[lv + 1] && (Number(list[lv + 1].need) || 0) > 0 && acc >= cum[lv + 1] && (!cumR || accR >= cumR[lv + 1])) {
         lv++
         const b = list[lv].bonus * k
         dayUp++
@@ -274,7 +285,7 @@ function resetRules() {
 }
 function addLevel() {
   const last = levels.value[levels.value.length - 1]
-  act.value.levels.push(last ? { ...last } : { need: 0, bonus: 0 })
+  act.value.levels.push(last ? { ...last } : { need: 0, recharge: 0, bonus: 0 })
 }
 function removeLevel() {
   if (levels.value.length > 1) act.value.levels.pop()
@@ -296,7 +307,7 @@ const suggestion = computed(() => {
     if (!sugVip1.value || sugVip1.value <= 0 || base <= 0) return null
     k = sugVip1.value / base
   }
-  const list = levels.value.map((l) => ({ need: l.need, bonus: Math.round(l.bonus * k) }))
+  const list = levels.value.map((l) => ({ need: l.need, recharge: l.recharge, bonus: Math.round(l.bonus * k) }))
   return { k, list, payout: simulate(list, progress.value).payout }
 })
 function applySuggestion() {
@@ -464,6 +475,7 @@ const pctText = (v: number | null) => (v === null || !Number.isFinite(v) ? '-' :
             <tr>
               <th>VIP</th>
               <th class="text-right">晋级需{{ act.needMode === 'incremental' ? '再' : '累计' }}打码</th>
+              <th class="text-right" :title="`和打码一样按${act.needMode === 'incremental' ? '每级再存' : '累计存款'}算，打码和存款都够才升；0 = 不要求`">晋级需{{ act.needMode === 'incremental' ? '再' : '累计' }}存款</th>
               <th class="text-right">晋级奖金</th>
               <th class="text-right" title="晋级奖金 ÷ 晋级打码">奖金 / 打码</th>
               <th class="text-right" title="周期开始时在这一级的会员">开始时人数</th>
@@ -476,6 +488,7 @@ const pctText = (v: number | null) => (v === null || !Number.isFinite(v) ? '-' :
             <tr v-for="(l, lv) in act.levels" :key="lv" :class="{ 'fc-dim': lv === 0 }">
               <td class="mono font-bold">VIP{{ lv }}</td>
               <td><input v-model.lazy.number="l.need" type="number" min="0" class="fc-cell-input" /></td>
+              <td><input v-model.lazy.number="l.recharge" type="number" min="0" class="fc-cell-input" /></td>
               <td><input v-model.lazy.number="l.bonus" type="number" min="0" class="fc-cell-input" /></td>
               <td class="text-right mono">{{ l.need > 0 && l.bonus > 0 ? pctText(l.bonus / l.need) : '-' }}</td>
               <td class="text-right mono">{{ formatNumberWithCommas(startCounts[lv] || 0) }}</td>
@@ -487,7 +500,7 @@ const pctText = (v: number | null) => (v === null || !Number.isFinite(v) ? '-' :
           <tfoot>
             <tr class="fc-total">
               <td>合计</td>
-              <td colspan="3"></td>
+              <td colspan="4"></td>
               <td class="text-right mono">{{ formatNumberWithCommas(users.length) }}</td>
               <td class="text-right mono">{{ formatNumberWithCommas(sim.upgrades) }}</td>
               <td class="text-right mono">{{ money(sim.payout) }}</td>
@@ -496,7 +509,9 @@ const pctText = (v: number | null) => (v === null || !Number.isFinite(v) ? '-' :
           </tfoot>
         </table>
       </div>
+      <div v-if="rechargeMissing" class="fc-warn fc-bad">⚠️ 规则里有存款要求，但查数据的程序是旧版，没给累计存款，这次只看打码（会偏高）；请更新查数据的程序</div>
       <div class="fc-note">
+        存款要求和打码一样按{{ act.needMode === 'incremental' ? '每级再存（各级加起来）' : '累计存款' }}算：累计存款 = 开始前的成功充值合计 + 每天的充值，打码和存款都够了才升。
         升级按历史总打码：开始前的历史总打码 = 历史底数 + 之后的每日投注，开始等级取它够到的等级和「会员表等级 − 这段时间开始后领到的升级奖励条数」里大的；
         「每级再打码」时每一级要的历史总打码 = 前面各级加起来。按天累加打码，哪天够了下一级就那天升级、发那一级的晋级奖金（一天打码多可以连升几级）。
         保级条件都是 0，不考虑降级。

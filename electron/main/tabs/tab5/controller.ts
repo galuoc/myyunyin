@@ -1143,6 +1143,7 @@ export class Tab5Controller {
       return {
         users: this.db.userDailyBets.getPeriodUsers(startDate, endDate),
         lifetime: this.db.userDailyBets.lifetimeBefore(startDate, endDate, field),
+        rechargeBefore: this.db.userDailyBets.rechargeBefore(startDate, endDate),
         baselineSyncing: !!this.baselineSyncing,
         syncedDays: synced.size,
         missingDays,
@@ -1158,6 +1159,8 @@ export class Tab5Controller {
       ...(vipUpgrade
         ? {
             vipUpgrade: this.db.rewards.vipUpgradeStats(startDate, endDate),
+            // 晋级还要累计存款：这段时间开始前每人的累计存款
+            rechargeBefore: this.db.userDailyBets.rechargeBefore(startDate, endDate),
             // 历史总打码：这段时间开始前每人累计打了多少（底数 + 每日投注）；syncBaseline 时重新拉底数
             ...(() => {
               const field = typeof vipUpgrade === 'object' && vipUpgrade.betField === 'validBet' ? 'validBet' : 'bet'
@@ -1169,12 +1172,12 @@ export class Tab5Controller {
                 baselineError: this.baselineError,
               }
             })(),
-            // 每个会员每天的打码（VIP 升级按天模拟，看每天发多少）
+            // 每个会员每天的打码和充值（VIP 升级按天模拟，看每天发多少；只充值没打码的天也要，存款要累加）
             dailyUsers: this.db.userDailyBets.getPeriodDaily(
               startDate,
               endDate,
               0,
-              0.01,
+              0,
               typeof vipUpgrade === 'object' && vipUpgrade.betField === 'validBet' ? 'validBet' : 'bet'
             ),
           }

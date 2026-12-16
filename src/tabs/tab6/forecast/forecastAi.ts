@@ -18,7 +18,7 @@ import {
 /** 每个活动的规则、测算方法、实际数据在哪、哪些是校准参数（AI 读的文档） */
 const ACTIVITY_DOCS: Record<ActivityId, string> = {
   vipUpgrade:
-    '每天发。会员历史总打码够下一级的「晋级需再打码」(levels[i].need) 就升级，发这一级的晋级奖金 (levels[i].bonus)。测算按每个会员每天的打码从起始等级一天天往上升；' +
+    '每天发。会员历史总打码够下一级的「晋级需再打码」(levels[i].need)、累计存款也够「晋级需再存款」(levels[i].recharge，0 = 不要求，和打码一样按 needMode 累加) 就升级，发这一级的晋级奖金 (levels[i].bonus)。测算按每个会员每天的打码从起始等级一天天往上升；' +
     '开始等级取「历史总打码按现在规则够到的等级」和后台实际等级里高的（降了升级标准后会员会补升，补升奖金是一次性的，不算进本期）；没拉历史底数时用起始进度假设（可按同期实际校准）。实际：rewards task_type = 2 且 task_name 含「VIP升级」。',
   vipWeekly:
     '每周（周一~周日）发。会员当周打码 ≥ rules[等级].threshold 且充值 ≥ rules[等级].recharge 才发；payMode = fixed 发固定金额 fixed，' +
