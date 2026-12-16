@@ -142,7 +142,8 @@ export function normalizeNumericId(raw: string): string {
   return Number.isSafeInteger(n) ? String(n) : s
 }
 
-function parseSingleRowCells(rowBody: string, sharedStrings: string[]): string[] {
+/** percentStyles：百分比格式的样式序号，这些格子里的数字按显示的样子给（0.002 → "0.2%"） */
+function parseSingleRowCells(rowBody: string, sharedStrings: string[], percentStyles?: Set<number>): string[] {
   const rowCells: string[] = []
   let nextFallbackCol = 0
   const cellRegex = /<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g
@@ -174,6 +175,10 @@ function parseSingleRowCells(rowBody: string, sharedStrings: string[]): string[]
       const vMatch = /<v\b[^>]*>([\s\S]*?)<\/v>/.exec(cellInner)
       if (vMatch) {
         cellValue = unescapeXml(vMatch[1].trim())
+      }
+      const style = Number(/\bs="(\d+)"/.exec(attrs)?.[1] ?? -1)
+      if (percentStyles?.has(style) && cellValue !== '' && (cellType === '' || cellType === 'n') && Number.isFinite(Number(cellValue))) {
+        cellValue = `${Number((Number(cellValue) * 100).toFixed(10))}%`
       }
     }
 
@@ -401,6 +406,54 @@ export async function streamParseUserReportExcel(
  * 把 .xlsx 的各工作表转成 CSV 文本（用于把用户上传的表格交给 AI 阅读）。
  * 每张表最多取 maxRowsPerSheet 行，总长度超过 maxChars 时截断并注明
  */
+/** 按工作表名读出每页的所有单元格（字符串，按列号放；数字是原始值，百分比格式的是小数） */
+export function xlsxReadSheets(buf: Buffer): { name: string; rows: string[][] }[] {
+  const entries = readZipCentralDirectory(buf)
+  const read = (name: string) => {
+    const e = entries.get(name)
+    return e ? readZipEntryBuffer(buf, e).toString('utf8') : ''
+  }
+  const sstXml = read('xl/sharedStrings.xml')
+  const sharedStrings = sstXml ? parseSharedStrings(sstXml) : []
+  // 哪些样式是百分比格式（内置 9 / 10，或自定义格式里带 %）：别人在 Excel 里把格子改成百分比再填，存的是小数
+  const stylesXml = read('xl/styles.xml')
+  const customFmts = new Map<number, string>()
+  for (const m of stylesXml.matchAll(/<numFmt\b([^>]*)\/?>/g)) {
+    const id = Number(/\bnumFmtId="(\d+)"/.exec(m[1])?.[1])
+    const code = unescapeXml(/\bformatCode="([^"]*)"/.exec(m[1])?.[1] ?? '')
+    if (Number.isFinite(id)) customFmts.set(id, code)
+  }
+  const percentStyles = new Set<number>()
+  const xfs = /<cellXfs\b[^>]*>([\s\S]*?)<\/cellXfs>/.exec(stylesXml)?.[1] ?? ''
+  ;[...xfs.matchAll(/<xf\b([^>]*?)(?:\/>|>)/g)].forEach((m, i) => {
+    const id = Number(/\bnumFmtId="(\d+)"/.exec(m[1])?.[1] ?? 0)
+    if (id === 9 || id === 10 || /%/.test((customFmts.get(id) ?? '').replace(/"[^"]*"|\\./g, ''))) percentStyles.add(i)
+  })
+  // 工作表名在 workbook.xml，对应的文件在 workbook.xml.rels（Excel / WPS 另存后文件序号不一定和名字顺序一样）
+  const rels = new Map<string, string>()
+  for (const m of read('xl/_rels/workbook.xml.rels').matchAll(/<Relationship\b([^>]*)\/?>/g)) {
+    const id = /\bId="([^"]+)"/.exec(m[1])?.[1]
+    const target = /\bTarget="([^"]+)"/.exec(m[1])?.[1]
+    if (id && target) rels.set(id, target.replace(/^\/?(xl\/)?/, 'xl/'))
+  }
+  const out: { name: string; rows: string[][] }[] = []
+  for (const m of read('xl/workbook.xml').matchAll(/<sheet\b([^>]*)\/?>/g)) {
+    const name = unescapeXml(/\bname="([^"]*)"/.exec(m[1])?.[1] ?? '')
+    const rid = /\br:id="([^"]+)"/.exec(m[1])?.[1] ?? ''
+    const xml = read(rels.get(rid) ?? '')
+    if (!xml) continue
+    const rows: string[][] = []
+    for (const r of xml.matchAll(/<row\b([^>]*)>([\s\S]*?)<\/row>/g)) {
+      const rowNum = Number(/\br="(\d+)"/.exec(r[1])?.[1] ?? rows.length + 1)
+      while (rows.length < rowNum - 1) rows.push([])
+      rows.push(parseSingleRowCells(r[2], sharedStrings, percentStyles))
+    }
+    out.push({ name, rows })
+  }
+  if (out.length === 0) throw new Error('表格里没有工作表')
+  return out
+}
+
 export function xlsxToCsvText(buf: Buffer, maxRowsPerSheet = 2000, maxChars = 150_000): string {
   const entries = readZipCentralDirectory(buf)
   let sharedStrings: string[] = []

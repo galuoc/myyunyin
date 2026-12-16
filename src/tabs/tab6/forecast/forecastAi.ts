@@ -34,6 +34,8 @@ const ACTIVITY_DOCS: Record<ActivityId, string> = {
     '实际：rewards task_type = 9，task_name 含「新人福利充值」。',
   dailyBet:
     '每日累计投注：会员当天打码 ≥ 某档门槛就发这一档（只发最高一档，不叠加），第二天 00:15 左右发。实际：rewards task_type = 10 且 task_son_type = 31，按发放日期 − 1 天对回投注日期。',
+  weeklyBet:
+    '每周累计投注（新活动）：会员当周（周一 ~ 周日，UTC+7）打码合计 ≥ 某档门槛就发这一档（只发最高一档，不叠加），周结束后发。测算用每个会员每天的打码按周加起来；后台发放代码还不知道，没有实际对照（要对实际先 SELECT DISTINCT task_type, task_son_type, task_name 找含「每周」的）。',
   dailyLoss: '每日累计亏损：当天亏损（−输赢）≥ 某档门槛发这一档，规则同每日累计投注。实际：task_type = 10、task_son_type = 36（发放日期 − 1 天）。',
   dailyRecharge: '每日累计充值：当天充值 ≥ 某档门槛发这一档，规则同每日累计投注。实际：task_type = 10、task_son_type = 29（发放日期 − 1 天）。',
   skyBox:

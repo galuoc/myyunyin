@@ -209,9 +209,29 @@ export const defaultDailyRechargeTiers = (): DailyBetTier[] => [
   { bet: 1_000_000, reward: 18_000 },
   { bet: 10_000_000, reward: 288_000 },
 ]
-export type DailyTaskId = 'dailyBet' | 'dailyLoss' | 'dailyRecharge'
+/** 每周累计投注（周一 ~ 周日打码合计够哪一档发哪一档，只发最高一档） */
+export const defaultWeeklyBetTiers = (): DailyBetTier[] => [
+  { bet: 1_000_000, reward: 2_000 },
+  { bet: 3_000_000, reward: 3_000 },
+  { bet: 5_000_000, reward: 5_000 },
+  { bet: 10_000_000, reward: 8_000 },
+  { bet: 30_000_000, reward: 18_000 },
+  { bet: 50_000_000, reward: 38_000 },
+  { bet: 100_000_000, reward: 68_000 },
+  { bet: 500_000_000, reward: 188_000 },
+  { bet: 1_000_000_000, reward: 288_000 },
+  { bet: 5_000_000_000, reward: 588_000 },
+]
+export type DailyTaskId = 'dailyBet' | 'dailyLoss' | 'dailyRecharge' | 'weeklyBet'
+export const DAILY_TASK_IDS = ['dailyBet', 'weeklyBet', 'dailyLoss', 'dailyRecharge'] as const
 export const defaultDailyTaskTiers = (id: DailyTaskId) =>
-  id === 'dailyLoss' ? defaultDailyLossTiers() : id === 'dailyRecharge' ? defaultDailyRechargeTiers() : defaultDailyBetTiers()
+  id === 'dailyLoss'
+    ? defaultDailyLossTiers()
+    : id === 'dailyRecharge'
+      ? defaultDailyRechargeTiers()
+      : id === 'weeklyBet'
+        ? defaultWeeklyBetTiers()
+        : defaultDailyBetTiers()
 
 /** 天降宝箱一档：当天充值在 [min, max)（max 0 = 不限）→ 中了发 bonusMin ~ bonusMax 之间（按平均算） */
 export interface SkyBoxTier {
@@ -446,7 +466,7 @@ export const defaultNewbieStages = (): NewbieTier[][] =>
   [NEWBIE_ALL, NEWBIE_ALL.slice(0, 7), NEWBIE_ALL, NEWBIE_ALL.slice(1), NEWBIE_ALL.slice(1)].map((list) => list.map(([deposit, reward]) => ({ deposit, reward })))
 
 export type VipActivityId = 'vipWeekly' | 'vipMonthly'
-export type ActivityId = VipActivityId | 'checkin' | 'patron' | 'vipUpgrade' | 'dailyBet' | 'dailyLoss' | 'dailyRecharge' | 'newbie' | 'skyBox' | 'redPacket' | 'agent' | 'rebate' | 'shareWheel'
+export type ActivityId = VipActivityId | 'checkin' | 'patron' | 'vipUpgrade' | 'dailyBet' | 'weeklyBet' | 'dailyLoss' | 'dailyRecharge' | 'newbie' | 'skyBox' | 'redPacket' | 'agent' | 'rebate' | 'shareWheel'
 
 /**
  * 笔笔充：每笔充值送充值金额的 pct%，会员日（每周星期几）送 memberDayPct%；
@@ -469,11 +489,11 @@ export interface ForecastConfig {
   rechargeBonus: RechargeBonusConfig
   /** 总充值的百分之多少做活动彩金 */
   bonusPct: number
-  activities: { vipWeekly: VipSalaryConfig; vipMonthly: VipSalaryConfig; checkin: CheckinConfig; patron: PatronConfig; vipUpgrade: VipUpgradeConfig; dailyBet: DailyBetConfig; dailyLoss: DailyBetConfig; dailyRecharge: DailyBetConfig; newbie: NewbieConfig; skyBox: SkyBoxConfig; redPacket: RedPacketConfig; agent: AgentConfig; rebate: RebateConfig; shareWheel: ShareWheelConfig }
+  activities: { vipWeekly: VipSalaryConfig; vipMonthly: VipSalaryConfig; checkin: CheckinConfig; patron: PatronConfig; vipUpgrade: VipUpgradeConfig; dailyBet: DailyBetConfig; weeklyBet: DailyBetConfig; dailyLoss: DailyBetConfig; dailyRecharge: DailyBetConfig; newbie: NewbieConfig; skyBox: SkyBoxConfig; redPacket: RedPacketConfig; agent: AgentConfig; rebate: RebateConfig; shareWheel: ShareWheelConfig }
 }
 
 /** 已做的活动工具；后面加养客等往这里加 */
-export const ACTIVITY_DEFS: { id: ActivityId; label: string; icon: string; period: 'day' | 'week' | 'month'; kind: 'vip' | 'checkin' | 'patron' | 'vipUpgrade' | 'dailyBet' | 'dailyLoss' | 'dailyRecharge' | 'newbie' | 'skyBox' | 'redPacket' | 'agent' | 'rebate' | 'shareWheel' }[] = [
+export const ACTIVITY_DEFS: { id: ActivityId; label: string; icon: string; period: 'day' | 'week' | 'month'; kind: 'vip' | 'checkin' | 'patron' | 'vipUpgrade' | 'dailyBet' | 'weeklyBet' | 'dailyLoss' | 'dailyRecharge' | 'newbie' | 'skyBox' | 'redPacket' | 'agent' | 'rebate' | 'shareWheel' }[] = [
   { id: 'vipUpgrade', label: 'VIP升级', icon: '⬆️', period: 'day', kind: 'vipUpgrade' },
   { id: 'vipWeekly', label: 'VIP周俸禄', icon: '📅', period: 'week', kind: 'vip' },
   { id: 'vipMonthly', label: 'VIP月俸禄', icon: '🗓️', period: 'month', kind: 'vip' },
@@ -481,6 +501,7 @@ export const ACTIVITY_DEFS: { id: ActivityId; label: string; icon: string; perio
   { id: 'patron', label: '养客', icon: '🌱', period: 'day', kind: 'patron' },
   { id: 'newbie', label: '新人存款', icon: '💰', period: 'day', kind: 'newbie' },
   { id: 'dailyBet', label: '每日累计投注', icon: '🎯', period: 'day', kind: 'dailyBet' },
+  { id: 'weeklyBet', label: '每周累计投注', icon: '📆', period: 'week', kind: 'weeklyBet' },
   { id: 'dailyLoss', label: '每日累计亏损', icon: '🛟', period: 'day', kind: 'dailyLoss' },
   { id: 'dailyRecharge', label: '每日累计充值', icon: '💳', period: 'day', kind: 'dailyRecharge' },
   { id: 'skyBox', label: '天降宝箱', icon: '🎁', period: 'day', kind: 'skyBox' },
@@ -555,6 +576,8 @@ const defaultConfig = (): ForecastConfig => ({
     },
     vipUpgrade: { sharePct: 10, betField: 'bet', needMode: 'incremental', startProgress: 0, levels: defaultUpgradeLevels(), lastResult: null, stdResult: null },
     dailyBet: { sharePct: 10, betField: 'validBet', tiers: defaultDailyBetTiers(), turnover: 3, lastResult: null, stdResult: null },
+    // 后加的活动：默认 0%，不动已经分好的预算
+    weeklyBet: { sharePct: 0, betField: 'validBet', tiers: defaultWeeklyBetTiers(), turnover: 3, lastResult: null, stdResult: null },
     dailyLoss: { sharePct: 10, betField: 'validBet', tiers: defaultDailyLossTiers(), turnover: 3, lastResult: null, stdResult: null },
     dailyRecharge: { sharePct: 10, betField: 'validBet', tiers: defaultDailyRechargeTiers(), turnover: 3, lastResult: null, stdResult: null },
     shareWheel: defaultShareWheel(),
@@ -660,7 +683,7 @@ function loadConfig(siteId: string): ForecastConfig {
       c.lastResult = vu.lastResult && typeof vu.lastResult === 'object' ? vu.lastResult : null
       c.stdResult = vu.stdResult && typeof vu.stdResult === 'object' ? vu.stdResult : null
     }
-    for (const id of ['dailyBet', 'dailyLoss', 'dailyRecharge'] as const) {
+    for (const id of DAILY_TASK_IDS) {
       const db = saved.activities?.[id]
       if (!db) continue
       const c = cfg.activities[id]

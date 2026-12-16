@@ -310,6 +310,7 @@ contextBridge.exposeInMainWorld('browserAPI', {
     aiStop: (scope: string) => ipcRenderer.invoke('tab6:ai-stop', scope),
     aiChat: (input: any) => ipcRenderer.invoke('tab6:ai-chat', input),
     aiPrepareFiles: (list: any) => ipcRenderer.invoke('tab6:ai-prepare-files', list),
+    readXlsx: (base64: string) => ipcRenderer.invoke('tab6:read-xlsx', base64),
     onAiStep: (callback: (step: any) => void) => {
       const listener = (_: any, step: any) => callback(step)
       ipcRenderer.on('tab6:ai-step', listener)

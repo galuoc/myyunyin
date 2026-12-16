@@ -544,6 +544,8 @@ export interface BrowserAPI {
     }>
     /** 选的 / 粘贴的 / 拖进来的文件（base64）转成 AI 附件；转不了的放 errors */
     aiPrepareFiles: (list: { name: string; mime: string; data: string }[]) => Promise<{ attachments: Tab5AiAttachment[]; errors: string[] }>
+    /** 读 Excel（base64）：按工作表名给每页的单元格（字符串） */
+    readXlsx: (base64: string) => Promise<{ ok: true; sheets: { name: string; rows: string[][] }[] } | { ok: false; error: string }>
     /** 只有用本机 AI 时有实时进度（连远程时等对方算完一起返回） */
     onAiStep: (callback: (step: Tab5AiSqlStep & { siteId?: Tab1SiteId; scope?: string }) => void) => () => void
     getTab3Reports: () => Promise<({ ok: true } & Tab6ReportHistories) | Tab6Error>

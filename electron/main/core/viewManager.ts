@@ -34,6 +34,7 @@ import { Tab5AiAnalyst } from '../tabs/tab5/aiAnalyst'
 import { Tab5TelegramBot } from '../tabs/tab5/telegramBot'
 import { Tab5ShareServer } from '../tabs/tab5/shareServer'
 import { attachmentFromBuffer } from '../tabs/tab5/aiAttachments'
+import { xlsxReadSheets } from '../tabs/tab5/userExcelImporter'
 import { localLlama } from '../tabs/tab5/aiProviders/localProvider'
 import { AppLock } from './appLock'
 import { Tab6Controller } from '../tabs/tab6/controller'
@@ -1708,6 +1709,14 @@ export class ViewManager {
       return this.tab5AiAnalysts[siteId].forecastChat(input, ctx, (step) =>
         this.notifyRendererFn('tab6:ai-step', { ...step, siteId, scope: input.scope })
       )
+    })
+    // 活动预测导入：读回导出的 Excel（别人改过数值再发回来），按工作表名给每页的单元格
+    ipcMain.handle('tab6:read-xlsx', (_, base64: string) => {
+      try {
+        return { ok: true, sheets: xlsxReadSheets(Buffer.from(String(base64 || ''), 'base64')) }
+      } catch (err: any) {
+        return { ok: false, error: err?.message || String(err) }
+      }
     })
     ipcMain.handle('tab6:get-config', () => this.tab6Controller.getConfig())
     ipcMain.handle('tab6:save-config', (_, patch: any) => this.tab6Controller.saveConfig(patch || {}))

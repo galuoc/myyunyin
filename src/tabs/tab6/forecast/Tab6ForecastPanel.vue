@@ -15,6 +15,7 @@ import Tab6AgentTool from './Tab6AgentTool.vue'
 import Tab6RebateTool from './Tab6RebateTool.vue'
 import Tab6ShareWheelTool from './Tab6ShareWheelTool.vue'
 import Tab6ForecastAiTool from './Tab6ForecastAiTool.vue'
+import Tab6ForecastImportButton from './Tab6ForecastImportButton.vue'
 import {
   ACTIVITY_DEFS,
   PERIOD_DAYS,
@@ -205,7 +206,7 @@ const fmtTime = (ts: number) => {
         <Tab6CheckinTool v-if="d.id === 'checkin'" v-show="tab === d.id" :site-id="siteId" />
         <Tab6PatronTool v-else-if="d.id === 'patron'" v-show="tab === d.id" :site-id="siteId" />
         <Tab6VipUpgradeTool v-else-if="d.id === 'vipUpgrade'" v-show="tab === d.id" :site-id="siteId" />
-        <Tab6DailyBetTool v-else-if="d.id === 'dailyBet' || d.id === 'dailyLoss' || d.id === 'dailyRecharge'" v-show="tab === d.id" :site-id="siteId" :activity-id="d.id" />
+        <Tab6DailyBetTool v-else-if="d.id === 'dailyBet' || d.id === 'weeklyBet' || d.id === 'dailyLoss' || d.id === 'dailyRecharge'" v-show="tab === d.id" :site-id="siteId" :activity-id="d.id" />
         <Tab6NewbieTool v-else-if="d.id === 'newbie'" v-show="tab === d.id" :site-id="siteId" />
         <Tab6SkyBoxTool v-else-if="d.id === 'skyBox'" v-show="tab === d.id" :site-id="siteId" />
         <Tab6RedPacketTool v-else-if="d.id === 'redPacket'" v-show="tab === d.id" :site-id="siteId" />
@@ -226,6 +227,7 @@ const fmtTime = (ts: number) => {
       <Tab6DailyBetTool std :site-id="siteId" activity-id="dailyBet" />
       <Tab6DailyBetTool std :site-id="siteId" activity-id="dailyLoss" />
       <Tab6DailyBetTool std :site-id="siteId" activity-id="dailyRecharge" />
+      <Tab6DailyBetTool std :site-id="siteId" activity-id="weeklyBet" />
       <Tab6NewbieTool std :site-id="siteId" />
       <Tab6SkyBoxTool std :site-id="siteId" />
       <Tab6RedPacketTool std :site-id="siteId" />
@@ -238,7 +240,10 @@ const fmtTime = (ts: number) => {
     <div v-show="tab === 'summary'" class="panel-card">
       <div class="panel-header">
         <span>📊 预测统计 · 各活动预算和测算派发</span>
-        <button class="btn-mini btn-primary" title="把总预算、各活动预测和每个活动的配置导出成一个 Excel（每个活动一页）" @click="exportForecastExcel(cfg, siteId)">📥 导出 Excel</button>
+        <div style="display: flex; align-items: center; gap: 8px">
+          <Tab6ForecastImportButton :site-id="siteId" />
+          <button class="btn-mini btn-primary" title="把总预算、各活动预测和每个活动的配置导出成一个 Excel（每个活动一页）" @click="exportForecastExcel(cfg, siteId)">📥 导出 Excel</button>
+        </div>
       </div>
       <div class="fc-kpis">
         <div class="fc-kpi accent">

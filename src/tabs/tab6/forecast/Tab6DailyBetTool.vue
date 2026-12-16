@@ -18,6 +18,7 @@ import {
 /**
  * 每日累计投注 / 每日累计亏损测算：会员当天（UTC+7）打码（亏损 = −输赢）≥ 某一档门槛就发这一档奖励，只发达到的最高一档（不叠加），第二天 00:15 左右发。
  * 拿一段时间每个会员每天的打码 / 亏损 / 充值按规则算派发，和优惠明细里实际发的（任务中心 10-31 / 10-36 / 10-29，按发放日期 − 1 天对回投注日期）对照
+ * 每周累计投注同一套：每天的打码按周（周一 ~ 周日）加起来再套档位，后台发放代码还不知道，没有实际对照
  */
 
 const props = defineProps<{ siteId: string; activityId: DailyTaskId; /** 固定周期测算（不显示界面，结果写到 stdResult，预测统计 / 导出用） */ std?: boolean }>()
@@ -26,12 +27,16 @@ const cfg = useForecastConfig(props.siteId)
 const act = computed(() => cfg.value.activities[props.activityId])
 const isLoss = computed(() => props.activityId === 'dailyLoss')
 const isRecharge = computed(() => props.activityId === 'dailyRecharge')
+/** 每周累计投注：周一 ~ 周日打码加起来够哪一档发哪一档（后台发放代码还不知道，没有实际对照） */
+const isWeekly = computed(() => props.activityId === 'weeklyBet')
 /** 按打码算（有打码口径可选） */
 const isBet = computed(() => !isLoss.value && !isRecharge.value)
 /** 门槛叫什么：打码 / 亏损 / 充值 */
 const metric = computed(() => (isLoss.value ? '亏损' : isRecharge.value ? '充值' : '打码'))
-const title = computed(() => (isLoss.value ? '每日累计亏损' : isRecharge.value ? '每日累计充值' : '每日累计投注'))
-const icon = computed(() => (isLoss.value ? '🛟' : isRecharge.value ? '💳' : '🎯'))
+const title = computed(() => (isLoss.value ? '每日累计亏损' : isRecharge.value ? '每日累计充值' : isWeekly.value ? '每周累计投注' : '每日累计投注'))
+const icon = computed(() => (isLoss.value ? '🛟' : isRecharge.value ? '💳' : isWeekly.value ? '📆' : '🎯'))
+/** 按天 / 按周累计 */
+const dayWord = computed(() => (isWeekly.value ? '当周' : '当天'))
 /** 优惠明细里的任务类型 */
 const taskCode = computed(() => (isLoss.value ? '10-36' : isRecharge.value ? '10-29' : '10-31'))
 
@@ -54,9 +59,9 @@ interface DailyBetData {
   daily: { date: string; recharge: number }[]
 }
 
-// ===== 测算周期：默认按天（昨天），也可以按周 / 月 =====
+// ===== 测算周期：默认按天（昨天），也可以按周 / 月；每周累计投注默认按周（上周），不能按天 =====
 type Unit = 'day' | 'week' | 'month'
-const unit = ref<Unit>('day')
+const unit = ref<Unit>(props.activityId === 'weeklyBet' ? 'week' : 'day')
 const unitLabel = computed(() => ({ day: '天', week: '周', month: '月' })[unit.value])
 const periodOf = (d: string): [string, string] => (unit.value === 'day' ? [d, d] : unit.value === 'week' ? weekOf(d) : monthOf(d))
 const lastPeriod = (): [string, string] =>
@@ -85,7 +90,8 @@ const countDays = computed(() => {
 
 // 数据端只返回打码够最低一档的天，最低门槛变了要重新查
 const tiers = computed(() => act.value.tiers)
-const minBet = computed(() => Math.min(...tiers.value.map((t) => Number(t.bet) || 0).filter((v) => v > 0), Infinity))
+// 每周累计要每天的打码都拿来加，不能按最低一档筛
+const minBet = computed(() => (isWeekly.value ? 0.01 : Math.min(...tiers.value.map((t) => Number(t.bet) || 0).filter((v) => v > 0), Infinity)))
 
 const data = ref<DailyBetData | null>(null)
 const loading = ref(false)
@@ -166,6 +172,16 @@ interface UserRow {
   /** 最高到过第几档 */
   top: number
 }
+/** 每周累计：每天的打码按周（周一 ~ 周日）加起来，date 用「周一 ~ 周日」 */
+function byWeek(days: { date: string; bet: number }[]) {
+  const map = new Map<string, number>()
+  for (const d of days) {
+    const [a, b] = weekOf(d.date)
+    const key = `${a} ~ ${b}`
+    map.set(key, (map.get(key) ?? 0) + d.bet)
+  }
+  return [...map.entries()].map(([date, bet]) => ({ date, bet }))
+}
 /** 按规则算（k = 奖励整体倍数，建议用） */
 function simulate(list: DailyBetTier[], k = 1) {
   const perTier = list.map(() => ({ count: 0, payout: 0 }))
@@ -177,7 +193,7 @@ function simulate(list: DailyBetTier[], k = 1) {
     let days = 0
     let bet = 0
     let top = -1
-    for (const d of u.days) {
+    for (const d of isWeekly.value ? byWeek(u.days) : u.days) {
       const idx = tierOf(list, d.bet)
       if (idx < 0) continue
       const r = list[idx].reward * k
@@ -204,7 +220,8 @@ const totalTimes = computed(() => sim.value.perTier.reduce((s, x) => s + x.count
 
 // ===== 实际发放（优惠明细）：金额对回档位 =====
 const actual = computed(() => {
-  const list = data.value?.actualDailyBet ?? []
+  // 每周累计投注不知道后台发放代码，不对照（旧版数据端会把每日累计投注的实际发放带回来，不能用）
+  const list = isWeekly.value ? [] : (data.value?.actualDailyBet ?? [])
   const perTier = tiers.value.map(() => ({ count: 0, payout: 0 }))
   const perDate = new Map<string, { count: number; payout: number }>()
   let other = 0
@@ -231,6 +248,8 @@ const rulesChanged = computed(() => JSON.stringify(tiers.value) !== JSON.stringi
 const periodRecharge = computed(() => (data.value?.daily ?? []).reduce((s, d) => s + Number(d.recharge || 0), 0))
 const dailyBudget = computed(() => activityDailyBudget(cfg.value, props.activityId))
 const periodBudget = computed(() => dailyBudget.value * periodDays.value)
+/** 每天 / 每周派发表里一行的预算 */
+const rowBudget = computed(() => dailyBudget.value * (isWeekly.value ? 7 : 1))
 const budgetUse = computed(() => (periodBudget.value > 0 ? sim.value.payout / periodBudget.value : null))
 
 watch(
@@ -309,7 +328,7 @@ const diffText = (a: number, b: number) => `${a - b > 0 ? '+' : ''}${money(a - b
   <div v-else class="fc-wrap">
     <div class="panel-card">
       <div class="panel-header">
-        <span>{{ icon }} {{ title }} · 按每天{{ metric }}算</span>
+        <span>{{ icon }} {{ title }} · 按每{{ isWeekly ? '周' : '天' }}{{ metric }}算</span>
         <div class="header-tools">
           <button class="btn-mini" :disabled="loading || data?.syncing" title="让数据端马上从后台拉这段时间每天的会员投注（没拉过的天 + 最近 3 天），拉完自动刷新" @click="load(true)">
             {{ data?.syncing ? '⏳ 同步中...' : '⬇️ 同步本期投注' }}
@@ -319,7 +338,7 @@ const diffText = (a: number, b: number) => `${a - b > 0 ? '+' : ''}${money(a - b
       </div>
       <div class="fc-bar">
         <div class="fc-seg">
-          <button :class="{ active: unit === 'day' }" @click="setUnit('day')">按天</button>
+          <button v-if="!isWeekly" :class="{ active: unit === 'day' }" @click="setUnit('day')">按天</button>
           <button :class="{ active: unit === 'week' }" @click="setUnit('week')">按周</button>
           <button :class="{ active: unit === 'month' }" @click="setUnit('month')">按月</button>
         </div>
@@ -361,7 +380,7 @@ const diffText = (a: number, b: number) => `${a - b > 0 ? '+' : ''}${money(a - b
           <span>测算派发合计</span><b class="mono">{{ money(sim.payout) }}</b>
           <small>{{ formatNumberWithCommas(sim.users.length) }} 人领 {{ formatNumberWithCommas(totalTimes) }} 次</small>
         </div>
-        <div class="fc-kpi">
+        <div v-if="!isWeekly" class="fc-kpi">
           <span>同期实际发放</span><b class="mono">{{ money(actual.payout) }}</b>
           <small>
             {{ formatNumberWithCommas(actual.count) }} 次，测算差 {{ diffText(sim.payout, actual.payout) }}（优惠明细 {{ taskCode }}，第二天发，已对回{{ metric }}日期）
@@ -380,12 +399,13 @@ const diffText = (a: number, b: number) => `${a - b > 0 ? '+' : ''}${money(a - b
           <small>人；已拉 {{ data.syncedDays }} / {{ periodDays }} 天，测试会员不算</small>
         </div>
       </div>
-      <div v-if="isCurrentPeriod" class="fc-note">今天的奖励明天 00:15 左右才发，今天还没有实际发放</div>
+      <div v-if="isCurrentPeriod && !isWeekly" class="fc-note">今天的奖励明天 00:15 左右才发，今天还没有实际发放</div>
+      <div v-if="isWeekly" class="fc-note">后台发放代码还不知道，没有实际发放对照；周跨两个月时，按月看只算到这个月里的那几天</div>
     </div>
 
     <div class="panel-card">
       <div class="panel-header">
-        <span>📐 {{ title }}规则（当天{{ metric }}够哪一档发哪一档，只发最高一档；改了马上重算并自动保存）</span>
+        <span>📐 {{ title }}规则（{{ dayWord }}{{ metric }}够哪一档发哪一档，只发最高一档；改了马上重算并自动保存）</span>
         <div class="header-tools">
           <button class="btn-mini" @click="addTier">＋ 加一档</button>
           <button class="btn-mini" :disabled="tiers.length <= 1" @click="removeTier">删最后一档</button>
@@ -402,9 +422,11 @@ const diffText = (a: number, b: number) => `${a - b > 0 ? '+' : ''}${money(a - b
               <th class="text-right">比例</th>
               <th class="text-right">测算次数</th>
               <th class="text-right">测算派发</th>
-              <th class="text-right">实际次数</th>
-              <th class="text-right">实际发放</th>
-              <th class="text-right">差</th>
+              <template v-if="!isWeekly">
+                <th class="text-right">实际次数</th>
+                <th class="text-right">实际发放</th>
+                <th class="text-right">差</th>
+              </template>
             </tr>
           </thead>
           <tbody>
@@ -415,11 +437,13 @@ const diffText = (a: number, b: number) => `${a - b > 0 ? '+' : ''}${money(a - b
               <td class="text-right mono">{{ t.bet > 0 ? `${((t.reward / t.bet) * 100).toFixed(2)}%` : '-' }}</td>
               <td class="text-right mono">{{ formatNumberWithCommas(sim.perTier[i]?.count || 0) }}</td>
               <td class="text-right mono font-bold">{{ money(sim.perTier[i]?.payout || 0) }}</td>
-              <td class="text-right mono">{{ formatNumberWithCommas(actual.perTier[i]?.count || 0) }}</td>
-              <td class="text-right mono">{{ money(actual.perTier[i]?.payout || 0) }}</td>
-              <td class="text-right mono" :class="{ 'fc-bad': Math.abs((sim.perTier[i]?.payout || 0) - (actual.perTier[i]?.payout || 0)) > 0.01 }">
-                {{ diffText(sim.perTier[i]?.payout || 0, actual.perTier[i]?.payout || 0) }}
-              </td>
+              <template v-if="!isWeekly">
+                <td class="text-right mono">{{ formatNumberWithCommas(actual.perTier[i]?.count || 0) }}</td>
+                <td class="text-right mono">{{ money(actual.perTier[i]?.payout || 0) }}</td>
+                <td class="text-right mono" :class="{ 'fc-bad': Math.abs((sim.perTier[i]?.payout || 0) - (actual.perTier[i]?.payout || 0)) > 0.01 }">
+                  {{ diffText(sim.perTier[i]?.payout || 0, actual.perTier[i]?.payout || 0) }}
+                </td>
+              </template>
             </tr>
           </tbody>
           <tfoot>
@@ -428,31 +452,36 @@ const diffText = (a: number, b: number) => `${a - b > 0 ? '+' : ''}${money(a - b
               <td colspan="3"></td>
               <td class="text-right mono">{{ formatNumberWithCommas(totalTimes) }}</td>
               <td class="text-right mono">{{ money(sim.payout) }}</td>
-              <td class="text-right mono">{{ formatNumberWithCommas(actual.count) }}</td>
-              <td class="text-right mono">{{ money(actual.payout) }}</td>
-              <td class="text-right mono">{{ diffText(sim.payout, actual.payout) }}</td>
+              <template v-if="!isWeekly">
+                <td class="text-right mono">{{ formatNumberWithCommas(actual.count) }}</td>
+                <td class="text-right mono">{{ money(actual.payout) }}</td>
+                <td class="text-right mono">{{ diffText(sim.payout, actual.payout) }}</td>
+              </template>
             </tr>
           </tfoot>
         </table>
       </div>
-      <div class="fc-note">
+      <div v-if="isWeekly" class="fc-note">会员当周（周一 ~ 周日，UTC+7）{{ metric }}加起来 ≥ 某一档就发这一档奖励，只发达到的最高一档，周结束后发；测试会员不算。</div>
+      <div v-else class="fc-note">
         会员当天（UTC+7）{{ metric }} ≥ 某一档就发这一档奖励，只发达到的最高一档，第二天发；测试会员不算。
         实际发放按金额对回档位<template v-if="rulesChanged">（规则已改过，和后台金额不一样的档位对不上，看合计就行）</template><template v-if="actual.other > 0">，有 {{ formatNumberWithCommas(actual.other) }} 次金额对不上任何一档</template>。
       </div>
     </div>
 
     <div v-if="data && period[0] !== period[1] && sim.perDate.size > 0" class="panel-card">
-      <div class="panel-header"><span>📆 每天派发</span></div>
+      <div class="panel-header"><span>📆 每{{ isWeekly ? '周' : '天' }}派发</span></div>
       <div class="table-wrap">
         <table class="data-table">
           <thead>
             <tr>
-              <th>投注日期</th>
+              <th>{{ isWeekly ? '投注周' : '投注日期' }}</th>
               <th class="text-right">测算人数</th>
               <th class="text-right">测算派发</th>
-              <th class="text-right">实际次数</th>
-              <th class="text-right">实际发放</th>
-              <th class="text-right">占每天预算</th>
+              <template v-if="!isWeekly">
+                <th class="text-right">实际次数</th>
+                <th class="text-right">实际发放</th>
+              </template>
+              <th class="text-right">占每{{ isWeekly ? '周' : '天' }}预算</th>
             </tr>
           </thead>
           <tbody>
@@ -460,9 +489,11 @@ const diffText = (a: number, b: number) => `${a - b > 0 ? '+' : ''}${money(a - b
               <td class="mono">{{ d }}</td>
               <td class="text-right mono">{{ formatNumberWithCommas(v.users) }}</td>
               <td class="text-right mono font-bold">{{ money(v.payout) }}</td>
-              <td class="text-right mono">{{ formatNumberWithCommas(actual.perDate.get(d)?.count || 0) }}</td>
-              <td class="text-right mono">{{ money(actual.perDate.get(d)?.payout || 0) }}</td>
-              <td class="text-right mono" :class="{ 'fc-bad': dailyBudget > 0 && v.payout > dailyBudget }">{{ pctText(dailyBudget > 0 ? v.payout / dailyBudget : null) }}</td>
+              <template v-if="!isWeekly">
+                <td class="text-right mono">{{ formatNumberWithCommas(actual.perDate.get(d)?.count || 0) }}</td>
+                <td class="text-right mono">{{ money(actual.perDate.get(d)?.payout || 0) }}</td>
+              </template>
+              <td class="text-right mono" :class="{ 'fc-bad': rowBudget > 0 && v.payout > rowBudget }">{{ pctText(rowBudget > 0 ? v.payout / rowBudget : null) }}</td>
             </tr>
           </tbody>
         </table>

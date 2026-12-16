@@ -1,5 +1,5 @@
 import { buildWorksheetXml, getExcelColName, triggerMultiSheetXlsxDownload, type ExcelCellItem } from '../../tab3/utils/excelExport'
-import { ACTIVITY_DEFS, AGENT_GAMES, REBATE_GAMES, SHARE_WHEEL_COND_LABELS, WEEKDAY_LABELS, newbieStageLabel, rechargeBonusAvgPct, rechargeBonusDaily, PATRON_TIER_LABELS, PERIOD_DAYS, activityDailyBudgetFor, dailyBonusBudget, salaryToNeedRatio, type ForecastConfig } from './forecastStore'
+import { ACTIVITY_DEFS, AGENT_GAMES, DAILY_TASK_IDS, REBATE_GAMES, SHARE_WHEEL_COND_LABELS, WEEKDAY_LABELS, newbieStageLabel, rechargeBonusAvgPct, rechargeBonusDaily, PATRON_TIER_LABELS, PERIOD_DAYS, activityDailyBudgetFor, dailyBonusBudget, salaryToNeedRatio, type ForecastConfig } from './forecastStore'
 
 /**
  * 活动预测导出成一个 Excel：第一页「预测汇总」（总预算 + 各活动预算和测算），第二页「VIP」（升级 / 周俸禄 / 月俸禄按等级并排），
@@ -12,8 +12,15 @@ const P = (v: number | null): ExcelCellItem => ({ value: v === null || !Number.i
 const r2 = (v: number) => Number(v.toFixed(2))
 const PERIOD_LABEL = { day: '天', week: '周', month: '月' } as const
 
-/** 换行表头的样式（excelExport 共用样式表里最后一个） */
+/** excelExport 共用样式表里的表头样式：28 深蓝换行，8 深绿，29 橙，30 紫（分组表头用） */
 const HEADER_WRAP_STYLE = 28
+const GROUP_STYLE = { navy: 28, green: 8, orange: 29, purple: 30 } as const
+/** 表头上面再加一行分组：span = 占几列；label 为空的列和下面的表头上下合并 */
+interface HeadGroup {
+  label: string
+  span: number
+  color?: keyof typeof GROUP_STYLE
+}
 /** 文字在 Excel 里大约占多宽（列宽单位：中文按 2、其他按 1） */
 const textWidth = (s: string) => [...s].reduce((n, ch) => n + (/[\u2e80-\uffff]/.test(ch) ? 2 : 1), 0) * 1.05
 /** 一段文字放进这么宽的格子要几行 */
@@ -21,9 +28,10 @@ const lineCount = (s: string, width: number) => String(s).split('\n').reduce((n,
 
 /**
  * 一页：标题行 + 规则参数 + 空行 + 表头 + 数据。
- * 规则参数一行一条：名称合并前几列（够放下最长的名称），说明合并剩下的列、自动换行、按字数加高行；表头太长也换行
+ * 规则参数一行一条：名称合并前几列（够放下最长的名称），说明合并剩下的列、自动换行、按字数加高行；表头太长也换行；
+ * 传了 groups 时表头上面多一行分组（比如 升级 / 周俸禄 / 月俸禄），一眼看出哪几列是哪一块
  */
-function sheet(title: string, params: [string, Cell][], head: string[], rows: Cell[][], widths: number[]) {
+function sheet(title: string, params: [string, Cell][], head: string[], rows: Cell[][], widths: number[], groups?: HeadGroup[]) {
   const cols = Math.max(head.length, 2)
   const w = Array.from({ length: cols }, (_, i) => widths[i] ?? 12)
   const lastCol = getExcelColName(cols - 1)
@@ -52,8 +60,29 @@ function sheet(title: string, params: [string, Cell][], head: string[], rows: Ce
   }
   if (params.length) all.push([])
 
+  const headCells: Cell[] = head.map((h) => ({ value: h, isHeader: true, headerStyleIdx: HEADER_WRAP_STYLE }))
+  if (groups?.length) {
+    const gr = all.length + 1
+    const row: Cell[] = []
+    let c = 0
+    for (const g of groups) {
+      const style = GROUP_STYLE[g.color ?? 'navy']
+      if (!g.label && g.span === 1) {
+        // 没分组的列（比如 VIP）：表头文字放上面，和下面一格合并
+        row.push({ value: head[c] ?? '', isHeader: true, headerStyleIdx: HEADER_WRAP_STYLE })
+        headCells[c] = { value: '', isHeader: true, headerStyleIdx: HEADER_WRAP_STYLE }
+        merges.push(`${getExcelColName(c)}${gr}:${getExcelColName(c)}${gr + 1}`)
+      } else {
+        for (let k = 0; k < g.span; k++) row.push({ value: k === 0 ? g.label : '', isHeader: true, headerStyleIdx: style })
+        if (g.span > 1) merges.push(`${getExcelColName(c)}${gr}:${getExcelColName(c + g.span - 1)}${gr}`)
+      }
+      c += g.span
+    }
+    all.push(row)
+    heights[gr] = 26
+  }
   const headRow = all.length + 1
-  all.push(head.map((h) => ({ value: h, isHeader: true, headerStyleIdx: HEADER_WRAP_STYLE })))
+  all.push(headCells)
   heights[headRow] = Math.max(30, Math.max(...head.map((h, i) => lineCount(h, w[i]))) * 16 + 10)
   all.push(...rows)
   return buildWorksheetXml(all, w, 1, merges, 22, 1, heights)
@@ -167,8 +196,6 @@ export function exportForecastExcel(cfg: ForecastConfig, siteId: string) {
     const w = wk.rules[i]
     const m = mo.rules[i]
     const ub = vu.stdResult?.breakdown?.[i]
-    const wb = wk.stdResult?.breakdown?.[i]
-    const mb = mo.stdResult?.breakdown?.[i]
     vipRows.push([
       `VIP${i}`,
       l?.need ?? null,
@@ -181,16 +208,12 @@ export function exportForecastExcel(cfg: ForecastConfig, siteId: string) {
       w?.fixed ?? null,
       w?.cap ?? null,
       P(salaryToNeedRatio(vu, wk, w, i)),
-      wb?.count ?? null,
-      wb?.payout ?? null,
       m?.threshold ?? null,
       m?.recharge ?? null,
       m?.pct ?? null,
       m?.fixed ?? null,
       m?.cap ?? null,
       P(salaryToNeedRatio(vu, mo, m, i)),
-      mb?.count ?? null,
-      mb?.payout ?? null,
       r2(lvSum[i]),
       P(vipMonth > 0 ? lvSum[i] / vipMonth : null),
       P(bonusMonth > 0 ? lvSum[i] / bonusMonth : null),
@@ -202,20 +225,7 @@ export function exportForecastExcel(cfg: ForecastConfig, siteId: string) {
     null,
     vu.stdResult?.breakdown?.reduce((s, x) => s + x.count, 0) ?? null,
     vu.stdResult ? r2(vu.stdResult.payout) : null,
-    null,
-    null,
-    null,
-    null,
-    null,
-    wk.stdResult?.users ?? null,
-    wk.stdResult ? r2(wk.stdResult.payout) : null,
-    null,
-    null,
-    null,
-    null,
-    null,
-    mo.stdResult?.users ?? null,
-    mo.stdResult ? r2(mo.stdResult.payout) : null,
+    ...Array(12).fill(null),
     r2(vipMonth),
     P(vipMonth > 0 ? 1 : null),
     P(bonusMonth > 0 ? vipMonth / bonusMonth : null),
@@ -226,39 +236,31 @@ export function exportForecastExcel(cfg: ForecastConfig, siteId: string) {
       'VIP升级 / 周俸禄 / 月俸禄',
       [
         ['VIP升级', `占活动彩金 ${vu.sharePct}%，${vu.needMode === 'cumulative' ? '累计打码' : '每级再打码'}，打码口径 ${vu.betField === 'validBet' ? '有效投注' : 'bet'}，测算 ${per(vu.stdResult)}`],
-        ['VIP周俸禄', `占活动彩金 ${wk.sharePct}%，${wk.payMode === 'fixed' ? '固定金额' : '打码 × 比例'}，打码口径 ${wk.betField === 'validBet' ? '有效投注' : 'bet'}，测算 ${per(wk.stdResult)}`],
-        ['VIP月俸禄', `占活动彩金 ${mo.sharePct}%，${mo.payMode === 'fixed' ? '固定金额' : '打码 × 比例'}，打码口径 ${mo.betField === 'validBet' ? '有效投注' : 'bet'}，测算 ${per(mo.stdResult)}`],
+        ['VIP周俸禄', `占活动彩金 ${wk.sharePct}%，${wk.payMode === 'fixed' ? '固定金额' : '打码 × 比例'}，打码口径 ${wk.betField === 'validBet' ? '有效投注' : 'bet'}`],
+        ['VIP月俸禄', `占活动彩金 ${mo.sharePct}%，${mo.payMode === 'fixed' ? '固定金额' : '打码 × 比例'}，打码口径 ${mo.betField === 'validBet' ? '有效投注' : 'bet'}`],
         ['占晋级打码', '周 / 月俸禄的固定金额（比例模式用封顶）÷ VIP升级规则里同一等级的晋级打码' + (vu.needMode === 'cumulative' ? '（累计打码按本级减上一级）' : '')],
         ['三项合计', '按各自测算周期天数折合成每月 30 天再相加；占活动彩金 = ÷（平均日总充值 × 活动彩金% × 30）'],
       ],
       [
         'VIP',
-        vu.needMode === 'cumulative' ? '升级·需累计打码' : '升级·需再打码',
-        '升级·晋级奖金',
-        '升级·人数（昨天）',
-        '升级·奖金（昨天）',
-        '周俸禄·打码 ≥',
-        '周俸禄·充值 ≥',
-        '周俸禄·比例',
-        '周俸禄·固定值',
-        '周俸禄·封顶',
-        wk.payMode === 'fixed' ? '周俸禄·固定值占晋级打码' : '周俸禄·封顶占晋级打码',
-        '周俸禄·达标（上周）',
-        '周俸禄·派发（上周）',
-        '月俸禄·打码 ≥',
-        '月俸禄·充值 ≥',
-        '月俸禄·比例',
-        '月俸禄·固定值',
-        '月俸禄·封顶',
-        mo.payMode === 'fixed' ? '月俸禄·固定值占晋级打码' : '月俸禄·封顶占晋级打码',
-        '月俸禄·达标（上月）',
-        '月俸禄·派发（上月）',
-        '三项合计·折合每月',
-        '三项合计·占VIP',
-        '三项合计·占活动彩金',
+        vu.needMode === 'cumulative' ? '需累计打码' : '需再打码',
+        '晋级奖金',
+        '升级人数（昨天）',
+        '奖金（昨天）',
+        ...[wk, mo].flatMap((a) => ['打码 ≥', '充值 ≥', '比例', '固定值', '封顶', a.payMode === 'fixed' ? '固定值占晋级打码' : '封顶占晋级打码']),
+        '折合每月',
+        '占VIP',
+        '占活动彩金',
       ],
       vipRows,
-      [8, 20, 16, 12, 16, 16, 12, 10, 12, 12, 16, 12, 16, 16, 16, 12, 10, 12, 12, 16, 12, 16, 18, 14, 18]
+      [8, 18, 14, 12, 14, 14, 12, 8, 10, 12, 14, 14, 12, 8, 10, 12, 14, 16, 10, 12],
+      [
+        { label: '', span: 1 },
+        { label: `⬆️ VIP升级（${vu.needMode === 'cumulative' ? '累计打码' : '每级再打码'}）`, span: 4 },
+        { label: '📅 周俸禄（每周一 ~ 周日）', span: 6, color: 'green' },
+        { label: '🗓️ 月俸禄（每自然月）', span: 6, color: 'orange' },
+        { label: '三项合计 · 折合每月（30 天）', span: 3, color: 'purple' },
+      ]
     ),
   })
 
@@ -323,12 +325,13 @@ export function exportForecastExcel(cfg: ForecastConfig, siteId: string) {
     ),
   })
 
-  // ===== 每日累计投注 / 亏损 =====
-  for (const id of ['dailyBet', 'dailyLoss', 'dailyRecharge'] as const) {
+  // ===== 每日累计投注 / 每周累计投注 / 每日累计亏损 / 每日累计充值 =====
+  for (const id of DAILY_TASK_IDS) {
     const db = cfg.activities[id]
     const isLoss = id === 'dailyLoss'
     const isRecharge = id === 'dailyRecharge'
-    const name = isLoss ? '每日累计亏损' : isRecharge ? '每日累计充值' : '每日累计投注'
+    const isWeekly = id === 'weeklyBet'
+    const name = isLoss ? '每日累计亏损' : isRecharge ? '每日累计充值' : isWeekly ? '每周累计投注' : '每日累计投注'
     const m = isLoss ? '亏损' : isRecharge ? '充值' : '打码'
     sheets.push({
       name,
@@ -339,11 +342,11 @@ export function exportForecastExcel(cfg: ForecastConfig, siteId: string) {
           isRecharge
             ? ['充值口径', '当天成功充值合计']
             : [isLoss ? '亏损口径' : '打码口径', isLoss ? '当天输赢取负（会员输的钱）' : db.betField === 'validBet' ? '有效投注' : '打码量 (bet)'],
-          ['领取方式', `当天${m}够哪一档发哪一档，只发最高一档，第二天发`],
+          ['领取方式', isWeekly ? `当周（周一 ~ 周日）${m}加起来够哪一档发哪一档，只发最高一档，周结束后发` : `当天${m}够哪一档发哪一档，只发最高一档，第二天发`],
           ['彩金流水倍数', `${db.turnover} 倍`],
           ['测算', `${per(db.stdResult)}，${db.stdResult?.users ?? 0} 人领取`],
         ],
-        ['档', `累计${m} ≥`, '奖励', '比例', '领取次数（昨天）', '派发（昨天）'],
+        ['档', `累计${m} ≥`, '奖励', '比例', isWeekly ? '领取次数（上周）' : '领取次数（昨天）', isWeekly ? '派发（上周）' : '派发（昨天）'],
         [
           ...db.tiers.map((t, i): Cell[] => [
             `第 ${i + 1} 档`,
