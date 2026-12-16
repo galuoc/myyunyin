@@ -20,6 +20,7 @@ import type {
   Tab7ScriptState,
   Tab5AiChatMessage,
   Tab5AiEffort,
+  Tab5ShareLogEntry,
   Tab5ShareServerState,
   Tab6Error,
   AppUpdateState,
@@ -481,6 +482,12 @@ export interface BrowserAPI {
     shareGetState: () => Promise<Tab5ShareServerState | null>
     /** password 传空字符串表示重新随机生成 */
     shareSaveConfig: (patch: { enabled?: boolean; port?: number; password?: string }) => Promise<Tab5ShareServerState | null>
+    /** 别的电脑通过数据共享发来的请求（查询、AI 提问），新的在前 */
+    shareGetLog: () => Promise<Tab5ShareLogEntry[]>
+    shareClearLog: () => Promise<void>
+    /** 停止对方电脑发来、还在跑的 AI 提问 */
+    shareAiStop: (id: string) => Promise<void>
+    onShareLog: (callback: (e: { entry?: Tab5ShareLogEntry; cleared?: boolean }) => void) => () => void
     onShareState: (callback: (state: Tab5ShareServerState) => void) => () => void
   }
 

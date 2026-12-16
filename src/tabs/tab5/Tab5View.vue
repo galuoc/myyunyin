@@ -22,6 +22,7 @@ import Tab5AiAnalystPanel from './components/Tab5AiAnalystPanel.vue'
 import Tab5TelegramBotPanel from './components/Tab5TelegramBotPanel.vue'
 import Tab5LocalAiPanel from './components/Tab5LocalAiPanel.vue'
 import Tab5ShareServerDialog from './components/Tab5ShareServerDialog.vue'
+import Tab5ShareLogDialog from './components/Tab5ShareLogDialog.vue'
 
 const MENU_ITEMS: { id: Tab5AnalyticsMenu; icon: string; label: string; desc: string }[] = [
   { id: 'overview', icon: '📊', label: '数据总览 & 同步', desc: '核心 KPI、4表进度与同步日志' },
@@ -355,6 +356,18 @@ let prevSiteId = ''
 
 const isSwitchingSite = ref(false)
 const showShareDialog = ref(false)
+// 别的电脑的访问记录：按钮上显示进行中的请求数（主要是对方在问 AI）
+const showShareLog = ref(false)
+const shareRunningIds = ref(new Set<string>())
+let offShareLog: (() => void) | null = null
+function trackShareLog(e: { entry?: { id: string; status: string }; cleared?: boolean }) {
+  const next = new Set(e.cleared ? [] : shareRunningIds.value)
+  if (e.entry) {
+    if (e.entry.status === 'running') next.add(e.entry.id)
+    else next.delete(e.entry.id)
+  }
+  shareRunningIds.value = next
+}
 const isSyncFloatExpanded = ref(false)
 const activeSiteId = computed<'201' | '106'>(() =>
   warehouseState.value.siteId === '106' ? '106' : '201'
@@ -404,8 +417,15 @@ onMounted(async () => {
   }
 })
 
+onMounted(async () => {
+  if (!window.browserAPI?.tab5?.onShareLog) return
+  offShareLog = window.browserAPI.tab5.onShareLog(trackShareLog)
+  for (const e of (await window.browserAPI.tab5.shareGetLog()) || []) if (e.status === 'running') trackShareLog({ entry: e })
+})
+
 onUnmounted(() => {
   if (offState) offState()
+  offShareLog?.()
 })
 </script>
 
@@ -502,10 +522,14 @@ onUnmounted(() => {
         <button class="btn-mini share-entry-btn" title="让别的电脑用窗口 6 只读查看本机数据" @click="showShareDialog = true">
           🌐 数据共享
         </button>
+        <button class="btn-mini share-entry-btn" title="别的电脑通过数据共享查了什么、问了 AI 什么" @click="showShareLog = true">
+          👀 访问记录<template v-if="shareRunningIds.size">（⏳ {{ shareRunningIds.size }}）</template>
+        </button>
       </div>
     </aside>
 
     <Tab5ShareServerDialog v-if="showShareDialog" @close="showShareDialog = false" />
+    <Tab5ShareLogDialog v-if="showShareLog" @close="showShareLog = false" />
 
     <!-- 右侧内容区 -->
     <section class="tab5-main">

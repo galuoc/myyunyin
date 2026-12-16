@@ -274,6 +274,14 @@ contextBridge.exposeInMainWorld('browserAPI', {
     },
     shareGetState: () => ipcRenderer.invoke('tab5:share-get-state'),
     shareSaveConfig: (patch: any) => ipcRenderer.invoke('tab5:share-save-config', patch),
+    shareGetLog: () => ipcRenderer.invoke('tab5:share-get-log'),
+    shareClearLog: () => ipcRenderer.invoke('tab5:share-clear-log'),
+    shareAiStop: (id: string) => ipcRenderer.invoke('tab5:share-ai-stop', id),
+    onShareLog: (callback: (e: any) => void) => {
+      const listener = (_: any, e: any) => callback(e)
+      ipcRenderer.on('tab5:share-log', listener)
+      return () => ipcRenderer.off('tab5:share-log', listener)
+    },
     onShareState: (callback: (state: any) => void) => {
       const listener = (_: any, state: any) => callback(state)
       ipcRenderer.on('tab5:share-state', listener)

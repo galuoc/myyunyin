@@ -872,6 +872,31 @@ export interface Tab5ShareServerState {
   lastAccessText: string
 }
 
+/** 别的电脑的一次请求（窗口 5「访问记录」）；AI 提问带问题、回答、查过的 SQL、提的改动 */
+export interface Tab5ShareLogEntry {
+  id: string
+  ts: number
+  ip: string
+  siteId: string
+  url: string
+  kind: 'query' | 'ai' | 'other' | 'denied'
+  /** 查询的页面（menu）、AI 的活动（scope） */
+  target: string
+  detail: string
+  status: 'running' | 'ok' | 'error'
+  error: string
+  elapsedMs: number
+  ai?: {
+    question: string
+    rounds: number
+    reply: string
+    model: string
+    usage: Tab5AiUsage | null
+    steps: Tab5AiSqlStep[]
+    proposals: { path: string; value: string; reason: string }[]
+  }
+}
+
 export interface Tab6DbSyncProgress {
   siteId: Tab1SiteId
   phase: 'preparing' | 'downloading' | 'verifying' | 'replacing' | 'done' | 'error' | 'canceled'

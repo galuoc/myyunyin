@@ -8,7 +8,7 @@ import { pipeline } from 'node:stream/promises'
 import zlib from 'node:zlib'
 import { app } from 'electron'
 import { readConfig, writeConfig } from '../../core/configStore'
-import { decryptKey, encryptKey, type Tab5AiAnalyst } from './aiAnalyst'
+import { decryptKey, encryptKey, type Tab5AiAnalyst, type Tab5AiProposal, type Tab5AiSqlStep, type Tab5AiUsage } from './aiAnalyst'
 import type { Tab5Controller } from './controller'
 import { ALLOWED_SITE_IDS, isSiteAllowed, type Tab1SiteId } from '../tab1/config'
 
@@ -26,6 +26,38 @@ export const TAB5_SHARE_MENUS = ['overview', 'daily', 'sameTime', 'orders', 'com
 export type Tab5ShareMenu = (typeof TAB5_SHARE_MENUS)[number]
 
 const MAX_BODY_BYTES = 256 * 1024
+// 活动预测 AI 的请求带着规则说明、配置和整段对话，放宽一些
+const AI_MAX_BODY_BYTES = 8 * 1024 * 1024
+// 访问记录：最多留 300 条，存到 userData，重启还在；窗口 6 轮询的接口不记
+const ACCESS_LOG_MAX = 300
+const ACCESS_LOG_SKIP = new Set(['/api/info', '/api/db-snapshot/status'])
+const AI_REPLY_MAX_CHARS = 30_000
+
+/** 别的电脑的一次请求（窗口 5「访问记录」里看）；AI 提问带上问题、回答、查过的 SQL、提的改动 */
+export interface Tab5ShareLogEntry {
+  id: string
+  ts: number
+  ip: string
+  siteId: string
+  url: string
+  kind: 'query' | 'ai' | 'other' | 'denied'
+  /** 查询的页面（menu）、AI 的活动（scope） */
+  target: string
+  /** 查询的日期段 + 筛选项摘要 */
+  detail: string
+  status: 'running' | 'ok' | 'error'
+  error: string
+  elapsedMs: number
+  ai?: {
+    question: string
+    rounds: number
+    reply: string
+    model: string
+    usage: Tab5AiUsage | null
+    steps: Tab5AiSqlStep[]
+    proposals: Tab5AiProposal[]
+  }
+}
 // 整库快照：生成后 30 分钟内没下载就删除
 const SNAPSHOT_TTL_MS = 30 * 60_000
 
@@ -105,17 +137,136 @@ function nowText(): string {
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
 }
 
+const lastUserMessage = (messages: unknown): string => {
+  const list = Array.isArray(messages) ? messages : []
+  for (let i = list.length - 1; i >= 0; i--) if (list[i]?.role === 'user') return String(list[i].content || '')
+  return ''
+}
+
+/** 一次请求在访问记录里怎么显示：查询哪个页面、哪段日期，AI 问的哪个活动、问了什么 */
+function describeRequest(url: string, body: any): Pick<Tab5ShareLogEntry, 'kind' | 'target' | 'detail' | 'ai'> {
+  switch (url) {
+    case '/api/query': {
+      const input = body?.input || {}
+      const filters = input.filters && typeof input.filters === 'object' ? Object.keys(input.filters).filter((k) => input.filters[k]) : []
+      const range = input.startDate ? `${input.startDate} ~ ${input.endDate || ''}` : ''
+      return { kind: 'query', target: String(input.menu || ''), detail: [range, input.keyword ? `搜索 ${input.keyword}` : '', filters.length ? `筛选 ${filters.join('、')}` : ''].filter(Boolean).join(' · ') }
+    }
+    case '/api/ai-forecast-chat': {
+      const input = body?.input || {}
+      const messages = Array.isArray(input.messages) ? input.messages : []
+      return {
+        kind: 'ai',
+        target: String(input.scope || ''),
+        detail: '',
+        ai: {
+          question: lastUserMessage(messages),
+          rounds: messages.filter((m: any) => m?.role === 'user').length,
+          reply: '',
+          model: '',
+          usage: null,
+          steps: [],
+          proposals: [],
+        },
+      }
+    }
+    case '/api/ai-config':
+      return { kind: 'other', target: '', detail: '读取 AI 设置（模型 / 推理强度）' }
+    case '/api/ai-forecast-stop':
+      return { kind: 'other', target: String(body?.scope || ''), detail: '停止 AI 提问' }
+    case '/api/mark-test-user':
+      return { kind: 'other', target: '', detail: `标记测试会员：${String(body?.keyword || '')}` }
+    case '/api/tab3-reports':
+      return { kind: 'other', target: '', detail: '读取运营报表历史' }
+    case '/api/db-snapshot/start':
+      return { kind: 'other', target: '', detail: '整库同步：生成快照' }
+    case '/api/db-snapshot/download':
+      return { kind: 'other', target: '', detail: '整库同步：下载快照' }
+    default:
+      return { kind: 'other', target: '', detail: url }
+  }
+}
+
 export class Tab5ShareServer {
   private server: http.Server | null = null
   private error = ''
   private lastAccessText = ''
   private snapshots = new Map<string, SnapshotJob>()
+  /** 访问记录，新的在前 */
+  private accessLog: Tab5ShareLogEntry[] = []
+  private logSaveTimer: NodeJS.Timeout | null = null
 
   constructor(
     private readonly deps: Tab5ShareDeps,
-    private readonly notify: (state: Tab5ShareServerState) => void
+    private readonly notify: (state: Tab5ShareServerState) => void,
+    /** 访问记录有新增 / 变化时推给界面（cleared = 清空了） */
+    private readonly notifyLog: (e: { entry?: Tab5ShareLogEntry; cleared?: boolean }) => void = () => {}
   ) {
+    this.loadLog()
     if (this.readStored().enabled) this.start()
+  }
+
+  // ---------- 访问记录 ----------
+
+  private logPath() {
+    return path.join(app.getPath('userData'), 'tab5-share-access-log.json')
+  }
+
+  private loadLog() {
+    try {
+      const list = JSON.parse(fs.readFileSync(this.logPath(), 'utf8'))
+      // 上次关程序时还没跑完的，标成中断
+      if (Array.isArray(list)) {
+        this.accessLog = list.slice(0, ACCESS_LOG_MAX).map((e: Tab5ShareLogEntry) =>
+          e.status === 'running' ? { ...e, status: 'error', error: '程序关闭，已中断' } : e
+        )
+      }
+    } catch {
+      // 没有记录文件
+    }
+  }
+
+  private saveLogSoon() {
+    if (this.logSaveTimer) return
+    this.logSaveTimer = setTimeout(() => {
+      this.logSaveTimer = null
+      try {
+        fs.writeFileSync(this.logPath(), JSON.stringify(this.accessLog))
+      } catch (err) {
+        console.error('[ShareServer] 保存访问记录失败:', err)
+      }
+    }, 2000)
+  }
+
+  private touchLog(entry: Tab5ShareLogEntry) {
+    this.notifyLog({ entry })
+    this.saveLogSoon()
+  }
+
+  private addLog(entry: Omit<Tab5ShareLogEntry, 'id' | 'ts' | 'status' | 'error' | 'elapsedMs'>): Tab5ShareLogEntry {
+    const e: Tab5ShareLogEntry = { id: crypto.randomUUID(), ts: Date.now(), status: 'running', error: '', elapsedMs: 0, ...entry }
+    this.accessLog.unshift(e)
+    if (this.accessLog.length > ACCESS_LOG_MAX) this.accessLog.length = ACCESS_LOG_MAX
+    this.touchLog(e)
+    return e
+  }
+
+  public getAccessLog(): Tab5ShareLogEntry[] {
+    return this.accessLog
+  }
+
+  public clearAccessLog() {
+    this.accessLog = []
+    this.notifyLog({ cleared: true })
+    this.saveLogSoon()
+  }
+
+  /** 在本机停止对方电脑发来的、还在跑的 AI 提问 */
+  public stopRemoteAi(id: string) {
+    const e = this.accessLog.find((x) => x.id === id)
+    if (e?.kind === 'ai' && e.status === 'running') {
+      this.deps.getAiAnalyst(e.siteId === '106' ? '106' : '201').stopForecast(e.target, 'remote-forecast')
+    }
   }
 
   // ---------- 配置 ----------
@@ -285,17 +436,19 @@ export class Tab5ShareServer {
   }
 
   private send(res: http.ServerResponse, status: number, body: unknown) {
+    // 访问记录里的出错原因
+    if (status >= 400 || (body as any)?.ok === false) (res as any).__logError = String((body as any)?.error || `HTTP ${status}`)
     res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' })
     res.end(JSON.stringify(body))
   }
 
-  private readBody(req: http.IncomingMessage): Promise<any> {
+  private readBody(req: http.IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<any> {
     return new Promise((resolve, reject) => {
       let size = 0
       const chunks: Buffer[] = []
       req.on('data', (c: Buffer) => {
         size += c.length
-        if (size > MAX_BODY_BYTES) {
+        if (size > maxBytes) {
           reject(new Error('请求体过大'))
           req.destroy()
           return
@@ -314,19 +467,33 @@ export class Tab5ShareServer {
   }
 
   private async handle(req: http.IncomingMessage, res: http.ServerResponse) {
+    const ip = String(req.socket.remoteAddress || '').replace(/^::ffff:/, '')
+    const url = String(req.url || '')
+    let log: Tab5ShareLogEntry | null = null
+    // 不管从哪里返回，响应发完就把这条记录收尾（耗时、成功 / 出错）
+    res.on('finish', () => {
+      if (!log || log.status !== 'running') return
+      log.elapsedMs = Date.now() - log.ts
+      const err = (res as any).__logError as string | undefined
+      log.status = res.statusCode < 400 && !err ? 'ok' : 'error'
+      log.error = log.status === 'error' ? err || `HTTP ${res.statusCode}` : ''
+      this.touchLog(log)
+    })
     try {
       if (req.method !== 'POST') return this.send(res, 405, { ok: false, error: '只支持 POST' })
       const auth = String(req.headers.authorization || '')
       const token = auth.startsWith('Bearer ') ? auth.slice(7) : ''
       const password = this.getPassword()
       if (!password || !token || !safeEqual(token, password)) {
+        log = this.addLog({ ip, siteId: '', url, kind: 'denied', target: '', detail: '访问密码错误' })
         return this.send(res, 401, { ok: false, error: '访问密码错误' })
       }
       const controllers = this.deps.getControllers()
       if (!controllers) return this.send(res, 503, { ok: false, error: '对方电脑的数据仓库未启用' })
 
-      const body = await this.readBody(req)
+      const body = await this.readBody(req, url === '/api/ai-forecast-chat' ? AI_MAX_BODY_BYTES : MAX_BODY_BYTES)
       const siteId: Tab1SiteId = body?.siteId === '106' ? '106' : '201'
+      if (!ACCESS_LOG_SKIP.has(url)) log = this.addLog({ ip, siteId, url, ...describeRequest(url, body) })
       // 这个包不能看的站点也不对外提供
       if (req.url !== '/api/info' && !isSiteAllowed(siteId)) {
         return this.send(res, 403, { ok: false, error: `对方电脑的程序不提供 ${siteId} 站点的数据` })
@@ -362,9 +529,23 @@ export class Tab5ShareServer {
           return this.send(res, 200, { ok: true, config: pub })
         }
         case '/api/ai-forecast-chat': {
+          const entry = log
           const result = await this.deps
             .getAiAnalyst(siteId)
-            .forecastChat(body?.input || {}, controllers[siteId].getAiContext(), () => {}, 'remote-forecast')
+            .forecastChat(body?.input || {}, controllers[siteId].getAiContext(), (step) => {
+              // 本机「访问记录」里实时看到对方的 AI 查了什么
+              if (entry?.ai) {
+                entry.ai.steps.push(step)
+                this.touchLog(entry)
+              }
+            }, 'remote-forecast')
+          if (entry?.ai) {
+            entry.ai.reply = result.reply.length > AI_REPLY_MAX_CHARS ? `${result.reply.slice(0, AI_REPLY_MAX_CHARS)}…` : result.reply
+            entry.ai.model = result.model
+            entry.ai.usage = result.usage
+            entry.ai.steps = result.steps
+            entry.ai.proposals = result.proposals
+          }
           // 导出文件在这台电脑上，对方打不开，不回传路径
           return this.send(res, 200, { ...result, files: [] })
         }

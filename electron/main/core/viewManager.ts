@@ -260,7 +260,8 @@ export class ViewManager {
           getTab3Reports: (siteId) => this.tab3Controller.getReportHistories(siteId),
           getAiAnalyst: (siteId) => this.tab5AiAnalysts[siteId],
         },
-        (state) => notifyRenderer('tab5:share-state', state)
+        (state) => notifyRenderer('tab5:share-state', state),
+        (e) => notifyRenderer('tab5:share-log', e)
       )
     }
 
@@ -1663,6 +1664,10 @@ export class ViewManager {
     })
     ipcMain.handle('tab5:share-get-state', () => this.tab5ShareServer?.getState() ?? null)
     ipcMain.handle('tab5:share-save-config', (_, patch: any) => this.tab5ShareServer?.saveConfig(patch || {}) ?? null)
+    // 别的电脑的访问记录（查询、AI 提问）
+    ipcMain.handle('tab5:share-get-log', () => this.tab5ShareServer?.getAccessLog() ?? [])
+    ipcMain.handle('tab5:share-clear-log', () => this.tab5ShareServer?.clearAccessLog())
+    ipcMain.handle('tab5:share-ai-stop', (_, id: string) => this.tab5ShareServer?.stopRemoteAi(String(id || '')))
 
     // 窗口 6 (远程数据)：连别的电脑 Tab5 的数据共享服务，只读
     // 活动预测 AI：连远程时用对方电脑的 AI（对方的 Key / 模型 / 推理强度和库），断开远程时用本机窗口 5 的 AI 设置和本机库
