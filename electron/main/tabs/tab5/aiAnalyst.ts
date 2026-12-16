@@ -4,6 +4,7 @@ import path from 'node:path'
 import { app, safeStorage, shell } from 'electron'
 import { readConfig, writeConfig, type Tab5StoredAiConfig } from '../../core/configStore'
 import type { Tab1SiteId } from '../tab1/config'
+import { sanitizeChatMessages } from './aiAttachments'
 import { runClaudeAnalysis, testClaudeConnection } from './aiProviders/claudeProvider'
 import { localLlama, type LocalChatMessage } from './aiProviders/localProvider'
 
@@ -822,8 +823,15 @@ export class Tab5AiAnalyst {
 - propose_changes 的 path 必须是下面配置 JSON 里已有的路径，数值类型保持一致；不能改 lastResult / stdResult。
 
 ${input.forecastContext}`
+    // 页面 / 别的电脑传来的对话，附件格式不对的丢掉
+    let messages: Tab5AiChatMessage[]
+    try {
+      messages = sanitizeChatMessages(input.messages)
+    } catch (err: any) {
+      return Promise.resolve({ ok: false, reply: '', steps: [], files: [], usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }, model: '', proposals: [], error: err?.message || String(err) })
+    }
     return this.chat(
-      { messages: input.messages, startDate: input.startDate, endDate: input.endDate },
+      { messages, startDate: input.startDate, endDate: input.endDate },
       ctx,
       onStep,
       forecastSessionId(sessionPrefix, input.scope),

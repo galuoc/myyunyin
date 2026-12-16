@@ -33,6 +33,7 @@ import { Tab5Controller } from '../tabs/tab5/controller'
 import { Tab5AiAnalyst } from '../tabs/tab5/aiAnalyst'
 import { Tab5TelegramBot } from '../tabs/tab5/telegramBot'
 import { Tab5ShareServer } from '../tabs/tab5/shareServer'
+import { attachmentFromBuffer } from '../tabs/tab5/aiAttachments'
 import { localLlama } from '../tabs/tab5/aiProviders/localProvider'
 import { AppLock } from './appLock'
 import { Tab6Controller } from '../tabs/tab6/controller'
@@ -1679,6 +1680,20 @@ export class ViewManager {
     ipcMain.handle('tab6:ai-stop', (_, scope: string) =>
       tab6AiRemote() ? this.tab6Controller.aiForecastStop(String(scope || '')) : tab6AiAnalyst().stopForecast(String(scope || ''))
     )
+    // 页面选的 / 粘贴的 / 拖进来的文件（base64）转成 AI 附件：图片、PDF、Excel 转 CSV、文本
+    ipcMain.handle('tab6:ai-prepare-files', (_, list: any) => {
+      const attachments: any[] = []
+      const errors: string[] = []
+      for (const f of Array.isArray(list) ? list.slice(0, 10) : []) {
+        const name = String(f?.name || '附件')
+        try {
+          attachments.push(attachmentFromBuffer(name, String(f?.mime || ''), Buffer.from(String(f?.data || ''), 'base64')))
+        } catch (err: any) {
+          errors.push(`${name}：${err?.message || err}`)
+        }
+      }
+      return { attachments, errors }
+    })
     ipcMain.handle('tab6:ai-chat', (_, raw: any) => {
       const input = {
         messages: Array.isArray(raw?.messages) ? raw.messages : [],

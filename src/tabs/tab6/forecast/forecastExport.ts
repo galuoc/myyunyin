@@ -1,5 +1,5 @@
 import { buildWorksheetXml, triggerMultiSheetXlsxDownload, type ExcelCellItem } from '../../tab3/utils/excelExport'
-import { ACTIVITY_DEFS, AGENT_GAMES, REBATE_GAMES, SHARE_WHEEL_COND_LABELS, WEEKDAY_LABELS, newbieStageLabel, rechargeBonusAvgPct, rechargeBonusDaily, PATRON_TIER_LABELS, PERIOD_DAYS, activityDailyBudgetFor, dailyBonusBudget, type ForecastConfig } from './forecastStore'
+import { ACTIVITY_DEFS, AGENT_GAMES, REBATE_GAMES, SHARE_WHEEL_COND_LABELS, WEEKDAY_LABELS, newbieStageLabel, rechargeBonusAvgPct, rechargeBonusDaily, PATRON_TIER_LABELS, PERIOD_DAYS, activityDailyBudgetFor, dailyBonusBudget, salaryToNeedRatio, type ForecastConfig } from './forecastStore'
 
 /**
  * 活动预测导出成一个 Excel：第一页「预测汇总」（总预算 + 各活动预算和测算），第二页「VIP」（升级 / 周俸禄 / 月俸禄按等级并排），
@@ -144,6 +144,7 @@ export function exportForecastExcel(cfg: ForecastConfig, siteId: string) {
       w?.pct ?? null,
       w?.fixed ?? null,
       w?.cap ?? null,
+      P(salaryToNeedRatio(vu, wk, w, i)),
       wb?.count ?? null,
       wb?.payout ?? null,
       m?.threshold ?? null,
@@ -151,6 +152,7 @@ export function exportForecastExcel(cfg: ForecastConfig, siteId: string) {
       m?.pct ?? null,
       m?.fixed ?? null,
       m?.cap ?? null,
+      P(salaryToNeedRatio(vu, mo, m, i)),
       mb?.count ?? null,
       mb?.payout ?? null,
       r2(lvSum[i]),
@@ -168,8 +170,10 @@ export function exportForecastExcel(cfg: ForecastConfig, siteId: string) {
     null,
     null,
     null,
+    null,
     wk.stdResult?.users ?? null,
     wk.stdResult ? r2(wk.stdResult.payout) : null,
+    null,
     null,
     null,
     null,
@@ -188,6 +192,7 @@ export function exportForecastExcel(cfg: ForecastConfig, siteId: string) {
         ['VIP升级', `占活动彩金 ${vu.sharePct}%，${vu.needMode === 'cumulative' ? '累计打码' : '每级再打码'}，打码口径 ${vu.betField === 'validBet' ? '有效投注' : 'bet'}，测算 ${per(vu.stdResult)}`],
         ['VIP周俸禄', `占活动彩金 ${wk.sharePct}%，${wk.payMode === 'fixed' ? '固定金额' : '打码 × 比例'}，打码口径 ${wk.betField === 'validBet' ? '有效投注' : 'bet'}，测算 ${per(wk.stdResult)}`],
         ['VIP月俸禄', `占活动彩金 ${mo.sharePct}%，${mo.payMode === 'fixed' ? '固定金额' : '打码 × 比例'}，打码口径 ${mo.betField === 'validBet' ? '有效投注' : 'bet'}，测算 ${per(mo.stdResult)}`],
+        ['占晋级打码', '周 / 月俸禄的固定金额（比例模式用封顶）÷ VIP升级规则里同一等级的晋级打码' + (vu.needMode === 'cumulative' ? '（累计打码按本级减上一级）' : '')],
         ['三项合计', '按各自测算周期天数折合成每月 30 天再相加；占活动彩金 = ÷（平均日总充值 × 活动彩金% × 30）'],
       ],
       [
@@ -201,6 +206,7 @@ export function exportForecastExcel(cfg: ForecastConfig, siteId: string) {
         '周俸禄·比例',
         '周俸禄·固定值',
         '周俸禄·封顶',
+        wk.payMode === 'fixed' ? '周俸禄·固定值占晋级打码' : '周俸禄·封顶占晋级打码',
         '周俸禄·达标（上周）',
         '周俸禄·派发（上周）',
         '月俸禄·打码 ≥',
@@ -208,6 +214,7 @@ export function exportForecastExcel(cfg: ForecastConfig, siteId: string) {
         '月俸禄·比例',
         '月俸禄·固定值',
         '月俸禄·封顶',
+        mo.payMode === 'fixed' ? '月俸禄·固定值占晋级打码' : '月俸禄·封顶占晋级打码',
         '月俸禄·达标（上月）',
         '月俸禄·派发（上月）',
         '三项合计·折合每月',
@@ -215,7 +222,7 @@ export function exportForecastExcel(cfg: ForecastConfig, siteId: string) {
         '三项合计·占活动彩金',
       ],
       vipRows,
-      [8, 20, 16, 12, 16, 16, 10, 10, 16, 12, 16, 18, 10, 10, 18, 12, 16, 18, 14, 18]
+      [8, 20, 16, 12, 16, 16, 12, 10, 12, 12, 16, 12, 16, 16, 16, 12, 10, 12, 12, 16, 12, 16, 18, 14, 18]
     ),
   })
 

@@ -26,8 +26,8 @@ export const TAB5_SHARE_MENUS = ['overview', 'daily', 'sameTime', 'orders', 'com
 export type Tab5ShareMenu = (typeof TAB5_SHARE_MENUS)[number]
 
 const MAX_BODY_BYTES = 256 * 1024
-// 活动预测 AI 的请求带着规则说明、配置和整段对话，放宽一些
-const AI_MAX_BODY_BYTES = 8 * 1024 * 1024
+// AI 提问带整段对话和配置，还可能带图片 / 文件附件（合计 20MB，base64 后约 27MB）
+const AI_MAX_BODY_BYTES = 32 * 1024 * 1024
 // 访问记录：最多留 300 条，存到 userData，重启还在；窗口 6 轮询的接口不记
 const ACCESS_LOG_MAX = 300
 const ACCESS_LOG_SKIP = new Set(['/api/info', '/api/db-snapshot/status'])
@@ -158,7 +158,11 @@ function describeRequest(url: string, body: any): Pick<Tab5ShareLogEntry, 'kind'
       return {
         kind: 'ai',
         target: String(input.scope || ''),
-        detail: '',
+        detail: (() => {
+          const last = [...messages].reverse().find((m: any) => m?.role === 'user')
+          const names = Array.isArray(last?.attachments) ? last.attachments.map((a: any) => String(a?.name || '附件')) : []
+          return names.length ? `附件：${names.join('、')}` : ''
+        })(),
         ai: {
           question: lastUserMessage(messages),
           rounds: messages.filter((m: any) => m?.role === 'user').length,

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { formatNumberWithCommas } from '../../tab3/utils/formatters'
-import { activityDailyBudgetFor, dailyBonusBudget, useForecastConfig, type ForecastResult } from './forecastStore'
+import { activityDailyBudgetFor, dailyBonusBudget, salaryToNeedRatio, useForecastConfig, type ForecastResult } from './forecastStore'
 
 /**
  * VIP 总览（只看）：VIP升级 / 周俸禄 / 月俸禄的规则按等级并排，加上固定周期的测算
@@ -80,8 +80,8 @@ const periodText = (r: ForecastResult | null) => (!r ? '计算中…' : r.startD
             <tr>
               <th rowspan="2">VIP</th>
               <th colspan="4" class="text-center">VIP升级（{{ up.needMode === 'cumulative' ? '累计打码' : '每级再打码' }}）· 昨天</th>
-              <th colspan="5" class="text-center">周俸禄 · 上周</th>
-              <th colspan="5" class="text-center">月俸禄 · 上月</th>
+              <th colspan="6" class="text-center">周俸禄 · 上周</th>
+              <th colspan="6" class="text-center">月俸禄 · 上月</th>
               <th colspan="4" class="text-center fc-sum-col">三项合计 · 折合每月（30 天）</th>
             </tr>
             <tr>
@@ -93,6 +93,7 @@ const periodText = (r: ForecastResult | null) => (!r ? '计算中…' : r.startD
                 <th class="text-right">打码 ≥</th>
                 <th class="text-right">充值 ≥</th>
                 <th class="text-right">{{ a.payMode === 'fixed' ? '固定金额' : '比例 / 封顶' }}</th>
+                <th class="text-right" :title="`${a.payMode === 'fixed' ? '固定金额' : '封顶'} ÷ 这一级的晋级打码（VIP升级规则里同一等级${up.needMode === 'cumulative' ? '，累计打码按本级减上一级' : ''}）`">占晋级打码</th>
                 <th class="text-right">达标</th>
                 <th class="text-right">派发</th>
               </template>
@@ -120,8 +121,9 @@ const periodText = (r: ForecastResult | null) => (!r ? '计算中…' : r.startD
                     <template v-if="a.payMode === 'fixed'">{{ a.rules[lv - 1].fixed ? num(a.rules[lv - 1].fixed) : '-' }}</template>
                     <template v-else>{{ a.rules[lv - 1].pct }} / {{ a.rules[lv - 1].cap ? num(a.rules[lv - 1].cap) : '-' }}</template>
                   </td>
+                  <td class="text-right mono">{{ pctText(salaryToNeedRatio(up, a, a.rules[lv - 1], lv - 1)) }}</td>
                 </template>
-                <template v-else><td></td><td></td><td></td></template>
+                <template v-else><td></td><td></td><td></td><td></td></template>
                 <td class="text-right mono">{{ bd(a.stdResult, lv - 1)?.count || '-' }}</td>
                 <td class="text-right mono font-bold">{{ bd(a.stdResult, lv - 1)?.payout ? money(bd(a.stdResult, lv - 1)!.payout) : '-' }}</td>
               </template>
@@ -141,10 +143,10 @@ const periodText = (r: ForecastResult | null) => (!r ? '计算中…' : r.startD
               <td colspan="2"></td>
               <td class="text-right mono">{{ up.stdResult ? num(up.stdResult.breakdown?.reduce((s, x) => s + x.count, 0) ?? 0) : '-' }}</td>
               <td class="text-right mono">{{ up.stdResult ? money(up.stdResult.payout) : '-' }}</td>
-              <td colspan="3"></td>
+              <td colspan="4"></td>
               <td class="text-right mono">{{ wk.stdResult ? num(wk.stdResult.users) : '-' }}</td>
               <td class="text-right mono">{{ wk.stdResult ? money(wk.stdResult.payout) : '-' }}</td>
-              <td colspan="3"></td>
+              <td colspan="4"></td>
               <td class="text-right mono">{{ mo.stdResult ? num(mo.stdResult.users) : '-' }}</td>
               <td class="text-right mono">{{ mo.stdResult ? money(mo.stdResult.payout) : '-' }}</td>
               <td class="text-right mono fc-sum-col">{{ money(vipMonthTotal) }}</td>
@@ -163,7 +165,8 @@ const periodText = (r: ForecastResult | null) => (!r ? '计算中…' : r.startD
       </div>
       <div class="fc-note">测算按固定周期：VIP升级算昨天一天、周俸禄算上周、月俸禄算上月，用的是各页面现在的规则；还没拉会员投注的日期算出来会偏少。
         「三项合计」把三项都按各自测算周期的天数折合成每月 30 天再相加（升级 = 昨天 × 30，周俸禄 = 上周 ÷ 7 × 30，月俸禄 = 上月 ÷ 当月天数 × 30）；
-        占活动彩金 = ÷（平均日总充值 × 活动彩金% × 30）。</div>
+        占活动彩金 = ÷（平均日总充值 × 活动彩金% × 30）。
+        周 / 月俸禄的「占晋级打码」= 固定金额（比例模式用封顶）÷ VIP升级规则里同一等级的晋级打码。</div>
     </div>
   </div>
 </template>

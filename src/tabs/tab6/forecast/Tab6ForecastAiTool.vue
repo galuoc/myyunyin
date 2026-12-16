@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
-import type { Tab5AiPublicConfig, Tab5AiSqlStep, Tab5AiUsage } from '../../../types/browser'
+import type { Tab5AiAttachment, Tab5AiPublicConfig, Tab5AiSqlStep, Tab5AiUsage } from '../../../types/browser'
 import { renderSimpleMarkdown } from '../../tab5/utils/simpleMarkdown'
 import { ALL_PRESETS, EFFORT_OPTIONS, PROVIDERS, effortNoteOf, formatCost } from '../../tab5/utils/aiModels'
 import { ACTIVITY_DEFS, addDays, todayUtc7, useForecastConfig, type ActivityId } from './forecastStore'
@@ -9,7 +9,8 @@ import { applyChanges, buildForecastContext, checkChange, revertChanges, showVal
 /**
  * 活动预测 AI（每个活动页最上面一个）：只把这个活动的规则说明、配置、测算结果喂给 AI（有库时 AI 自己查实际），
  * AI 只能改这个活动的配置，改动先列出来勾选应用；开了「自动应用」就收到马上应用，都能撤销。
- * 窗口 6 连远程时用对方电脑的 AI（对方的 Key / 模型 / 推理强度和库），断开远程时用本机窗口 5 的 AI 设置
+ * 窗口 6 连远程时用对方电脑的 AI（对方的 Key / 模型 / 推理强度和库），断开远程时用本机窗口 5 的 AI 设置。
+ * 提问可以带文件 / 图片（📎 选、粘贴截图、拖进来）：图片、PDF 原样给 AI，Excel 转成 CSV，文本直接读
  */
 
 const props = defineProps<{ siteId: string; activityId: ActivityId }>()
@@ -28,6 +29,7 @@ interface Proposal {
 interface Msg {
   role: 'user' | 'assistant'
   content: string
+  attachments?: Tab5AiAttachment[]
   steps?: Tab5AiSqlStep[]
   proposals?: Proposal[]
   usage?: Tab5AiUsage | null
@@ -67,25 +69,108 @@ const QUICK = [
   { label: '📈 规则优化建议', text: '从拉充值、拉打码的效果和成本看，这个活动的档位设置合理吗？给出具体的调整建议（门槛、奖励、档位间距），用 propose_changes 提出来。' },
 ]
 
-/** 发给 AI 的历史：助手消息带上提过的改动和用户有没有应用 */
+// ===== 附件 =====
+/** 单个文件最大（图片另外限 5MB，主进程检查） */
+const MAX_FILE_BYTES = 20 * 1024 * 1024
+/** 一次请求带的附件合计（base64 长度），超了从最早的对话开始不带 */
+const MAX_SEND_CHARS = 24 * 1024 * 1024
+const pending = ref<Tab5AiAttachment[]>([])
+const attaching = ref(false)
+const attachErr = ref('')
+const dragOver = ref(false)
+const fileInput = ref<HTMLInputElement | null>(null)
+const ACCEPT = 'image/*,.pdf,.xlsx,.csv,.tsv,.txt,.json,.md,.log,.sql,.xml,.html,.htm,.yaml,.yml'
+
+const readBase64 = (f: File) =>
+  new Promise<string>((resolve, reject) => {
+    const r = new FileReader()
+    r.onload = () => resolve(String(r.result).replace(/^data:[^,]*,/, ''))
+    r.onerror = () => reject(r.error)
+    r.readAsDataURL(f)
+  })
+async function addFiles(files: File[]) {
+  if (!files.length || busy.value) return
+  attaching.value = true
+  attachErr.value = ''
+  const errors: string[] = []
+  try {
+    const list: { name: string; mime: string; data: string }[] = []
+    for (const f of files.slice(0, 10)) {
+      if (f.size > MAX_FILE_BYTES) {
+        errors.push(`${f.name}：超过 20MB`)
+        continue
+      }
+      // 粘贴的截图没有文件名
+      const name = f.name && f.name !== 'image.png' ? f.name : `截图-${Date.now()}.${(f.type.split('/')[1] || 'png').replace('jpeg', 'jpg')}`
+      list.push({ name, mime: f.type, data: await readBase64(f) })
+    }
+    if (list.length) {
+      const res = await window.browserAPI.tab6.aiPrepareFiles(list)
+      pending.value.push(...res.attachments)
+      errors.push(...res.errors)
+    }
+  } catch (err: any) {
+    errors.push(err?.message || String(err))
+  } finally {
+    attaching.value = false
+    attachErr.value = errors.join('；')
+  }
+}
+function onPick(e: Event) {
+  const input = e.target as HTMLInputElement
+  void addFiles([...(input.files ?? [])])
+  input.value = ''
+}
+function onPaste(e: ClipboardEvent) {
+  const files = [...(e.clipboardData?.files ?? [])]
+  if (!files.length) return
+  e.preventDefault()
+  void addFiles(files)
+}
+function onDrop(e: DragEvent) {
+  dragOver.value = false
+  void addFiles([...(e.dataTransfer?.files ?? [])])
+}
+const attIcon = (a: Tab5AiAttachment) => (a.kind === 'pdf' ? '📕' : /csv/.test(a.mediaType) ? '📊' : '📄')
+const attSrc = (a: Tab5AiAttachment) => `data:${a.mediaType};base64,${a.data}`
+
+/** 发给 AI 的历史：助手消息带上提过的改动和用户有没有应用；附件太多时只带最近的，早的写一句发过什么 */
 function historyForAi() {
+  let budget = MAX_SEND_CHARS
+  const keep = new Set<Msg>()
+  for (const m of [...messages.value].reverse()) {
+    if (!m.attachments?.length) continue
+    const size = m.attachments.reduce((n, a) => n + a.data.length, 0)
+    if (size > budget) break
+    budget -= size
+    keep.add(m)
+  }
   return messages.value
     .filter((m) => !m.error)
     .map((m) => {
-      if (m.role === 'user' || !m.proposals?.length) return { role: m.role, content: m.content }
+      if (m.role === 'user') {
+        if (!m.attachments?.length) return { role: m.role, content: m.content }
+        if (keep.has(m)) return { role: m.role, content: m.content, attachments: m.attachments }
+        return { role: m.role, content: `${m.content}\n\n（之前发过附件：${m.attachments.map((a) => a.name).join('、')}，这次没再带上）` }
+      }
+      if (!m.proposals?.length) return { role: m.role, content: m.content }
       const lines = m.proposals.map((p) => `- ${p.path} = ${p.value}：${p.applied?.ok ? '已应用' : p.check.ok ? '未应用' : `无效（${p.check.error}）`}`)
       return { role: m.role, content: `${m.content}\n\n（你提的改动：\n${lines.join('\n')}）` }
     })
 }
 
 async function send(text?: string) {
-  const q = (text ?? question.value).trim()
-  if (!q || busy.value) return
+  // 快捷提问也带上已经附上的文件
+  const atts = pending.value
+  const q = (text ?? question.value).trim() || (atts.length ? '看一下附件，结合这个活动的配置和数据说说你的看法' : '')
+  if (!q || busy.value || attaching.value) return
   question.value = ''
+  if (atts.length) pending.value = []
+  attachErr.value = ''
   state.value.open = true
   // 窗口 5（或对方电脑）可能改过模型 / 推理强度，每次提问前重新读一下显示
   void loadAiCfg()
-  messages.value.push({ role: 'user', content: q })
+  messages.value.push({ role: 'user', content: q, attachments: atts.length ? atts : undefined })
   busy.value = true
   liveSteps.value = []
   scrollDown()
@@ -190,7 +275,15 @@ function onKey(e: KeyboardEvent) {
       </div>
       <div v-if="messages.length || busy" ref="listEl" class="ai-list">
         <div v-for="(m, i) in messages" :key="i" class="ai-msg" :class="m.role">
-          <div v-if="m.role === 'user'" class="ai-bubble">{{ m.content }}</div>
+          <template v-if="m.role === 'user'">
+            <div v-if="m.attachments?.length" class="ai-atts end">
+              <template v-for="(a, j) in m.attachments" :key="j">
+                <img v-if="a.kind === 'image'" :src="attSrc(a)" :title="a.name" class="ai-thumb" />
+                <span v-else class="ai-chip" :title="a.name">{{ attIcon(a) }} {{ a.name }}</span>
+              </template>
+            </div>
+            <div class="ai-bubble">{{ m.content }}</div>
+          </template>
           <template v-else>
             <details v-if="m.steps?.length" class="ai-steps">
               <summary>查了 {{ m.steps.length }} 步</summary>
@@ -243,16 +336,29 @@ function onKey(e: KeyboardEvent) {
           <div v-for="(s, j) in liveSteps" :key="j" class="ai-step" :class="{ bad: !s.ok }">{{ s.ok ? '✓' : '✗' }} {{ s.purpose }}</div>
         </div>
       </div>
-      <div class="ai-input">
+      <div v-if="pending.length || attaching || attachErr" class="ai-atts ai-pending">
+        <span v-for="(a, j) in pending" :key="j" class="ai-chip" :title="a.name">
+          <img v-if="a.kind === 'image'" :src="attSrc(a)" class="ai-thumb-sm" />
+          <template v-else>{{ attIcon(a) }}</template>
+          {{ a.name }}
+          <button class="ai-x" title="去掉" @click="pending.splice(j, 1)">×</button>
+        </span>
+        <span v-if="attaching" class="fc-hint">⏳ 读取文件…</span>
+        <span v-if="attachErr" class="fc-hint fc-bad">⚠️ {{ attachErr }}</span>
+      </div>
+      <div class="ai-input" :class="{ drag: dragOver }" @dragover.prevent="dragOver = true" @dragleave="dragOver = false" @drop.prevent="onDrop">
+        <input ref="fileInput" type="file" multiple :accept="ACCEPT" hidden @change="onPick" />
+        <button class="btn-mini" :disabled="busy || attaching" title="附上图片、PDF、Excel(.xlsx)、CSV、TXT、JSON；也可以直接粘贴截图或把文件拖进来" @click="fileInput?.click()">📎</button>
         <textarea
           v-model="question"
           rows="2"
           class="fc-input ai-text"
-          :placeholder="`问 AI 关于「${def.label}」的问题，比如为什么测算比实际高、怎么调能省 20%（⌘ / Ctrl + Enter 发送）`"
+          :placeholder="`问 AI 关于「${def.label}」的问题，比如为什么测算比实际高、怎么调能省 20%；可以粘贴截图或拖文件进来（⌘ / Ctrl + Enter 发送）`"
           :disabled="busy"
           @keydown="onKey"
+          @paste="onPaste"
         ></textarea>
-        <button v-if="!busy" class="btn-mini btn-primary" :disabled="!question.trim()" @click="send()">发送</button>
+        <button v-if="!busy" class="btn-mini btn-primary" :disabled="(!question.trim() && !pending.length) || attaching" @click="send()">发送</button>
         <button v-else class="btn-mini" @click="stop">停止</button>
       </div>
     </template>
@@ -361,6 +467,63 @@ function onKey(e: KeyboardEvent) {
   align-items: flex-end;
   gap: 8px;
   padding: 10px 14px;
+}
+.ai-input.drag {
+  background: #eef2ff;
+  outline: 2px dashed #818cf8;
+  outline-offset: -4px;
+}
+.ai-atts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.ai-atts.end {
+  justify-content: flex-end;
+  margin-bottom: 4px;
+}
+.ai-pending {
+  padding: 8px 14px 0;
+}
+.ai-thumb {
+  max-width: 160px;
+  max-height: 110px;
+  border-radius: 6px;
+  border: 1px solid #e2e8f0;
+}
+.ai-thumb-sm {
+  width: 22px;
+  height: 22px;
+  object-fit: cover;
+  border-radius: 3px;
+}
+.ai-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 260px;
+  padding: 2px 8px;
+  font-size: 12px;
+  color: #334155;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ai-x {
+  border: none;
+  background: none;
+  color: #94a3b8;
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 1;
+  padding: 0 2px;
+}
+.ai-x:hover {
+  color: #b91c1c;
 }
 .ai-text {
   flex: 1;

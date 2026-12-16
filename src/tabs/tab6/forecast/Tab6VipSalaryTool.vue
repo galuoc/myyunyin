@@ -12,8 +12,10 @@ import {
   monthOf,
   salaryOf,
   todayUtc7,
+  salaryRefAmount,
   upgradeCumNeeds,
   upgradeLevelByTotal,
+  upgradeNeedAt,
   useForecastConfig,
   weekOf,
   type VipActivityId,
@@ -262,15 +264,9 @@ const ruleCols = computed(() => (isFixed.value ? 3 : 6))
 
 // ===== 参考：VIP升级 本级对应的再打码，俸禄（固定金额 / 封顶）÷ 这个打码 =====
 const upgrade = computed(() => cfg.value.activities.vipUpgrade)
-/** VIP升级规则里本级（同一下标）的再打码；累计模式按本级减上一级 */
-function upgradeNeed(lv: number): number {
-  const list = upgrade.value.levels
-  const cur = Number(list[lv]?.need) || 0
-  if (!(cur > 0)) return 0
-  return upgrade.value.needMode === 'cumulative' ? Math.max(0, cur - (Number(list[lv - 1]?.need) || 0)) : cur
-}
+const upgradeNeed = (lv: number) => upgradeNeedAt(upgrade.value, lv)
 /** 参考比例用哪个金额：固定金额模式用固定金额，比例模式用封顶 */
-const refAmount = (r: VipRule) => (isFixed.value ? r.fixed : r.cap)
+const refAmount = (r: VipRule) => salaryRefAmount(act.value, r)
 function setPayMode(m: 'fixed' | 'pct') {
   if (act.value.payMode === m) return
   if (m === 'fixed') {

@@ -142,6 +142,20 @@ export function upgradeCumNeeds(c: Pick<VipUpgradeConfig, 'needMode' | 'levels'>
   let sum = 0
   return c.levels.map((l, i) => (i === 0 ? 0 : (sum += Number(l.need) || 0)))
 }
+/** VIP升级规则里本级（同一下标）的再打码；累计模式按本级减上一级 */
+export function upgradeNeedAt(c: Pick<VipUpgradeConfig, 'needMode' | 'levels'>, lv: number): number {
+  const cur = Number(c.levels[lv]?.need) || 0
+  if (!(cur > 0)) return 0
+  return c.needMode === 'cumulative' ? Math.max(0, cur - (Number(c.levels[lv - 1]?.need) || 0)) : cur
+}
+/** 俸禄拿来和晋级打码比的金额：固定金额模式用固定金额，比例模式用封顶 */
+export const salaryRefAmount = (a: Pick<VipSalaryConfig, 'payMode'>, r: VipRule | undefined) => (!r ? 0 : a.payMode === 'fixed' ? Number(r.fixed) || 0 : Number(r.cap) || 0)
+/** 俸禄（固定金额 / 封顶）÷ 本级晋级打码，算不了是 null */
+export function salaryToNeedRatio(up: Pick<VipUpgradeConfig, 'needMode' | 'levels'>, a: Pick<VipSalaryConfig, 'payMode'>, r: VipRule | undefined, lv: number): number | null {
+  const need = upgradeNeedAt(up, lv)
+  const amt = salaryRefAmount(a, r)
+  return need > 0 && amt > 0 ? amt / need : null
+}
 /** 按 VIP升级规则，历史总打码够到哪一级（cum = upgradeCumNeeds） */
 export function upgradeLevelByTotal(cum: number[], list: VipUpgradeLevel[], total: number): number {
   let lv = 0

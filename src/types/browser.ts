@@ -749,9 +749,18 @@ export interface Tab5AiUsage {
   cacheWriteTokens: number
 }
 
+/** 随提问附带的文件：图片 / PDF 为 base64，文本类（含已转成 CSV 的 Excel）为纯文本 */
+export interface Tab5AiAttachment {
+  name: string
+  kind: 'image' | 'pdf' | 'text'
+  mediaType: string
+  data: string
+}
+
 export interface Tab5AiChatMessage {
   role: 'user' | 'assistant'
   content: string
+  attachments?: Tab5AiAttachment[]
 }
 
 export interface Tab5AiSqlStep {
