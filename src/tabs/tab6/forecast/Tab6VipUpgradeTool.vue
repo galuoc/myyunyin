@@ -11,6 +11,8 @@ import {
   todayUtc7,
   useForecastConfig,
   weekOf,
+  upgradeCumNeeds,
+  upgradeLevelByTotal,
   type VipUpgradeLevel,
 } from './forecastStore'
 
@@ -140,24 +142,15 @@ const dailyBets = computed(() => {
 })
 /** 有能用的历史总打码 */
 const lifetime = computed(() => (data.value?.lifetime?.usable ? data.value.lifetime : null))
-/** 每一级要的历史总打码：表里是每级再打码时累加起来 */
-function cumNeeds(list: VipUpgradeLevel[]): number[] {
-  if (act.value.needMode === 'cumulative') return list.map((l) => Number(l.need) || 0)
-  let sum = 0
-  return list.map((l, i) => (i === 0 ? 0 : (sum += Number(l.need) || 0)))
-}
-/** 历史总打码够到哪一级 */
-function levelByTotal(cum: number[], list: VipUpgradeLevel[], total: number): number {
-  let lv = 0
-  for (let i = 1; i < list.length; i++) {
-    if ((Number(list[i].need) || 0) <= 0 || total < cum[i]) break
-    lv = i
-  }
-  return lv
-}
+const cumNeeds = (list: VipUpgradeLevel[]) => upgradeCumNeeds({ needMode: act.value.needMode, levels: list })
+const levelByTotal = upgradeLevelByTotal
 /** 一天天模拟升级。progress：没有历史总打码时，开始时离下一级已打的比例（0~1）；k：奖金倍数 */
 function simulate(list: VipUpgradeLevel[], progress: number, k = 1) {
   const perLevel = list.map(() => ({ count: 0, bonus: 0 }))
+  /** 开始时各等级人数（按现在的规则） */
+  const starts = list.map(() => 0)
+  /** 规则降了以后，历史总打码已经够到更高等级的会员（开始就按新等级算，补升的奖金不算进本期） */
+  const catchUp = { users: 0, levels: 0, bonus: 0 }
   const perDate = new Map<string, { users: number; upgrades: number; bonus: number }>()
   const rows: SimRow[] = []
   let payout = 0
@@ -170,13 +163,21 @@ function simulate(list: VipUpgradeLevel[], progress: number, k = 1) {
     let acc: number
     if (lt) {
       acc = lt.before[u.userId] ?? 0
-      from = Math.max(levelByTotal(cum, list, acc), startLevelOf(u))
+      const old = startLevelOf(u)
+      const byRule = levelByTotal(cum, list, acc)
+      from = Math.max(byRule, old)
+      if (byRule > old) {
+        catchUp.users++
+        catchUp.levels += byRule - old
+        for (let i = old + 1; i <= byRule; i++) catchUp.bonus += (Number(list[i]?.bonus) || 0) * k
+      }
     } else {
       from = startLevelOf(u)
       const cur = cum[from] ?? 0
       const next = cum[from + 1] ?? cur
       acc = cur + (next - cur) * progress
     }
+    if (from < starts.length) starts[from]++
     let lv = from
     let bonus = 0
     let bet = 0
@@ -208,7 +209,7 @@ function simulate(list: VipUpgradeLevel[], progress: number, k = 1) {
       upgrades += lv - from
     }
   }
-  return { perLevel, perDate: [...perDate.entries()].sort((a, b) => a[0].localeCompare(b[0])), rows, payout, upgrades }
+  return { perLevel, perDate: [...perDate.entries()].sort((a, b) => a[0].localeCompare(b[0])), rows, payout, upgrades, starts, catchUp }
 }
 const progress = computed(() => Math.min(99.99, Math.max(0, Number(act.value.startProgress) || 0)) / 100)
 const sim = computed(() => simulate(levels.value, progress.value))
@@ -247,15 +248,8 @@ const simDays = computed(() => {
   const end = period.value[1] < todayUtc7() ? period.value[1] : todayUtc7()
   return Math.max(1, daysBetween(period.value[0], end))
 })
-/** 开始时各等级人数 */
-const startCounts = computed(() => {
-  const out = levels.value.map(() => 0)
-  for (const u of users.value) {
-    const l = startLevelOf(u)
-    if (l < out.length) out[l]++
-  }
-  return out
-})
+/** 开始时各等级人数（有历史总打码时按现在的规则重新定级） */
+const startCounts = computed(() => sim.value.starts)
 
 watch(
   [() => sim.value.payout, () => data.value],
@@ -506,6 +500,10 @@ const pctText = (v: number | null) => (v === null || !Number.isFinite(v) ? '-' :
         升级按历史总打码：开始前的历史总打码 = 历史底数 + 之后的每日投注，开始等级取它够到的等级和「会员表等级 − 这段时间开始后领到的升级奖励条数」里大的；
         「每级再打码」时每一级要的历史总打码 = 前面各级加起来。按天累加打码，哪天够了下一级就那天升级、发那一级的晋级奖金（一天打码多可以连升几级）。
         保级条件都是 0，不考虑降级。
+      </div>
+      <div v-if="sim.catchUp.users > 0" class="fc-note">
+        按现在的规则，有 <b>{{ formatNumberWithCommas(sim.catchUp.users) }}</b> 个会员开始前的历史总打码已经够到更高等级（比后台实际等级共高 {{ formatNumberWithCommas(sim.catchUp.levels) }} 级），
+        开始等级、「开始人数」和后面的升级都按新等级算。他们补升的晋级奖金 <b class="mono">{{ money(sim.catchUp.bonus) }}</b> 是降标后一次性的，没算进本期测算。
       </div>
     </div>
 

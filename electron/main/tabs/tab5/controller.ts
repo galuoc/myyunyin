@@ -1137,6 +1137,21 @@ export class Tab5Controller {
         daily,
       }
     }
+    // VIP 周 / 月俸禄按现在的升级规则重新定级：只要开始前的历史总打码（不要每天明细和升级统计）
+    if (vipUpgrade && typeof vipUpgrade === 'object' && (vipUpgrade as any).lifetimeOnly) {
+      const field = vipUpgrade.betField === 'validBet' ? 'validBet' : 'bet'
+      return {
+        users: this.db.userDailyBets.getPeriodUsers(startDate, endDate),
+        lifetime: this.db.userDailyBets.lifetimeBefore(startDate, endDate, field),
+        baselineSyncing: !!this.baselineSyncing,
+        syncedDays: synced.size,
+        missingDays,
+        syncing: !!this.userBetSyncing,
+        syncText: this.userBetSyncText,
+        maxDays: USER_BET_MAX_DAYS,
+        daily,
+      }
+    }
     return {
       users: this.db.userDailyBets.getPeriodUsers(startDate, endDate),
       // VIP升级：这段时间开始后每人领了几条升级奖励（推算开始时的等级）+ 同期实际发的升级奖励

@@ -19,10 +19,10 @@ import {
 const ACTIVITY_DOCS: Record<ActivityId, string> = {
   vipUpgrade:
     '每天发。会员历史总打码够下一级的「晋级需再打码」(levels[i].need) 就升级，发这一级的晋级奖金 (levels[i].bonus)。测算按每个会员每天的打码从起始等级一天天往上升；' +
-    '没拉历史底数时用起始进度假设（可按同期实际校准）。实际：rewards task_type = 2 且 task_name 含「VIP升级」。',
+    '开始等级取「历史总打码按现在规则够到的等级」和后台实际等级里高的（降了升级标准后会员会补升，补升奖金是一次性的，不算进本期）；没拉历史底数时用起始进度假设（可按同期实际校准）。实际：rewards task_type = 2 且 task_name 含「VIP升级」。',
   vipWeekly:
     '每周（周一~周日）发。会员当周打码 ≥ rules[等级].threshold 且充值 ≥ rules[等级].recharge 才发；payMode = fixed 发固定金额 fixed，' +
-    'payMode = pct 发 打码 × pct + fixed，不超过 cap（0 = 不封顶）。下标 = VIP 等级。实际：rewards task_type = 2 且 task_name 含「周俸禄」（拿不准先 DISTINCT task_name）。',
+    'payMode = pct 发 打码 × pct + fixed，不超过 cap（0 = 不封顶）。下标 = VIP 等级；会员等级按现在的 VIP升级规则重新定（历史总打码够到的等级比后台高时用高的）。实际：rewards task_type = 2 且 task_name 含「周俸禄」（拿不准先 DISTINCT task_name）。',
   vipMonthly: '和周俸禄一样，按自然月算。实际：rewards task_type = 2 且 task_name 含「月俸禄」。',
   checkin:
     '签到：第 N 天要当天充值 ≥ X 且打码 ≥ Y 才能签，签了发固定金额（或当天充值 × 百分比）+ 额外奖励。mode：streak 连签（断了从第 1 天重来）/ cumulative 累计 / weekday 按星期；' +

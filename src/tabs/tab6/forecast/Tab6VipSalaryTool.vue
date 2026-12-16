@@ -12,6 +12,8 @@ import {
   monthOf,
   salaryOf,
   todayUtc7,
+  upgradeCumNeeds,
+  upgradeLevelByTotal,
   useForecastConfig,
   weekOf,
   type VipActivityId,
@@ -39,6 +41,8 @@ interface ForecastUser {
   vipLevel: number
   /** 之后又升了几级 */
   upAfter?: number
+  /** 后台实际等级（按现在的升级规则重新定级前） */
+  oldLevel?: number
   bet: number
   validBet: number
   recharge: number
@@ -53,6 +57,8 @@ interface ForecastData {
   syncText: string
   maxDays: number
   daily: { date: string; recharge: number }[]
+  /** 这段时间开始前每人的历史总打码（按 VIP升级规则重新定级用） */
+  lifetime?: { asOf: string; usable: boolean; gapDays: number; before: Record<string, number> } | null
 }
 
 // ===== 测算周期：默认上一个完整的周 / 月 =====
@@ -77,7 +83,7 @@ async function load(sync = false) {
   error.value = ''
   const [startDate, endDate] = period.value
   try {
-    const res: any = await window.browserAPI.tab6.queryAnalytics({ menu: 'forecast', startDate, endDate, filters: { sync } })
+    const res: any = await window.browserAPI.tab6.queryAnalytics({ menu: 'forecast', startDate, endDate, filters: { sync, vipUpgrade: { betField: cfg.value.activities.vipUpgrade.betField, lifetimeOnly: true } } })
     // 查询期间换了周期，结果作废
     if (startDate !== period.value[0]) return
     if (!res?.ok) {
@@ -96,6 +102,8 @@ async function load(sync = false) {
   }
 }
 watch(period, () => void load(), { immediate: true })
+// 历史总打码按 VIP升级的口径取，换口径要重新查
+watch(() => cfg.value.activities.vipUpgrade.betField, () => void load())
 onBeforeUnmount(() => {
   if (pollTimer) clearTimeout(pollTimer)
 })
@@ -116,7 +124,35 @@ function applyDraft() {
 function discardDraft() {
   draft.value = cloneRules(act.value.rules)
 }
-const users = computed(() => data.value?.users ?? [])
+/**
+ * 等级按现在的 VIP升级规则重新定：历史总打码（开始前 + 这段时间）够到的等级比后台实际等级高时用高的
+ * （升级标准降了以后，后台等级是按旧标准升的，会偏低）；没拉历史总打码时只能用后台等级
+ */
+const lifetime = computed(() => (data.value?.lifetime?.usable ? data.value.lifetime : null))
+const users = computed<ForecastUser[]>(() => {
+  const list = data.value?.users ?? []
+  const lt = lifetime.value
+  if (!lt) return list
+  const up = cfg.value.activities.vipUpgrade
+  const cum = upgradeCumNeeds(up)
+  return list.map((u) => {
+    const total = (lt.before[u.userId] ?? 0) + (up.betField === 'validBet' ? u.validBet : u.bet)
+    const lv = Math.max(u.vipLevel, upgradeLevelByTotal(cum, up.levels, total))
+    return lv > u.vipLevel ? { ...u, vipLevel: lv, oldLevel: u.vipLevel } : u
+  })
+})
+/** 按现在的升级规则等级变高的会员 */
+const levelRaised = computed(() => {
+  let n = 0
+  let lv = 0
+  for (const u of users.value) {
+    if (u.oldLevel !== undefined) {
+      n++
+      lv += u.vipLevel - u.oldLevel
+    }
+  }
+  return { users: n, levels: lv }
+})
 /** 这段时间之后又升过级的会员（等级已按当时的算） */
 const levelShifted = computed(() => {
   let n = 0
@@ -224,14 +260,14 @@ const isFixed = computed(() => act.value.payMode === 'fixed')
 /** 规则表里规则那几列的列数（没规则的行 / 合计行用） */
 const ruleCols = computed(() => (isFixed.value ? 3 : 6))
 
-// ===== 参考：VIP升级 升下一级要再打的码，俸禄（固定金额 / 封顶）÷ 这个打码 =====
+// ===== 参考：VIP升级 本级对应的再打码，俸禄（固定金额 / 封顶）÷ 这个打码 =====
 const upgrade = computed(() => cfg.value.activities.vipUpgrade)
-/** VIP lv 升到 lv + 1 要再打多少码（VIP升级规则；累计模式按两级相减） */
+/** VIP升级规则里本级（同一下标）的再打码；累计模式按本级减上一级 */
 function upgradeNeed(lv: number): number {
   const list = upgrade.value.levels
-  const next = Number(list[lv + 1]?.need) || 0
-  if (!(next > 0)) return 0
-  return upgrade.value.needMode === 'cumulative' ? Math.max(0, next - (Number(list[lv]?.need) || 0)) : next
+  const cur = Number(list[lv]?.need) || 0
+  if (!(cur > 0)) return 0
+  return upgrade.value.needMode === 'cumulative' ? Math.max(0, cur - (Number(list[lv - 1]?.need) || 0)) : cur
 }
 /** 参考比例用哪个金额：固定金额模式用固定金额，比例模式用封顶 */
 const refAmount = (r: VipRule) => (isFixed.value ? r.fixed : r.cap)
@@ -544,6 +580,15 @@ const pctText = (v: number | null) => (v === null ? '-' : `${(v * 100).toFixed(2
     <div v-if="data && levelShifted.users > 0" class="fc-note">
       等级按 {{ period[1] }} 结束时算：现在的等级 − 之后领到的 VIP升级 条数。有 {{ formatNumberWithCommas(levelShifted.users) }} 个会员之后又升了级（共 {{ formatNumberWithCommas(levelShifted.levels) }} 级），已经按当时的等级算
     </div>
+    <div v-if="data && lifetime" class="fc-note">
+      等级按现在的 VIP升级规则重新定：历史总打码（开始前 + 这段时间）够到的等级比后台等级高时用高的。
+      <template v-if="levelRaised.users > 0">有 <b>{{ formatNumberWithCommas(levelRaised.users) }}</b> 个会员按新规则升了（共 {{ formatNumberWithCommas(levelRaised.levels) }} 级），已经按新等级算俸禄。</template>
+      <template v-else>没有会员按新规则变高。</template>
+      <b v-if="lifetime.gapDays > 0" class="fc-bad">历史总打码中间缺 {{ lifetime.gapDays }} 天每日投注，会偏少。</b>
+    </div>
+    <div v-else-if="data" class="fc-warn">
+      还没有能用的历史总打码，等级只能按后台实际等级算（升级标准改了不会反映）。去「VIP升级」页点「⬇️ 拉历史总打码」后再回来刷新。
+    </div>
     <div v-if="data && (data.missingDays.length > 0 || data.syncing)" class="fc-warn">
       <template v-if="data.syncing">⏳ {{ data.syncText || '正在拉会员当日投注' }}，拉完自动刷新</template>
       <template v-else>
@@ -658,7 +703,7 @@ const pctText = (v: number | null) => (v === null ? '-' : `${(v * 100).toFixed(2
                 <th class="text-right">封顶（0 = 不封顶）</th>
                 <th class="text-right" title="封顶 ÷ 打码门槛：刚好达标的会员最多能拿打码的百分之几">封顶 / 打码</th>
               </template>
-              <th class="text-right fc-ref-col" :title="`参考：这一级升下一级要再打的码（VIP升级规则）`">升级再打码</th>
+              <th class="text-right fc-ref-col" :title="`参考：VIP升级规则里本级对应的再打码`">升级再打码</th>
               <th class="text-right fc-ref-col" :title="`参考：${isFixed ? '固定金额' : '封顶'} ÷ 升级再打码`">{{ isFixed ? '固定金额' : '封顶' }} / 升级打码</th>
               <th class="text-right">会员数</th>
               <th class="text-right" title="这一级打码 ≥ 门槛的人数">打码达标</th>
@@ -730,7 +775,7 @@ const pctText = (v: number | null) => (v === null ? '-' : `${(v * 100).toFixed(2
           规则：会员这{{ unitLabel }}的打码 ≥ 自己 VIP 等级的门槛、充值 ≥ 充值要求（0 = 不要求），俸禄 = 打码 × 比例 + 固定值，超过封顶按封顶；比例填小数，0.002 = 0.2%。
         </template>
         VIP 等级取这段时间最后一天的；VIP0 / 金额是 0 的等级不发。充值是会员综合报表里这段时间每天充值加起来。
-        灰色两列是参考：「升级再打码」= 这一级升下一级要再打的码（VIP升级页的规则），后一列 = {{ isFixed ? '固定金额' : '封顶' }} ÷ 升级再打码。
+        灰色两列是参考：「升级再打码」= VIP升级页规则里本级对应的再打码，后一列 = {{ isFixed ? '固定金额' : '封顶' }} ÷ 升级再打码。
       </div>
     </div>
 
@@ -884,7 +929,7 @@ const pctText = (v: number | null) => (v === null ? '-' : `${(v * 100).toFixed(2
                 <td class="mono">{{ r.userId }}</td>
                 <td>{{ r.account }}</td>
                 <td class="text-right mono">
-                  {{ r.vipLevel }}<small v-if="r.upAfter" class="fc-hint" :title="`${period[1]} 之后又升了 ${r.upAfter} 级，现在是 VIP${r.vipLevel + r.upAfter}`">（现 {{ r.vipLevel + r.upAfter }}）</small>
+                  {{ r.vipLevel }}<small v-if="r.oldLevel !== undefined" class="fc-hint" :title="`后台实际是 VIP${r.oldLevel}，按现在的升级规则历史总打码够到 VIP${r.vipLevel}`">（原 {{ r.oldLevel }}）</small><small v-if="r.upAfter" class="fc-hint" :title="`${period[1]} 之后又升了 ${r.upAfter} 级，现在是 VIP${r.vipLevel + r.upAfter}`">（现 {{ r.vipLevel + r.upAfter }}）</small>
                 </td>
                 <td class="text-right mono">{{ money(r.bet) }}</td>
                 <td class="text-right mono">{{ money(r.validBet) }}</td>

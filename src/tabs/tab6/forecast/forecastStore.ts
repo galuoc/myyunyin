@@ -136,6 +136,22 @@ const UPGRADE_BONUS = [
 /** 后台当前的 VIP 晋级规则（VIP0 ~ VIP30） */
 export const defaultUpgradeLevels = (): VipUpgradeLevel[] => UPGRADE_NEED.map((need, i) => ({ need, bonus: UPGRADE_BONUS[i] }))
 
+/** 每一级要的历史总打码：表里是每级再打码时累加起来 */
+export function upgradeCumNeeds(c: Pick<VipUpgradeConfig, 'needMode' | 'levels'>): number[] {
+  if (c.needMode === 'cumulative') return c.levels.map((l) => Number(l.need) || 0)
+  let sum = 0
+  return c.levels.map((l, i) => (i === 0 ? 0 : (sum += Number(l.need) || 0)))
+}
+/** 按 VIP升级规则，历史总打码够到哪一级（cum = upgradeCumNeeds） */
+export function upgradeLevelByTotal(cum: number[], list: VipUpgradeLevel[], total: number): number {
+  let lv = 0
+  for (let i = 1; i < list.length; i++) {
+    if ((Number(list[i].need) || 0) <= 0 || total < cum[i]) break
+    lv = i
+  }
+  return lv
+}
+
 /** 每日累计投注 / 亏损一档：当天打码（亏损）≥ 门槛 → 发这一档奖励（只发达到的最高一档，不叠加） */
 export interface DailyBetTier {
   bet: number
