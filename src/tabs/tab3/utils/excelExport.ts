@@ -36,7 +36,9 @@ export function buildWorksheetXml(
   headerStyleIndex = 1,
   mergeRanges: string[] = [],
   dataRowHeight = 25,
-  freezeTopRows?: number
+  freezeTopRows?: number,
+  /** 单独指定某几行的行高（键 = 行号，从 1 开始），文字多要换行的行用 */
+  rowHeights?: Record<number, number>
 ): string {
   const secondRowFirstCell = rows[1]?.[0]
   const isSecondRowHeader =
@@ -140,7 +142,7 @@ export function buildWorksheetXml(
           )}</t></is></c>`
         })
         .join('')
-      return `<row r="${rowNum}" ht="${isRowHeader ? 30 : dataRowHeight}" customHeight="1">${cellsXml}</row>`
+      return `<row r="${rowNum}" ht="${rowHeights?.[rowNum] ?? (isRowHeader ? 30 : dataRowHeight)}" customHeight="1">${cellsXml}</row>`
     })
     .join('')
 
@@ -236,7 +238,7 @@ export function getSharedExcelStylesXml(): string {
   <cellStyleXfs count="1">
     <xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>
   </cellStyleXfs>
-  <cellXfs count="28">
+  <cellXfs count="29">
     <xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1">
       <alignment horizontal="center" vertical="center"/>
     </xf>
@@ -320,6 +322,9 @@ export function getSharedExcelStylesXml(): string {
     </xf>
     <xf numFmtId="0" fontId="5" fillId="7" borderId="3" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1">
       <alignment horizontal="center" vertical="center"/>
+    </xf>
+    <xf numFmtId="0" fontId="1" fillId="2" borderId="2" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1">
+      <alignment horizontal="center" vertical="center" wrapText="1"/>
     </xf>
   </cellXfs>
 </styleSheet>`

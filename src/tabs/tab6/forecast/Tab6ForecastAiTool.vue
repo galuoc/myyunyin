@@ -177,7 +177,8 @@ async function send(text?: string) {
   const endDate = addDays(todayUtc7(), -1)
   try {
     const res = await window.browserAPI.tab6.aiChat({
-      messages: historyForAi(),
+      // 对话和附件是 Vue 的响应式对象，IPC 克隆不了（An object could not be cloned），先转成普通数据
+      messages: JSON.parse(JSON.stringify(historyForAi())),
       startDate: addDays(endDate, -29),
       endDate,
       forecastContext: buildForecastContext(cfg.value, `站点 ${props.siteId}`, props.activityId),

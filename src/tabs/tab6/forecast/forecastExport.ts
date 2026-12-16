@@ -1,4 +1,4 @@
-import { buildWorksheetXml, triggerMultiSheetXlsxDownload, type ExcelCellItem } from '../../tab3/utils/excelExport'
+import { buildWorksheetXml, getExcelColName, triggerMultiSheetXlsxDownload, type ExcelCellItem } from '../../tab3/utils/excelExport'
 import { ACTIVITY_DEFS, AGENT_GAMES, REBATE_GAMES, SHARE_WHEEL_COND_LABELS, WEEKDAY_LABELS, newbieStageLabel, rechargeBonusAvgPct, rechargeBonusDaily, PATRON_TIER_LABELS, PERIOD_DAYS, activityDailyBudgetFor, dailyBonusBudget, salaryToNeedRatio, type ForecastConfig } from './forecastStore'
 
 /**
@@ -12,15 +12,51 @@ const P = (v: number | null): ExcelCellItem => ({ value: v === null || !Number.i
 const r2 = (v: number) => Number(v.toFixed(2))
 const PERIOD_LABEL = { day: '天', week: '周', month: '月' } as const
 
-/** 一页：标题行 + 若干参数行 + 空行 + 表头 + 数据 */
+/** 换行表头的样式（excelExport 共用样式表里最后一个） */
+const HEADER_WRAP_STYLE = 28
+/** 文字在 Excel 里大约占多宽（列宽单位：中文按 2、其他按 1） */
+const textWidth = (s: string) => [...s].reduce((n, ch) => n + (/[\u2e80-\uffff]/.test(ch) ? 2 : 1), 0) * 1.05
+/** 一段文字放进这么宽的格子要几行 */
+const lineCount = (s: string, width: number) => String(s).split('\n').reduce((n, part) => n + Math.max(1, Math.ceil(textWidth(part) / Math.max(1, width - 1))), 0)
+
+/**
+ * 一页：标题行 + 规则参数 + 空行 + 表头 + 数据。
+ * 规则参数一行一条：名称合并前几列（够放下最长的名称），说明合并剩下的列、自动换行、按字数加高行；表头太长也换行
+ */
 function sheet(title: string, params: [string, Cell][], head: string[], rows: Cell[][], widths: number[]) {
+  const cols = Math.max(head.length, 2)
+  const w = Array.from({ length: cols }, (_, i) => widths[i] ?? 12)
+  const lastCol = getExcelColName(cols - 1)
+  const merges = [`A1:${lastCol}1`]
+  const heights: Record<number, number> = { 1: 26 }
   const all: Cell[][] = [[H(title)]]
-  for (const [k, v] of params) all.push([k, v])
+
+  // 名称占前 nameCols 列：够放下最长的名称，至少给说明留一半宽度
+  const totalW = w.reduce((a, b) => a + b, 0)
+  const needName = Math.max(0, ...params.map(([k]) => textWidth(k))) + 2
+  let nameCols = 1
+  while (nameCols < cols - 1 && w.slice(0, nameCols).reduce((a, b) => a + b, 0) < needName && w.slice(0, nameCols + 1).reduce((a, b) => a + b, 0) <= totalW / 2) nameCols++
+  const nameW = w.slice(0, nameCols).reduce((a, b) => a + b, 0)
+  const valueW = totalW - nameW
+  for (const [k, v] of params) {
+    const r = all.length + 1
+    const raw = v !== null && typeof v === 'object' ? v.value : v
+    // 文字说明左对齐换行；数字 / 百分比保持原来的格式
+    const value: Cell = typeof raw === 'string' ? { value: raw, wrapText: true } : v
+    const row: Cell[] = [H(k), ...Array(nameCols - 1).fill(null), value, ...Array(cols - nameCols - 1).fill(null)]
+    all.push(row)
+    if (nameCols > 1) merges.push(`A${r}:${getExcelColName(nameCols - 1)}${r}`)
+    merges.push(`${getExcelColName(nameCols)}${r}:${lastCol}${r}`)
+    const lines = Math.max(lineCount(k, nameW), typeof raw === 'string' ? lineCount(raw, valueW) : 1)
+    heights[r] = Math.max(22, lines * 16 + 8)
+  }
   if (params.length) all.push([])
-  all.push(head.map(H))
+
+  const headRow = all.length + 1
+  all.push(head.map((h) => ({ value: h, isHeader: true, headerStyleIdx: HEADER_WRAP_STYLE })))
+  heights[headRow] = Math.max(30, Math.max(...head.map((h, i) => lineCount(h, w[i]))) * 16 + 10)
   all.push(...rows)
-  const last = String.fromCharCode(64 + Math.min(26, widths.length))
-  return buildWorksheetXml(all, widths, 1, [`A1:${last}1`], 22, 1)
+  return buildWorksheetXml(all, w, 1, merges, 22, 1, heights)
 }
 
 export function exportForecastExcel(cfg: ForecastConfig, siteId: string) {
