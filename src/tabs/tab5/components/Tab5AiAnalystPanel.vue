@@ -21,9 +21,9 @@ const chatHistories: Record<'201' | '106', Ref<ChatItem[]>> = {
 
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, watch } from 'vue'
-import type { Tab5AiProvider, Tab5AiPublicConfig, Tab5LocalAiState } from '../../../types/browser'
+import type { Tab5AiEffort, Tab5AiProvider, Tab5AiPublicConfig, Tab5LocalAiState } from '../../../types/browser'
 import { renderSimpleMarkdown } from '../utils/simpleMarkdown'
-import { ALL_PRESETS, CLAUDE_PRESETS, OPENAI_PRESETS, PROVIDERS, formatCost } from '../utils/aiModels'
+import { ALL_PRESETS, CLAUDE_PRESETS, EFFORT_OPTIONS, OPENAI_PRESETS, PROVIDERS, effortNoteOf, formatCost } from '../utils/aiModels'
 
 const props = defineProps<{
   siteId: '201' | '106'
@@ -46,6 +46,7 @@ const form = ref({
   claudeApiKey: '',
   claudeModel: '',
   extraNotes: '',
+  effort: 'high' as Tab5AiEffort,
 })
 const settingsMsg = ref<{ ok: boolean; text: string } | null>(null)
 const isSaving = ref(false)
@@ -129,6 +130,7 @@ function fillForm(cfg: Tab5AiPublicConfig) {
     claudeApiKey: '',
     claudeModel: cfg.claudeModel,
     extraNotes: cfg.extraNotes,
+    effort: cfg.effort ?? 'high',
   }
   syncModelSelect()
 }
@@ -162,6 +164,7 @@ async function saveSettings() {
       claudeApiKey: form.value.claudeApiKey,
       claudeModel: form.value.claudeModel,
       extraNotes: form.value.extraNotes,
+      effort: form.value.effort,
     })
     config.value = cfg
     fillForm(cfg)
@@ -361,6 +364,16 @@ onUnmounted(() => {
           <span v-if="form.provider === 'openai'" class="field-hint">价格为每百万 token 美元。通过 Responses API（/responses）调用。</span>
           <span v-else class="field-hint">
             价格为每百万 token 美元，系统提示会自动缓存，多轮查库时重复部分按缓存价计费。Haiku 5.5 的价格适用于 10 万 token 以内的请求。
+          </span>
+        </div>
+        <div class="field">
+          <span class="field-label">推理强度</span>
+          <select v-model="form.effort" class="field-input">
+            <option v-for="e in EFFORT_OPTIONS" :key="e.id" :value="e.id">{{ e.label }}</option>
+          </select>
+          <span class="field-hint">
+            越高想得越深、越准，也越慢越贵（最高档一次复杂分析可能要几分钟、费用翻几倍）；窗口 6 活动预测的 AI 也用这个。
+            当前模型：{{ effortNoteOf(getFormModel()) }}
           </span>
         </div>
         <label class="field field-wide">

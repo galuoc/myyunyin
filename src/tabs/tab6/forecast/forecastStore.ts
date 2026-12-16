@@ -69,6 +69,8 @@ export interface CheckinConfig {
   mode: CheckinMode
   /** 每周一从第 1 天重新开始 */
   weeklyReset: boolean
+  /** 已按后台实际改成默认不重置（旧配置里勾着的「每周一重置」是以前的默认值，读的时候改掉一次） */
+  resetChecked?: boolean
   days: CheckinDay[]
   lastResult: ForecastResult | null
   /** 固定周期的测算（导出 / 预测统计用：周俸禄上周、月俸禄上月、其他昨天） */
@@ -274,12 +276,72 @@ export const defaultRebateTiers = (): RebateTier[] => [
   rt(1e11, 1.2, 3.5, 2, 1.8, 0.3, 0, 0),
 ]
 
-/** 分享转盘：本地算不出谁能领，预测统计里直接按 每天领取次数 × 领取金额 算 */
+/** 分享转盘一条获得抽奖次数的规则：达到 value（0 = 无需条件）给 spins 次抽奖 */
+export interface ShareWheelRule {
+  key: string
+  label: string
+  /** 条件值，0 = 无需条件 */
+  value: number
+  spins: number
+}
+/** 被邀请人要满足的条件：周期内充值 / 打码 ≥ value */
+export interface ShareWheelInviteCond {
+  kind: 'recharge' | 'bet'
+  value: number
+}
+export const SHARE_WHEEL_COND_LABELS = { recharge: '周期内充值金额大于等于', bet: '周期内打码金额大于等于' } as const
+export const SHARE_WHEEL_CLAIM_CONDS = ['无', '充值次数', '充值金额', '打码金额'] as const
+/**
+ * 分享转盘：后台配置照抄（导出用）。本地没有邀请关系 / 抽奖进度，算不出谁能领，测算按 每天领取次数 × 领取金额（手填，可以参考同期实际）
+ */
 export interface ShareWheelConfig {
   sharePct: number
+  /** （活动期间）邀请人数 */
+  inviteCount: number
+  inviteConds: ShareWheelInviteCond[]
+  inviteSpins: number
+  rules: ShareWheelRule[]
+  /** 设置领取金额 */
+  claimAmount: number
+  /** 达到领取金额的抽奖次数 */
+  spinsToClaim: number
+  claimCond: (typeof SHARE_WHEEL_CLAIM_CONDS)[number]
+  claimCondValue: number
+  /** 测算：每天领取次数 */
   claimsPerDay: number
-  amount: number
+  lastResult: ForecastResult | null
+  /** 固定周期的测算（导出 / 预测统计用：周俸禄上周、月俸禄上月、其他昨天） */
+  stdResult: ForecastResult | null
 }
+/** 后台现在的分享转盘规则行 */
+export const defaultShareWheelRules = (): ShareWheelRule[] => [
+  { key: 'oldKidRecharge', label: '（非活动期间邀请的）下级达成充值条件（累计）', value: 0, spins: 0 },
+  { key: 'oldKidBet', label: '（非活动期间邀请的）下级达成投注条件（累计）', value: 0, spins: 0 },
+  { key: 'kidDailyRecharge', label: '下级每日充值', value: 0, spins: 0 },
+  { key: 'kidDailyBet', label: '下级每日打码', value: 0, spins: 0 },
+  { key: 'login', label: '每日登录', value: 0, spins: 0 },
+  { key: 'register', label: '注册成功（每人一次，填 0 关闭）', value: 0, spins: 0 },
+  { key: 'firstRecharge', label: '首次充值成功（每人一次，填 0 关闭）', value: 0, spins: 0 },
+  { key: 'dailyRecharge', label: '每日充值金额大于等于', value: 0, spins: 0 },
+  { key: 'dailyBet', label: '每日投注金额大于等于', value: 0, spins: 0 },
+]
+const defaultShareWheel = (): ShareWheelConfig => ({
+  sharePct: 1,
+  inviteCount: 3,
+  inviteConds: [
+    { kind: 'recharge', value: 10_000 },
+    { kind: 'bet', value: 50_000 },
+  ],
+  inviteSpins: 1,
+  rules: defaultShareWheelRules(),
+  claimAmount: 4_000,
+  spinsToClaim: 1,
+  claimCond: '充值次数',
+  claimCondValue: 0,
+  claimsPerDay: 20,
+  lastResult: null,
+  stdResult: null,
+})
 
 /** 全民代理的游戏类别（佣金比例按类别不同） */
 export const AGENT_GAMES = [
@@ -354,7 +416,7 @@ export const defaultNewbieStages = (): NewbieTier[][] =>
   [NEWBIE_ALL, NEWBIE_ALL.slice(0, 7), NEWBIE_ALL, NEWBIE_ALL.slice(1), NEWBIE_ALL.slice(1)].map((list) => list.map(([deposit, reward]) => ({ deposit, reward })))
 
 export type VipActivityId = 'vipWeekly' | 'vipMonthly'
-export type ActivityId = VipActivityId | 'checkin' | 'patron' | 'vipUpgrade' | 'dailyBet' | 'dailyLoss' | 'dailyRecharge' | 'newbie' | 'skyBox' | 'redPacket' | 'agent' | 'rebate'
+export type ActivityId = VipActivityId | 'checkin' | 'patron' | 'vipUpgrade' | 'dailyBet' | 'dailyLoss' | 'dailyRecharge' | 'newbie' | 'skyBox' | 'redPacket' | 'agent' | 'rebate' | 'shareWheel'
 
 /**
  * 笔笔充：每笔充值送充值金额的 pct%，会员日（每周星期几）送 memberDayPct%；
@@ -375,14 +437,13 @@ export const rechargeBonusDaily = (c: ForecastConfig) => ((c.avgDailyRecharge ??
 export interface ForecastConfig {
   avgDailyRecharge: number | null
   rechargeBonus: RechargeBonusConfig
-  shareWheel: ShareWheelConfig
   /** 总充值的百分之多少做活动彩金 */
   bonusPct: number
-  activities: { vipWeekly: VipSalaryConfig; vipMonthly: VipSalaryConfig; checkin: CheckinConfig; patron: PatronConfig; vipUpgrade: VipUpgradeConfig; dailyBet: DailyBetConfig; dailyLoss: DailyBetConfig; dailyRecharge: DailyBetConfig; newbie: NewbieConfig; skyBox: SkyBoxConfig; redPacket: RedPacketConfig; agent: AgentConfig; rebate: RebateConfig }
+  activities: { vipWeekly: VipSalaryConfig; vipMonthly: VipSalaryConfig; checkin: CheckinConfig; patron: PatronConfig; vipUpgrade: VipUpgradeConfig; dailyBet: DailyBetConfig; dailyLoss: DailyBetConfig; dailyRecharge: DailyBetConfig; newbie: NewbieConfig; skyBox: SkyBoxConfig; redPacket: RedPacketConfig; agent: AgentConfig; rebate: RebateConfig; shareWheel: ShareWheelConfig }
 }
 
 /** 已做的活动工具；后面加养客等往这里加 */
-export const ACTIVITY_DEFS: { id: ActivityId; label: string; icon: string; period: 'day' | 'week' | 'month'; kind: 'vip' | 'checkin' | 'patron' | 'vipUpgrade' | 'dailyBet' | 'dailyLoss' | 'dailyRecharge' | 'newbie' | 'skyBox' | 'redPacket' | 'agent' | 'rebate' }[] = [
+export const ACTIVITY_DEFS: { id: ActivityId; label: string; icon: string; period: 'day' | 'week' | 'month'; kind: 'vip' | 'checkin' | 'patron' | 'vipUpgrade' | 'dailyBet' | 'dailyLoss' | 'dailyRecharge' | 'newbie' | 'skyBox' | 'redPacket' | 'agent' | 'rebate' | 'shareWheel' }[] = [
   { id: 'vipUpgrade', label: 'VIP升级', icon: '⬆️', period: 'day', kind: 'vipUpgrade' },
   { id: 'vipWeekly', label: 'VIP周俸禄', icon: '📅', period: 'week', kind: 'vip' },
   { id: 'vipMonthly', label: 'VIP月俸禄', icon: '🗓️', period: 'month', kind: 'vip' },
@@ -396,6 +457,7 @@ export const ACTIVITY_DEFS: { id: ActivityId; label: string; icon: string; perio
   { id: 'redPacket', label: '抢红包', icon: '🧧', period: 'day', kind: 'redPacket' },
   { id: 'agent', label: '全民代理', icon: '🤝', period: 'day', kind: 'agent' },
   { id: 'rebate', label: '返水', icon: '💧', period: 'day', kind: 'rebate' },
+  { id: 'shareWheel', label: '分享转盘', icon: '🎡', period: 'day', kind: 'shareWheel' },
 ]
 
 /** 预算按多少天算一个周期 */
@@ -448,11 +510,10 @@ const defaultConfig = (): ForecastConfig => ({
   avgDailyRecharge: null,
   bonusPct: 25,
   rechargeBonus: { sharePct: 10, pct: 2, memberDayPct: 4, memberWeekday: 4 },
-  shareWheel: { sharePct: 1, claimsPerDay: 20, amount: 4_000 },
   activities: {
     vipWeekly: defaultActivity('vipWeekly', 10),
     vipMonthly: defaultActivity('vipMonthly', 10),
-    checkin: { sharePct: 10, betField: 'bet', mode: 'streak', weeklyReset: true, days: defaultCheckinDays(), lastResult: null, stdResult: null },
+    checkin: { sharePct: 10, betField: 'bet', mode: 'streak', weeklyReset: false, resetChecked: true, days: defaultCheckinDays(), lastResult: null, stdResult: null },
     patron: {
       sharePct: 10,
       sources: ['Facebook', 'Instagram'],
@@ -466,6 +527,7 @@ const defaultConfig = (): ForecastConfig => ({
     dailyBet: { sharePct: 10, betField: 'validBet', tiers: defaultDailyBetTiers(), turnover: 3, lastResult: null, stdResult: null },
     dailyLoss: { sharePct: 10, betField: 'validBet', tiers: defaultDailyLossTiers(), turnover: 3, lastResult: null, stdResult: null },
     dailyRecharge: { sharePct: 10, betField: 'validBet', tiers: defaultDailyRechargeTiers(), turnover: 3, lastResult: null, stdResult: null },
+    shareWheel: defaultShareWheel(),
     rebate: { sharePct: 30, tiers: defaultRebateTiers(), useGame: 'slot', lastResult: null, stdResult: null },
     agent: {
       sharePct: 1,
@@ -525,7 +587,9 @@ function loadConfig(siteId: string): ForecastConfig {
       c.sharePct = num(ck.sharePct, c.sharePct)
       c.betField = ck.betField === 'validBet' ? 'validBet' : 'bet'
       c.mode = ck.mode === 'cumulative' || ck.mode === 'weekday' ? ck.mode : 'streak'
-      c.weeklyReset = ck.weeklyReset !== false
+      // 后台签到不会每周一重置（12-14 周一照样有人领第 3 ~ 7 天），以前默认勾着，旧配置读的时候改掉一次
+      c.weeklyReset = ck.resetChecked ? ck.weeklyReset === true : false
+      c.resetChecked = true
       if (Array.isArray(ck.days) && ck.days.length > 0) {
         c.days = ck.days.map((x: any) => ({
           rewardType: x?.rewardType === 'percent' ? 'percent' : 'fixed',
@@ -577,12 +641,29 @@ function loadConfig(siteId: string): ForecastConfig {
       c.lastResult = db.lastResult && typeof db.lastResult === 'object' ? db.lastResult : null
       c.stdResult = db.stdResult && typeof db.stdResult === 'object' ? db.stdResult : null
     }
-    const sw = saved.shareWheel
+    // 以前分享转盘放在预测统计里（saved.shareWheel），搬到活动里
+    const sw = saved.activities?.shareWheel ?? saved.shareWheel
     if (sw && typeof sw === 'object') {
-      const c = cfg.shareWheel
+      const c = cfg.activities.shareWheel
       c.sharePct = num(sw.sharePct, c.sharePct)
       c.claimsPerDay = num(sw.claimsPerDay, c.claimsPerDay)
-      c.amount = num(sw.amount, c.amount)
+      c.claimAmount = num(sw.claimAmount ?? sw.amount, c.claimAmount)
+      c.inviteCount = num(sw.inviteCount, c.inviteCount)
+      c.inviteSpins = num(sw.inviteSpins, c.inviteSpins)
+      c.spinsToClaim = num(sw.spinsToClaim, c.spinsToClaim)
+      c.claimCondValue = num(sw.claimCondValue, c.claimCondValue)
+      if (SHARE_WHEEL_CLAIM_CONDS.includes(sw.claimCond)) c.claimCond = sw.claimCond
+      if (Array.isArray(sw.inviteConds)) {
+        c.inviteConds = sw.inviteConds.map((x: any) => ({ kind: x?.kind === 'bet' ? 'bet' : 'recharge', value: num(x?.value, 0) }))
+      }
+      if (Array.isArray(sw.rules)) {
+        c.rules = c.rules.map((r) => {
+          const x = sw.rules.find((y: any) => y?.key === r.key)
+          return x ? { ...r, value: num(x.value, 0), spins: num(x.spins, 0) } : r
+        })
+      }
+      c.lastResult = sw.lastResult && typeof sw.lastResult === 'object' ? sw.lastResult : null
+      c.stdResult = sw.stdResult && typeof sw.stdResult === 'object' ? sw.stdResult : null
     }
     const rb2 = saved.activities?.rebate
     if (rb2) {

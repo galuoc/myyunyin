@@ -2,7 +2,7 @@ import Anthropic from '@anthropic-ai/sdk'
 
 /**
  * Tab5「AI 数据分析」的 Claude 实现：官方 SDK + 手动工具调用循环（流式 + finalMessage）。
- * - 自适应思考 + effort high：数据分析需要多步推理
+ * - 自适应思考 + effort（按接口设置的推理强度，默认 high）：数据分析需要多步推理
  * - 系统提示（含表结构）较大，开启自动提示缓存，多轮查库时只有新增部分按全价计费
  * - Opus 5.5 / Sonnet 5.5 / Fable 5.1 开启服务端拒答回退（fallbacks: "default"），被安全分类器拒绝时自动换模型重跑
  */
@@ -40,6 +40,8 @@ export interface ClaudeRunInput {
   history: { role: 'user' | 'assistant'; content: string; attachments?: ClaudeAttachment[] }[]
   tools: ClaudeToolDef[]
   maxRounds: number
+  /** 推理强度（Claude 现有模型都支持 low ~ max） */
+  effort?: 'low' | 'medium' | 'high' | 'max'
   signal?: AbortSignal
   /** 执行一次工具调用；input 已校验为对象 */
   runTool: (name: string, input: Record<string, unknown>) => Promise<{ content: string; isError: boolean }>
@@ -130,7 +132,7 @@ export async function runClaudeAnalysis(
           // 自动缓存最后一个可缓存块：每一轮都复用上一轮的前缀（系统提示 + 已有查询结果）
           cache_control: { type: 'ephemeral' },
           thinking: { type: 'adaptive' },
-          output_config: { effort: 'high' },
+          output_config: { effort: input.effort ?? 'high' },
           tools,
           // 最后一轮不再允许调用工具，让模型基于已有结果作答
           tool_choice: isLastRound ? { type: 'none' } : { type: 'auto' },

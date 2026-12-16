@@ -301,6 +301,19 @@ export class RewardRepository {
     return rows.map((r) => ({ date: String(r.d), count: Number(r.n), users: Number(r.u), amount: Number(Number(r.amt).toFixed(2)) }))
   }
 
+  /** 签到（活动领取-签到 6-13）每天每个金额实际发了几次（排除测试会员），前端按金额对回签到第几天 */
+  public checkinActual(startDate: string, endDate: string) {
+    const rows: any[] = this.db
+      .prepare(
+        `SELECT event_date AS d, prize_amount AS amt, COUNT(*) AS n FROM rewards
+         WHERE task_type = 6 AND task_son_type = 13 AND prize_amount > 0 AND event_date >= ? AND event_date <= ?
+           AND user_id NOT IN (SELECT user_id FROM users WHERE is_test = 1)
+         GROUP BY 1, 2`
+      )
+      .all(startDate, endDate)
+    return rows.map((r) => ({ date: String(r.d), amount: Number(r.amt), count: Number(r.n) }))
+  }
+
   /** 某个大类 / 小类每天实际发放：条数、人数、金额（按发放日期，排除测试会员）；返水 8-*、分享转盘 6-17 用 */
   public activityDaily(taskType: number, taskSonType: number | null, startDate: string, endDate: string) {
     const rows: any[] = this.db

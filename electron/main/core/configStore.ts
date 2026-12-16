@@ -118,6 +118,8 @@ export interface Tab5StoredAiConfig {
   model?: string
   claudeModel?: string
   extraNotes?: string
+  /** 推理强度：low / medium / high / max */
+  effort?: string
   apiKeyEnc?: string
   apiKeyPlain?: string
   claudeKeyEnc?: string

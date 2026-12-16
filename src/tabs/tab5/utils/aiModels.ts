@@ -1,4 +1,4 @@
-import type { Tab5AiProvider, Tab5AiUsage } from '../../../types/browser'
+import type { Tab5AiEffort, Tab5AiProvider, Tab5AiUsage } from '../../../types/browser'
 
 export interface ModelPreset {
   id: string
@@ -8,6 +8,23 @@ export interface ModelPreset {
   output: number
   /** 缓存命中读取单价；未给出时按输入价的 10% 估算 */
   cacheRead?: number
+  /** 推理强度支持情况（按官方模型文档，2026-12） */
+  effortNote: string
+}
+
+export const EFFORT_OPTIONS: { id: Tab5AiEffort; label: string }[] = [
+  { id: 'low', label: '低（快、便宜）' },
+  { id: 'medium', label: '中' },
+  { id: 'high', label: '高（默认）' },
+  { id: 'max', label: '最高（最准、最慢最贵）' },
+]
+
+const EFFORT_FULL = '低 / 中 / 高 / 最高 都支持'
+const EFFORT_UNSURE = '文档只写了低 / 中 / 高，没写最高；选最高时会先试 max，不支持就自动降到 xhigh、再到高'
+
+/** 某个模型的推理强度支持说明；手动输入的模型不知道，按降级处理 */
+export function effortNoteOf(model: string): string {
+  return ALL_PRESETS.find((m) => m.id === model)?.effortNote ?? '自定义模型：不清楚支持哪几档，选的档位被拒绝时会自动降级（最后不传，用模型默认）'
 }
 
 export const PROVIDERS: { id: Tab5AiProvider; label: string }[] = [
@@ -16,17 +33,18 @@ export const PROVIDERS: { id: Tab5AiProvider; label: string }[] = [
 ]
 
 export const OPENAI_PRESETS: ModelPreset[] = [
-  { id: 'gpt-6.2-astra', label: 'GPT-6.2 Astra', input: 8, output: 40 },
-  { id: 'gpt-6.2-sol', label: 'GPT-6.2 Sol', input: 2, output: 10 },
-  { id: 'gpt-6.1-terra', label: 'GPT-6.1 Terra', input: 1, output: 5 },
-  { id: 'gpt-6-luna', label: 'GPT-6 Luna', input: 0.1, output: 0.5 },
+  { id: 'gpt-6.3-astra', label: 'GPT-6.3 Astra（最新）', input: 8, output: 40, cacheRead: 0.4, effortNote: EFFORT_FULL },
+  { id: 'gpt-6.2-astra', label: 'GPT-6.2 Astra', input: 8, output: 40, effortNote: EFFORT_UNSURE },
+  { id: 'gpt-6.2-sol', label: 'GPT-6.2 Sol', input: 2, output: 10, effortNote: EFFORT_UNSURE },
+  { id: 'gpt-6.1-terra', label: 'GPT-6.1 Terra', input: 1, output: 5, effortNote: EFFORT_FULL },
+  { id: 'gpt-6-luna', label: 'GPT-6 Luna', input: 0.1, output: 0.5, effortNote: EFFORT_FULL },
 ]
 
 export const CLAUDE_PRESETS: ModelPreset[] = [
-  { id: 'claude-opus-5-5', label: 'Claude Opus 5.5（推荐）', input: 4, output: 20, cacheRead: 0.2 },
-  { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5', input: 2, output: 10, cacheRead: 0.2 },
-  { id: 'claude-haiku-5-5', label: 'Claude Haiku 5.5', input: 0.1, output: 0.5 },
-  { id: 'claude-fable-5-1', label: 'Claude Fable 5.1（最强）', input: 10, output: 50, cacheRead: 0.25 },
+  { id: 'claude-opus-5-5', label: 'Claude Opus 5.5（推荐）', input: 4, output: 20, cacheRead: 0.2, effortNote: EFFORT_FULL },
+  { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5', input: 2, output: 10, cacheRead: 0.2, effortNote: EFFORT_FULL },
+  { id: 'claude-haiku-5-5', label: 'Claude Haiku 5.5', input: 0.1, output: 0.5, effortNote: EFFORT_FULL },
+  { id: 'claude-fable-5-1', label: 'Claude Fable 5.1（最强）', input: 10, output: 50, cacheRead: 0.25, effortNote: EFFORT_FULL },
 ]
 
 export const ALL_PRESETS = [...OPENAI_PRESETS, ...CLAUDE_PRESETS]

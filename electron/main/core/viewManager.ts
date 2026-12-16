@@ -1664,6 +1664,27 @@ export class ViewManager {
     ipcMain.handle('tab5:share-save-config', (_, patch: any) => this.tab5ShareServer?.saveConfig(patch || {}) ?? null)
 
     // 窗口 6 (远程数据)：连别的电脑 Tab5 的数据共享服务，只读
+    // 活动预测 AI：用窗口 6 当前站点那套 AI 配置（Key / 模型和窗口 5 的 AI 数据分析共用），有本机库时可以查 SQL
+    const tab6AiAnalyst = () => this.tab5AiAnalysts[this.tab6Controller.getConfig().siteId]
+    ipcMain.handle('tab6:ai-get-config', () => tab6AiAnalyst().getPublicConfig())
+    ipcMain.handle('tab6:ai-save-config', (_, patch: any) =>
+      tab6AiAnalyst().saveConfig({ provider: patch?.provider, model: patch?.model, claudeModel: patch?.claudeModel })
+    )
+    ipcMain.handle('tab6:ai-stop', () => tab6AiAnalyst().stop('forecast'))
+    ipcMain.handle('tab6:ai-chat', (_, input: any) => {
+      const siteId = this.tab6Controller.getConfig().siteId
+      const ctx = this.tab5Controllers?.[siteId]?.getAiContext() ?? null
+      return this.tab5AiAnalysts[siteId].forecastChat(
+        {
+          messages: Array.isArray(input?.messages) ? input.messages : [],
+          startDate: String(input?.startDate || ''),
+          endDate: String(input?.endDate || ''),
+          forecastContext: String(input?.forecastContext || ''),
+        },
+        ctx,
+        (step) => this.notifyRendererFn('tab6:ai-step', { ...step, siteId })
+      )
+    })
     ipcMain.handle('tab6:get-config', () => this.tab6Controller.getConfig())
     ipcMain.handle('tab6:save-config', (_, patch: any) => this.tab6Controller.saveConfig(patch || {}))
     // 断开远程（useLocal）后，同样的接口改查本机 Tab5 两个站点的库与本机 Tab3 报表历史

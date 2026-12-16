@@ -696,6 +696,8 @@ export interface AppLockState {
 }
 
 export type Tab5AiProvider = 'openai' | 'claude'
+/** 推理强度（低 / 中 / 高 / 最高） */
+export type Tab5AiEffort = 'low' | 'medium' | 'high' | 'max'
 
 export interface Tab5AiPublicConfig {
   provider: Tab5AiProvider
@@ -703,6 +705,7 @@ export interface Tab5AiPublicConfig {
   model: string
   claudeModel: string
   extraNotes: string
+  effort: Tab5AiEffort
   hasApiKey: boolean
   apiKeyMasked: string
   hasClaudeKey: boolean

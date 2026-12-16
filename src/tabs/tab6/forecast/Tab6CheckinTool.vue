@@ -34,6 +34,8 @@ interface DailyUser {
 interface CheckinData {
   dailyUsers: DailyUser[]
   actualCheckin: { records: number; users: number; amount: number }
+  /** 每天每个金额实际发了几次（旧版数据端没有） */
+  actualCheckinDays?: { date: string; amount: number; count: number }[]
   syncedDays: number
   missingDays: string[]
   syncing: boolean
@@ -101,7 +103,7 @@ async function load(sync = false) {
       menu: 'forecast',
       startDate,
       endDate,
-      filters: { sync, checkin: { minRecharge: minRecharge.value, minBet: minBet.value, betField: act.value.betField } },
+      filters: { sync, checkin: { minRecharge: minRecharge.value, minBet: minBet.value, betField: act.value.betField, from: period.value[0] } },
     })
     if (startDate !== queryStart.value) return
     if (!res?.ok) {
@@ -201,6 +203,25 @@ function simulate(list: CheckinDay[], k = 1) {
   return { perDay, perDate, users, payout }
 }
 const sim = computed(() => simulate(rules.value))
+// ===== 实际（优惠明细 6-13）：金额对回签到第几天（固定金额的天才能对上，几天金额一样时算到第一个） =====
+const actual = computed(() => {
+  const perDay = rules.value.map(() => ({ count: 0, payout: 0 }))
+  const perDate = new Map<string, { count: number; payout: number }>()
+  const other = { count: 0, payout: 0 }
+  for (const r of data.value?.actualCheckinDays ?? []) {
+    const idx = rules.value.findIndex((d) => d.rewardType === 'fixed' && Number(d.amount) + (Number(d.extra) || 0) === r.amount)
+    const x = idx >= 0 ? perDay[idx] : other
+    x.count += r.count
+    x.payout += r.amount * r.count
+    const pd = perDate.get(r.date) ?? { count: 0, payout: 0 }
+    pd.count += r.count
+    pd.payout += r.amount * r.count
+    perDate.set(r.date, pd)
+  }
+  return { perDay, perDate, other, has: !!data.value?.actualCheckinDays }
+})
+const totalActualSigns = computed(() => actual.value.perDay.reduce((s, x) => s + x.count, 0) + actual.value.other.count)
+const totalActualPayout = computed(() => actual.value.perDay.reduce((s, x) => s + x.payout, 0) + actual.value.other.payout)
 const totalSigns = computed(() => sim.value.perDay.reduce((s, x) => s + x.count, 0))
 
 const periodRecharge = computed(() =>
@@ -384,9 +405,12 @@ const WEEKDAYS = ['周一', '周二', '周三', '周四', '周五', '周六', '�
               <th class="text-right">充值要求</th>
               <th class="text-right">打码要求</th>
               <th class="text-right">额外奖励</th>
-              <th class="text-right">签到次数</th>
-              <th class="text-right">派发</th>
+              <th class="text-right">测算次数</th>
+              <th class="text-right">测算派发</th>
               <th class="text-right">占派发</th>
+              <th v-if="actual.has" class="text-right" title="优惠明细 6-13，按金额对回签到第几天">实际次数</th>
+              <th v-if="actual.has" class="text-right">实际派发</th>
+              <th v-if="actual.has" class="text-right">测算 − 实际</th>
             </tr>
           </thead>
           <tbody>
@@ -405,6 +429,17 @@ const WEEKDAYS = ['周一', '周二', '周三', '周四', '周五', '周六', '�
               <td class="text-right mono">{{ formatNumberWithCommas(sim.perDay[i]?.count || 0) }}</td>
               <td class="text-right mono font-bold">{{ money(sim.perDay[i]?.payout || 0) }}</td>
               <td class="text-right mono">{{ pctText(sim.payout > 0 ? (sim.perDay[i]?.payout || 0) / sim.payout : null) }}</td>
+              <template v-if="actual.has">
+                <td class="text-right mono">{{ formatNumberWithCommas(actual.perDay[i]?.count || 0) }}</td>
+                <td class="text-right mono">{{ money(actual.perDay[i]?.payout || 0) }}</td>
+                <td class="text-right mono">{{ formatNumberWithCommas((sim.perDay[i]?.count || 0) - (actual.perDay[i]?.count || 0)) }} 次</td>
+              </template>
+            </tr>
+            <tr v-if="actual.has && actual.other.count > 0" class="fc-dim">
+              <td colspan="9" class="text-muted">实际里金额对不上任何一天的（改过规则 / 百分比奖励）</td>
+              <td class="text-right mono">{{ formatNumberWithCommas(actual.other.count) }}</td>
+              <td class="text-right mono">{{ money(actual.other.payout) }}</td>
+              <td></td>
             </tr>
           </tbody>
           <tfoot>
@@ -414,6 +449,11 @@ const WEEKDAYS = ['周一', '周二', '周三', '周四', '周五', '周六', '�
               <td class="text-right mono">{{ formatNumberWithCommas(totalSigns) }}</td>
               <td class="text-right mono">{{ money(sim.payout) }}</td>
               <td class="text-right mono">100%</td>
+              <template v-if="actual.has">
+                <td class="text-right mono">{{ formatNumberWithCommas(totalActualSigns) }}</td>
+                <td class="text-right mono">{{ money(totalActualPayout) }}</td>
+                <td class="text-right mono">{{ formatNumberWithCommas(totalSigns - totalActualSigns) }} 次</td>
+              </template>
             </tr>
           </tfoot>
         </table>
@@ -431,8 +471,10 @@ const WEEKDAYS = ['周一', '周二', '周三', '周四', '周五', '周六', '�
           <thead>
             <tr>
               <th>日期</th>
-              <th class="text-right">签到人数</th>
-              <th class="text-right">派发</th>
+              <th class="text-right">测算签到人数</th>
+              <th class="text-right">测算派发</th>
+              <th v-if="actual.has" class="text-right">实际次数</th>
+              <th v-if="actual.has" class="text-right">实际派发</th>
             </tr>
           </thead>
           <tbody>
@@ -440,6 +482,10 @@ const WEEKDAYS = ['周一', '周二', '周三', '周四', '周五', '周六', '�
               <td class="mono">{{ d }} <span class="fc-hint">{{ WEEKDAYS[weekdayIdx(d)] }}</span></td>
               <td class="text-right mono">{{ formatNumberWithCommas(v.count) }}</td>
               <td class="text-right mono">{{ money(v.payout) }}</td>
+              <template v-if="actual.has">
+                <td class="text-right mono">{{ formatNumberWithCommas(actual.perDate.get(d)?.count || 0) }}</td>
+                <td class="text-right mono">{{ money(actual.perDate.get(d)?.payout || 0) }}</td>
+              </template>
             </tr>
           </tbody>
         </table>

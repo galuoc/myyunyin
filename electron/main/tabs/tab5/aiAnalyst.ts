@@ -15,6 +15,21 @@ import { localLlama, type LocalChatMessage } from './aiProviders/localProvider'
  */
 
 export type Tab5AiProvider = 'openai' | 'claude'
+/** 推理强度：低 / 中 / 高 / 最高 */
+export type Tab5AiEffort = 'low' | 'medium' | 'high' | 'max'
+const EFFORTS: Tab5AiEffort[] = ['low', 'medium', 'high', 'max']
+const normalizeEffort = (v: unknown, fallback: Tab5AiEffort): Tab5AiEffort =>
+  EFFORTS.includes(v as Tab5AiEffort) ? (v as Tab5AiEffort) : fallback
+/**
+ * OpenAI 推理强度被模型拒绝时依次降级：GPT-6.3 Astra / 6.1 Terra / 6 Luna 文档写明支持 low ~ max，
+ * 6.2 Astra / 6.2 Sol 文档没写全（只说不支持 none），max 不行退 xhigh、再退 high，最后不传（用模型默认）
+ */
+const OPENAI_EFFORT_CHAIN: Record<Tab5AiEffort, (string | null)[]> = {
+  low: ['low', null],
+  medium: ['medium', null],
+  high: ['high', null],
+  max: ['max', 'xhigh', 'high', null],
+}
 
 export interface Tab5AiConfig {
   provider: Tab5AiProvider
@@ -23,6 +38,8 @@ export interface Tab5AiConfig {
   model: string
   claudeModel: string
   extraNotes: string
+  /** 推理强度，OpenAI 和 Claude 共用 */
+  effort: Tab5AiEffort
 }
 
 export interface Tab5AiPublicConfig extends Tab5AiConfig {
@@ -71,6 +88,7 @@ const DEFAULT_CONFIG: Tab5AiConfig = {
   model: 'gpt-6.2-sol',
   claudeModel: 'claude-opus-5-5',
   extraNotes: '',
+  effort: 'high',
 }
 
 // 提问来自 Telegram 时追加：回复显示在手机上，表格会被转成逐行卡片
@@ -115,6 +133,64 @@ const EXPORT_SCHEMA = {
   },
   required: ['sql', 'filename', 'purpose'],
   additionalProperties: false,
+}
+
+// 活动预测用：AI 提出配置改动（不直接改，交给界面确认 / 自动应用）
+const PROPOSE_NAME = 'propose_changes'
+const PROPOSE_DESCRIPTION =
+  '提出活动预测配置的修改建议（每条一个参数）。不会直接生效，界面会列出来让用户确认，或在用户开了「自动应用」时直接应用。' +
+  '只在你确定要改配置时调用，一次把所有改动放进 changes；path 必须是配置 JSON 里已有的路径。'
+const PROPOSE_SCHEMA = {
+  type: 'object' as const,
+  properties: {
+    summary: { type: 'string', description: '这批改动一句话说明（会展示给用户）' },
+    changes: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          path: {
+            type: 'string',
+            description: '从配置根开始的路径，如 bonusPct、rechargeBonus.pct、activities.skyBox.hitRate、activities.vipWeekly.rules[3].fixed',
+          },
+          value: { type: 'string', description: '新值的 JSON 写法：数字 2000、小数 0.23、布尔 true、字符串 "bet"，数组 / 对象整段替换' },
+          reason: { type: 'string', description: '为什么这么改（引用查到的数字）' },
+        },
+        required: ['path', 'value', 'reason'],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ['summary', 'changes'],
+  additionalProperties: false,
+}
+
+/** AI 提出的一条配置改动（value 是 JSON 文本，界面解析后再应用） */
+export interface Tab5AiProposal {
+  path: string
+  value: string
+  reason: string
+}
+
+function isProposeInput(input: unknown): input is { summary: string; changes: Tab5AiProposal[] } {
+  return (
+    !!input &&
+    typeof input === 'object' &&
+    typeof (input as any).summary === 'string' &&
+    Array.isArray((input as any).changes) &&
+    (input as any).changes.every((c: any) => c && typeof c.path === 'string' && typeof c.value === 'string')
+  )
+}
+
+function isToolInput(name: string, input: unknown): input is Record<string, unknown> {
+  return name === PROPOSE_NAME ? isProposeInput(input) : name === EXPORT_NAME ? isExportInput(input) : isRunSqlInput(input)
+}
+
+/** chat 的可选项：活动预测等页面换掉系统提示词、加上 propose_changes 工具，没有本地库时不给查 SQL */
+export interface Tab5AiChatOptions {
+  instructions?: string
+  propose?: boolean
+  noSql?: boolean
 }
 
 function isExportInput(input: unknown): input is { sql: string; filename: string; purpose: string } {
@@ -327,11 +403,20 @@ ${schemaText}
 ${extraNotes.trim() ? `\n## 补充业务说明（用户提供）\n${extraNotes.trim()}\n` : ''}`
 }
 
+const TOOL_DEFS = {
+  [RUN_SQL_NAME]: { description: RUN_SQL_DESCRIPTION, schema: RUN_SQL_SCHEMA },
+  [EXPORT_NAME]: { description: EXPORT_DESCRIPTION, schema: EXPORT_SCHEMA },
+  [PROPOSE_NAME]: { description: PROPOSE_DESCRIPTION, schema: PROPOSE_SCHEMA },
+} as const
+type ToolName = keyof typeof TOOL_DEFS
+
+function toolNames(opts: Tab5AiChatOptions): ToolName[] {
+  return [...(opts.noSql ? [] : [RUN_SQL_NAME, EXPORT_NAME]), ...(opts.propose ? [PROPOSE_NAME] : [])] as ToolName[]
+}
+
 // Responses API 的函数工具定义（扁平结构，不再嵌套 function 字段）
-const OPENAI_TOOLS = [
-  { type: 'function', name: RUN_SQL_NAME, description: RUN_SQL_DESCRIPTION, parameters: RUN_SQL_SCHEMA, strict: true },
-  { type: 'function', name: EXPORT_NAME, description: EXPORT_DESCRIPTION, parameters: EXPORT_SCHEMA, strict: true },
-]
+const openAiTools = (names: ToolName[]) =>
+  names.map((n) => ({ type: 'function', name: n, description: TOOL_DEFS[n].description, parameters: TOOL_DEFS[n].schema, strict: true }))
 
 // 本地 llama-server 用 Chat Completions 的工具格式（嵌套 function 字段）
 const LOCAL_TOOLS = [
@@ -418,6 +503,8 @@ export function decryptKey(enc?: string, plain?: string): string {
 export class Tab5AiAnalyst {
   // 每个会话（本机页面 'ui'、Telegram 用户 'tg:<id>'、连接测试 'test'）一个中止控制器，不同会话可以并发分析
   private sessions = new Map<string, AbortController>()
+  /** 「模型|设置的推理强度」→ 实际能用的 reasoning.effort（null = 不传），降级试过一次后记住 */
+  private openAiEffortOk = new Map<string, string | null>()
 
   /** 201 / 106 各一个实例，配置（服务商、Key、模型、补充说明）互不影响 */
   constructor(public readonly siteId: Tab1SiteId) {}
@@ -436,6 +523,7 @@ export class Tab5AiAnalyst {
       model: s.model || DEFAULT_CONFIG.model,
       claudeModel: s.claudeModel || DEFAULT_CONFIG.claudeModel,
       extraNotes: s.extraNotes ?? DEFAULT_CONFIG.extraNotes,
+      effort: normalizeEffort(s.effort, DEFAULT_CONFIG.effort),
     }
   }
 
@@ -473,6 +561,7 @@ export class Tab5AiAnalyst {
       model: String(patch.model ?? s.model ?? DEFAULT_CONFIG.model).trim() || DEFAULT_CONFIG.model,
       claudeModel: String(patch.claudeModel ?? s.claudeModel ?? DEFAULT_CONFIG.claudeModel).trim() || DEFAULT_CONFIG.claudeModel,
       extraNotes: String(patch.extraNotes ?? s.extraNotes ?? ''),
+      effort: normalizeEffort(patch.effort ?? s.effort, DEFAULT_CONFIG.effort),
     }
     if (patch.apiKey === null) {
       next.apiKeyEnc = undefined
@@ -502,20 +591,22 @@ export class Tab5AiAnalyst {
     instructions: string,
     input: any[],
     toolChoice: 'auto' | 'none' | null,
-    signal: AbortSignal
+    signal: AbortSignal,
+    tools: ToolName[] = [RUN_SQL_NAME, EXPORT_NAME]
   ): Promise<any> {
     const cfg = this.getConfig()
     const apiKey = this.getApiKey()
     if (!apiKey) throw new Error('尚未填写 OpenAI API Key')
-    const send = async (withReasoningInclude: boolean) => {
+    const send = async (withReasoningInclude: boolean, effort: string | null) => {
       const body: Record<string, any> = {
         model: cfg.model,
         instructions,
         input: withReasoningInclude ? input : input.filter((it) => it?.type !== 'reasoning'),
         store: false,
       }
-      if (toolChoice) {
-        body.tools = OPENAI_TOOLS
+      if (effort) body.reasoning = { effort }
+      if (toolChoice && tools.length) {
+        body.tools = openAiTools(tools)
         body.tool_choice = toolChoice
       }
       if (withReasoningInclude) body.include = ['reasoning.encrypted_content']
@@ -535,10 +626,21 @@ export class Tab5AiAnalyst {
       return { resp, text, json }
     }
 
-    let { resp, text, json } = await send(true)
-    if (resp.status === 400 && /encrypted|reasoning|include/i.test(String(json?.error?.message || text))) {
-      ;({ resp, text, json } = await send(false))
+    // 推理强度：之前试出来这个模型能用哪一档就直接用，否则按降级顺序试
+    const cacheKey = `${cfg.model}|${cfg.effort}`
+    const chain = this.openAiEffortOk.has(cacheKey) ? [this.openAiEffortOk.get(cacheKey)!] : OPENAI_EFFORT_CHAIN[cfg.effort]
+    let res!: Awaited<ReturnType<typeof send>>
+    for (const effort of chain) {
+      res = await send(true, effort)
+      const errMsg = String(res.json?.error?.message || res.text)
+      const effortRejected =
+        res.resp.status === 400 && (res.json?.error?.param === 'reasoning.effort' || /reasoning\.effort|effort/i.test(errMsg))
+      if (effortRejected && effort !== null) continue
+      if (res.resp.status === 400 && /encrypted|include/i.test(errMsg)) res = await send(false, effort)
+      if (res.resp.ok) this.openAiEffortOk.set(cacheKey, effort)
+      break
     }
+    const { resp, text, json } = res
     if (!resp.ok) {
       const msg = json?.error?.message || text.slice(0, 300) || resp.statusText
       throw new Error(`接口返回 HTTP ${resp.status}: ${msg}`)
@@ -606,15 +708,34 @@ export class Tab5AiAnalyst {
 
   /** 执行一次工具调用（run_sql / export_csv）：记录步骤、推送进度，返回回传给模型的内容 */
   private async runTool(
-    ctx: Tab5AiContext,
+    ctx: Tab5AiContext | null,
     sessionId: string,
     name: string,
     args: Record<string, unknown>,
     steps: Tab5AiSqlStep[],
     files: Tab5AiExportFile[],
     onStep: (step: Tab5AiSqlStep) => void,
-    maxChars = TOOL_RESULT_MAX_CHARS
+    maxChars = TOOL_RESULT_MAX_CHARS,
+    proposals?: Tab5AiProposal[]
   ): Promise<{ content: string; isError: boolean }> {
+    if (name === PROPOSE_NAME) {
+      if (!proposals || !isProposeInput(args)) return { content: JSON.stringify({ error: '参数不对' }), isError: true }
+      proposals.push(...args.changes.map((c) => ({ path: String(c.path), value: String(c.value), reason: String(c.reason || '') })))
+      const step: Tab5AiSqlStep = {
+        sql: '',
+        purpose: `💡 提出 ${args.changes.length} 条配置改动：${args.summary}`,
+        ok: true,
+        rowCount: args.changes.length,
+        truncated: false,
+        elapsedMs: 0,
+        previewColumns: [],
+        previewRows: [],
+      }
+      steps.push(step)
+      onStep(step)
+      return { content: JSON.stringify({ recorded: args.changes.length, note: '已交给用户确认，回复里说明改了什么、预计影响' }), isError: false }
+    }
+    if (!ctx) return { content: JSON.stringify({ error: '没有本地数据库，不能查询' }), isError: true }
     const sql = String(args.sql || '')
     let exportFile: Tab5AiExportFile | null = null
     let res: SqlRunResult
@@ -671,6 +792,41 @@ export class Tab5AiAnalyst {
     return { content, isError: !res.ok }
   }
 
+  /**
+   * 窗口 6 活动预测的 AI：系统提示词 = 数据分析的表结构和业务口径（有本地库时）+ 页面传来的活动规则说明、当前配置和测算结果，
+   * 多一个 propose_changes 工具让 AI 提配置改动；没有本地库（只连远程）时不能查 SQL，只按页面数据给建议
+   */
+  public forecastChat(
+    input: { messages: Tab5AiChatMessage[]; startDate: string; endDate: string; forecastContext: string },
+    ctx: Tab5AiContext | null,
+    onStep: (step: Tab5AiSqlStep) => void
+  ) {
+    const cfg = this.getConfig()
+    const base = ctx
+      ? buildSystemPrompt(ctx, input.startDate, input.endDate, cfg.extraNotes)
+      : `你是这个博彩运营后台的活动预算分析师。这台电脑没有本地数据库，不能查 SQL，只能根据下面页面给的数据回答，数据不够时直说需要用户去哪一页看。\n`
+    const instructions = `${base}
+# 你现在在「活动预测」页面
+用户在这里给每个活动配规则、按历史数据测算派发，和预算对照。你的任务：根据活动规则说明、当前配置、测算结果${ctx ? '和数据库里的实际数据' : ''}，
+回答问题、找出测算和实际对不上的原因、给出调整建议；需要改配置时调用 propose_changes（不会直接生效，用户确认后才应用）。
+
+## 要求
+- 建议要落到具体参数和数值，说明依据（引用测算 / 实际的数字），并估计改完后每天派发大概变多少、占预算多少。
+- 预算 = 平均日总充值 × 活动彩金占比 × 活动占比；各活动占比合计不要超过 100%。
+- 改规则时保持档位单调（门槛越高奖励越高），不要随便删档；后台规则是真实上线的，除非用户要求，优先调「校准参数」（命中率、领取率、系数、人均次数等）让测算贴近实际，规则本身只给建议。
+- 不确定的地方先查数据确认${ctx ? '（rewards 按 task_type / task_son_type 区分活动，拿不准时先 SELECT DISTINCT task_type, task_son_type, task_name 看看）' : ''}，不要编数字。
+- propose_changes 的 path 必须是下面配置 JSON 里已有的路径，数值类型保持一致；不能改 lastResult / stdResult。
+
+${input.forecastContext}`
+    return this.chat(
+      { messages: input.messages, startDate: input.startDate, endDate: input.endDate },
+      ctx,
+      onStep,
+      'forecast',
+      { instructions, propose: true, noSql: !ctx }
+    )
+  }
+
   public async chat(
     input: {
       messages: Tab5AiChatMessage[]
@@ -680,9 +836,10 @@ export class Tab5AiAnalyst {
       /** local = 本机 llama-server 模型；不传按接口设置里选的云端服务商 */
       engine?: 'cloud' | 'local'
     },
-    ctx: Tab5AiContext,
+    ctx: Tab5AiContext | null,
     onStep: (step: Tab5AiSqlStep) => void,
-    sessionId = 'ui'
+    sessionId = 'ui',
+    opts: Tab5AiChatOptions = {}
   ): Promise<{
     ok: boolean
     reply: string
@@ -690,6 +847,7 @@ export class Tab5AiAnalyst {
     files: Tab5AiExportFile[]
     usage: Tab5AiUsage
     model: string
+    proposals: Tab5AiProposal[]
     error?: string
   }> {
     const cfg = this.getConfig()
@@ -697,20 +855,24 @@ export class Tab5AiAnalyst {
     const isLocal = input.engine === 'local'
     let model = isLocal ? localModelLabel() : cfg.provider === 'claude' ? cfg.claudeModel : cfg.model
     const files: Tab5AiExportFile[] = []
+    const proposals: Tab5AiProposal[] = []
     if (this.sessions.has(sessionId)) {
-      return { ok: false, reply: '', steps: [], files, usage, model, error: '上一个问题还在分析中' }
+      return { ok: false, reply: '', steps: [], files, usage, model, proposals, error: '上一个问题还在分析中' }
     }
+    if (!ctx && !opts.noSql) opts = { ...opts, noSql: true }
+    const tools = toolNames(opts)
     const controller = new AbortController()
     this.sessions.set(sessionId, controller)
     const steps: Tab5AiSqlStep[] = []
     const callTool = (name: string, args: Record<string, unknown>) =>
-      this.runTool(ctx, sessionId, name, args, steps, files, onStep)
+      this.runTool(ctx, sessionId, name, args, steps, files, onStep, TOOL_RESULT_MAX_CHARS, proposals)
     const instructions =
-      buildSystemPrompt(ctx, input.startDate, input.endDate, cfg.extraNotes) +
+      (opts.instructions ?? (ctx ? buildSystemPrompt(ctx, input.startDate, input.endDate, cfg.extraNotes) : '')) +
       (input.channel === 'telegram' ? TELEGRAM_REPLY_HINT : '') +
       (isLocal ? LOCAL_MODEL_HINT : '')
     try {
       if (isLocal) {
+        if (!ctx) throw new Error('本地模型需要本地数据库')
         const messages: LocalChatMessage[] = [
           { role: 'system', content: instructions },
           ...input.messages.map((m) => toLocalMessage(m)),
@@ -729,7 +891,7 @@ export class Tab5AiAnalyst {
           if (calls.length === 0 || lastRound) {
             const reply = cleanLocalReply(msg.content)
             if (!reply && choice?.finish_reason === 'length') throw new Error('回答超过长度上限，请缩小问题范围')
-            return { ok: true, reply, steps, files, usage, model }
+            return { ok: true, reply, steps, files, usage, model, proposals }
           }
           messages.push({ role: 'assistant', content: msg.content || null, tool_calls: calls })
           for (const call of calls) {
@@ -752,7 +914,7 @@ export class Tab5AiAnalyst {
             messages.push({ role: 'tool', tool_call_id: String(call?.id || ''), content: res.content })
           }
         }
-        return { ok: false, reply: '', steps, files, usage, model, error: '查询轮次过多，已停止' }
+        return { ok: false, reply: '', steps, files, usage, model, proposals, error: '查询轮次过多，已停止' }
       }
 
       if (cfg.provider === 'claude') {
@@ -761,19 +923,16 @@ export class Tab5AiAnalyst {
         const res = await runClaudeAnalysis({
           apiKey,
           model: cfg.claudeModel,
+          effort: cfg.effort,
           system: instructions,
           history: input.messages,
-          tools: [
-            { name: RUN_SQL_NAME, description: RUN_SQL_DESCRIPTION, inputSchema: RUN_SQL_SCHEMA },
-            { name: EXPORT_NAME, description: EXPORT_DESCRIPTION, inputSchema: EXPORT_SCHEMA },
-          ],
+          tools: tools.map((n) => ({ name: n, description: TOOL_DEFS[n].description, inputSchema: TOOL_DEFS[n].schema })),
           maxRounds: MAX_TOOL_ROUNDS,
           signal: controller.signal,
-          validateToolInput: (name, args): args is Record<string, unknown> =>
-            name === EXPORT_NAME ? isExportInput(args) : isRunSqlInput(args),
+          validateToolInput: isToolInput,
           runTool: callTool,
         })
-        return { ok: true, reply: res.reply, steps, files, usage: res.usage, model: res.model }
+        return { ok: true, reply: res.reply, steps, files, usage: res.usage, model: res.model, proposals }
       }
 
       const items: any[] = input.messages.map((m) => toOpenAiInputItem(m))
@@ -783,7 +942,8 @@ export class Tab5AiAnalyst {
           instructions,
           items,
           round < MAX_TOOL_ROUNDS - 1 ? 'auto' : 'none',
-          controller.signal
+          controller.signal,
+          tools
         )
         usage.inputTokens += Number(json?.usage?.input_tokens || 0)
         usage.outputTokens += Number(json?.usage?.output_tokens || 0)
@@ -791,7 +951,7 @@ export class Tab5AiAnalyst {
         const output: any[] = json.output
         const calls = output.filter((it) => it?.type === 'function_call')
         if (calls.length === 0) {
-          return { ok: true, reply: extractOutputText(json), steps, files, usage, model }
+          return { ok: true, reply: extractOutputText(json), steps, files, usage, model, proposals }
         }
         // 上一轮的 reasoning / function_call 等 output 原样带回，再追加每个调用的结果
         items.push(...output)
@@ -802,14 +962,15 @@ export class Tab5AiAnalyst {
           } catch {
             // 参数不是合法 JSON 时按空 SQL 处理，错误会回传给模型
           }
-          const res = await callTool(String(call.name || ''), isRunSqlInput(args) ? args : { sql: '', purpose: '' })
+          const name = String(call.name || '')
+          const res = await callTool(name, isToolInput(name, args) ? args : { sql: '', purpose: '' })
           items.push({ type: 'function_call_output', call_id: call.call_id, output: res.content })
         }
       }
-      return { ok: false, reply: '', steps, files, usage, model, error: '查询轮次过多，已停止' }
+      return { ok: false, reply: '', steps, files, usage, model, proposals, error: '查询轮次过多，已停止' }
     } catch (err: any) {
-      if (err?.name === 'AbortError') return { ok: false, reply: '', steps, files, usage, model, error: '已停止' }
-      return { ok: false, reply: '', steps, files, usage, model, error: err?.message || String(err) }
+      if (err?.name === 'AbortError') return { ok: false, reply: '', steps, files, usage, model, proposals, error: '已停止' }
+      return { ok: false, reply: '', steps, files, usage, model, proposals, error: err?.message || String(err) }
     } finally {
       this.sessions.delete(sessionId)
     }

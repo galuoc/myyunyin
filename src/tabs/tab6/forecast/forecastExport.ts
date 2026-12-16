@@ -1,5 +1,5 @@
 import { buildWorksheetXml, triggerMultiSheetXlsxDownload, type ExcelCellItem } from '../../tab3/utils/excelExport'
-import { ACTIVITY_DEFS, AGENT_GAMES, REBATE_GAMES, WEEKDAY_LABELS, newbieStageLabel, rechargeBonusAvgPct, rechargeBonusDaily, PATRON_TIER_LABELS, PERIOD_DAYS, activityDailyBudgetFor, dailyBonusBudget, type ForecastConfig } from './forecastStore'
+import { ACTIVITY_DEFS, AGENT_GAMES, REBATE_GAMES, SHARE_WHEEL_COND_LABELS, WEEKDAY_LABELS, newbieStageLabel, rechargeBonusAvgPct, rechargeBonusDaily, PATRON_TIER_LABELS, PERIOD_DAYS, activityDailyBudgetFor, dailyBonusBudget, type ForecastConfig } from './forecastStore'
 
 /**
  * 活动预测导出成一个 Excel：第一页「预测汇总」（总预算 + 各活动预算和测算），第二页「VIP」（升级 / 周俸禄 / 月俸禄按等级并排），
@@ -78,30 +78,6 @@ export function exportForecastExcel(cfg: ForecastConfig, siteId: string) {
       r2(resDaily),
       P(daily > 0 ? resDaily / daily : null),
       P(rechargeBonusAvgPct(rb) / 100),
-      '',
-    ])
-  }
-  // 分享转盘：每天领取次数 × 领取金额
-  {
-    const sw = cfg.shareWheel
-    const share = Number(sw.sharePct) || 0
-    const daily = (bonusDaily * share) / 100
-    const resDaily = (Number(sw.claimsPerDay) || 0) * (Number(sw.amount) || 0)
-    sumShare += share
-    sumDaily += daily
-    sumResultDaily += resDaily
-    summaryRows.push([
-      '分享转盘',
-      P(share / 100),
-      r2(daily),
-      r2(daily),
-      '天',
-      `每天领取 ${sw.claimsPerDay} 次 × ${sw.amount}（手填）`,
-      r2(resDaily),
-      sw.claimsPerDay,
-      r2(resDaily),
-      P(daily > 0 ? resDaily / daily : null),
-      P(cfg.avgDailyRecharge ? resDaily / cfg.avgDailyRecharge : null),
       '',
     ])
   }
@@ -340,6 +316,28 @@ export function exportForecastExcel(cfg: ForecastConfig, siteId: string) {
       ),
     })
   }
+
+  // ===== 分享转盘（配置照抄后台，测算按每天领取次数手填） =====
+  const sw = cfg.activities.shareWheel
+  sheets.push({
+    name: '分享转盘',
+    xml: sheet(
+      '分享转盘规则',
+      [
+        ['占活动彩金', P(sw.sharePct / 100)],
+        ['（活动期间）邀请人数', sw.inviteCount],
+        ['被邀请人满足条件', sw.inviteConds.map((c) => `${SHARE_WHEEL_COND_LABELS[c.kind]} ${c.value}`).join('；') || '无'],
+        ['邀请达标抽奖次数', sw.inviteSpins],
+        ['设置领取金额', sw.claimAmount],
+        ['达到领取金额的抽奖次数', sw.spinsToClaim],
+        ['领取条件', sw.claimCond === '无' ? '无' : `${sw.claimCond} ${sw.claimCondValue}`],
+        ['测算', `每天领取 ${sw.claimsPerDay} 次 × ${sw.claimAmount} = ${r2(sw.claimsPerDay * sw.claimAmount)} / 天（本地算不出谁能领，手填）`],
+      ],
+      ['获得抽奖次数的规则', '条件', '抽奖次数'],
+      sw.rules.map((r): Cell[] => [r.label, r.value || '无需条件', r.spins]),
+      [44, 14, 12]
+    ),
+  })
 
   // ===== 返水 =====
   const rb = cfg.activities.rebate

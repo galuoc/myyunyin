@@ -1006,7 +1006,7 @@ export class Tab5Controller {
     endDate: string,
     sync: boolean,
     rechargeOnly = false,
-    checkin?: { minRecharge?: number; minBet?: number; betField?: string } | null,
+    checkin?: { minRecharge?: number; minBet?: number; betField?: string; from?: string } | null,
     patron = false,
     vipUpgrade?: { betField?: string } | boolean | null,
     dailyBet?: { minBet?: number; betField?: string; metric?: string } | null,
@@ -1115,7 +1115,9 @@ export class Tab5Controller {
     }
     // 签到：每个会员每天的充值 / 打码（前端按签到规则模拟），再带上这段时间实际发的签到奖励（优惠明细 6-13）对照
     if (checkin) {
-      const actual = this.db.rewards.sumByTypeAndDate(6, 13, startDate, endDate)
+      // startDate 往前多查了 14 天推签到进度，实际发放只算测算周期（from ~ endDate）
+      const from = typeof checkin.from === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(checkin.from) ? checkin.from : startDate
+      const actual = this.db.rewards.sumByTypeAndDate(6, 13, from, endDate)
       return {
         users: [],
         dailyUsers: this.db.userDailyBets.getPeriodDaily(
@@ -1126,6 +1128,7 @@ export class Tab5Controller {
           checkin.betField === 'validBet' ? 'validBet' : 'bet'
         ),
         actualCheckin: actual,
+        actualCheckinDays: this.db.rewards.checkinActual(from, endDate),
         syncedDays: synced.size,
         missingDays,
         syncing: !!this.userBetSyncing,

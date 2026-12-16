@@ -298,6 +298,15 @@ contextBridge.exposeInMainWorld('browserAPI', {
     saveConfig: (patch: any) => ipcRenderer.invoke('tab6:save-config', patch),
     getInfo: () => ipcRenderer.invoke('tab6:get-info'),
     queryAnalytics: (input: any) => ipcRenderer.invoke('tab6:query-analytics', input),
+    aiGetConfig: () => ipcRenderer.invoke('tab6:ai-get-config'),
+    aiSaveConfig: (patch: any) => ipcRenderer.invoke('tab6:ai-save-config', patch),
+    aiStop: () => ipcRenderer.invoke('tab6:ai-stop'),
+    aiChat: (input: any) => ipcRenderer.invoke('tab6:ai-chat', input),
+    onAiStep: (callback: (step: any) => void) => {
+      const listener = (_: any, step: any) => callback(step)
+      ipcRenderer.on('tab6:ai-step', listener)
+      return () => ipcRenderer.off('tab6:ai-step', listener)
+    },
     getTab3Reports: () => ipcRenderer.invoke('tab6:get-tab3-reports'),
     markTestUser: (keyword: string) => ipcRenderer.invoke('tab6:mark-test-user', keyword),
     getUsdRates: (force?: boolean) => ipcRenderer.invoke('tab6:usd-rates', force),
