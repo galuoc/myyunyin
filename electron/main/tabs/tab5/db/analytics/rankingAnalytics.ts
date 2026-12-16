@@ -24,8 +24,11 @@ const ACTIVITY_SON_LABELS: Record<number, string> = {
   55: '回归彩金',
 }
 
-/** VIP 领取（taskType=2）没有子类型，按来源文案（任务名，如「VIP领取 / VIP升级」）再拆成多行 */
-const VIP_SUB_SQL = `CASE WHEN task_type = 2 THEN task_name ELSE '' END`
+/**
+ * VIP 领取（taskType=2）没有子类型，按来源文案（任务名，如「VIP领取 / VIP升级」）再拆成多行；
+ * 打码（6-8）下面有好几个活动（每日投注、每周打码回馈…），也按任务名拆
+ */
+const SUB_SQL = `CASE WHEN task_type = 2 OR task_type = 6 AND task_son_type = 8 THEN task_name ELSE '' END`
 
 /** 没拆的「活动领取」/ 拆出来的每日任务：行名要列出实际任务名，分组时顺便收集（省掉单独扫一遍） */
 const NAMES_SQL = `json_group_array(DISTINCT CASE
@@ -70,7 +73,7 @@ export class RankingAnalytics {
       .prepare(
         `SELECT
            ${ACTIVITY_COL_KEY_SQL} AS colKey,
-           ${VIP_SUB_SQL} AS sub,
+           ${SUB_SQL} AS sub,
            COUNT(*) AS totalCount,
            SUM(CASE WHEN is_claimed = 1 THEN 1 ELSE 0 END) AS claimedCount,
            COUNT(DISTINCT user_account) AS uniqueUsers,
@@ -102,7 +105,7 @@ export class RankingAnalytics {
     const claimedRows: any[] = this.db
       .prepare(
         `SELECT ${ACTIVITY_COL_KEY_SQL} AS colKey,
-                ${VIP_SUB_SQL} AS sub,
+                ${SUB_SQL} AS sub,
                 COUNT(DISTINCT NULLIF(COALESCE(NULLIF(user_id, ''), user_account), '')) AS claimedUsers,
                 COALESCE(SUM(prize_amount), 0) AS claimedAmount,
                 ${NAMES_SQL} AS names
@@ -138,6 +141,8 @@ export class RankingAnalytics {
     const labelOf = (colKey: number, sub: string) => {
       // VIP 领取按来源文案拆：「VIP领取 / VIP升级」→「VIP领取 · VIP升级」
       if (colKey === 2 && sub) return `VIP领取 · ${sub.split('/').pop()!.trim()} (2)`
+      // 打码按活动名拆：「活动领取 / 打码 / 每日投注」→「打码 · 每日投注」
+      if (colKey === 608 && sub) return `打码 · ${sub.split('/').pop()!.trim()} (6-8)`
       const names = namesByKey.get(colKey) || []
       if (colKey === 6) return `活动领取（${names.length ? names.join('、') : '其他'}） (6)`
       if (colKey === 10) return '任务中心-每日（其他） (10)'
