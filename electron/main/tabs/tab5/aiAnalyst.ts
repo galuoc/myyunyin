@@ -500,6 +500,8 @@ export function decryptKey(enc?: string, plain?: string): string {
   return plain || ''
 }
 
+const forecastSessionId = (prefix: string, scope?: string) => `${prefix}:${String(scope || 'all').replace(/[^\w-]/g, '_')}`
+
 export class Tab5AiAnalyst {
   // 每个会话（本机页面 'ui'、Telegram 用户 'tg:<id>'、连接测试 'test'）一个中止控制器，不同会话可以并发分析
   private sessions = new Map<string, AbortController>()
@@ -797,9 +799,11 @@ export class Tab5AiAnalyst {
    * 多一个 propose_changes 工具让 AI 提配置改动；没有本地库（只连远程）时不能查 SQL，只按页面数据给建议
    */
   public forecastChat(
-    input: { messages: Tab5AiChatMessage[]; startDate: string; endDate: string; forecastContext: string },
+    input: { messages: Tab5AiChatMessage[]; startDate: string; endDate: string; forecastContext: string; scope?: string },
     ctx: Tab5AiContext | null,
-    onStep: (step: Tab5AiSqlStep) => void
+    onStep: (step: Tab5AiSqlStep) => void,
+    /** 会话前缀：本机 'forecast'，别的电脑通过共享服务来的 'remote-forecast'；每个活动一个会话，可以同时问 */
+    sessionPrefix = 'forecast'
   ) {
     const cfg = this.getConfig()
     const base = ctx
@@ -807,12 +811,12 @@ export class Tab5AiAnalyst {
       : `你是这个博彩运营后台的活动预算分析师。这台电脑没有本地数据库，不能查 SQL，只能根据下面页面给的数据回答，数据不够时直说需要用户去哪一页看。\n`
     const instructions = `${base}
 # 你现在在「活动预测」页面
-用户在这里给每个活动配规则、按历史数据测算派发，和预算对照。你的任务：根据活动规则说明、当前配置、测算结果${ctx ? '和数据库里的实际数据' : ''}，
+用户在这里给每个活动配规则、按历史数据测算派发，和预算对照；用户是在某一个活动的页面上问你的，只调整这个活动。你的任务：根据活动规则说明、当前配置、测算结果${ctx ? '和数据库里的实际数据' : ''}，
 回答问题、找出测算和实际对不上的原因、给出调整建议；需要改配置时调用 propose_changes（不会直接生效，用户确认后才应用）。
 
 ## 要求
 - 建议要落到具体参数和数值，说明依据（引用测算 / 实际的数字），并估计改完后每天派发大概变多少、占预算多少。
-- 预算 = 平均日总充值 × 活动彩金占比 × 活动占比；各活动占比合计不要超过 100%。
+- 预算 = 平均日总充值 × 活动彩金占比 × 活动占比（sharePct）；要加预算就改这个活动的 sharePct，并提醒用户各活动合计不要超过 100%。
 - 改规则时保持档位单调（门槛越高奖励越高），不要随便删档；后台规则是真实上线的，除非用户要求，优先调「校准参数」（命中率、领取率、系数、人均次数等）让测算贴近实际，规则本身只给建议。
 - 不确定的地方先查数据确认${ctx ? '（rewards 按 task_type / task_son_type 区分活动，拿不准时先 SELECT DISTINCT task_type, task_son_type, task_name 看看）' : ''}，不要编数字。
 - propose_changes 的 path 必须是下面配置 JSON 里已有的路径，数值类型保持一致；不能改 lastResult / stdResult。
@@ -822,9 +826,13 @@ ${input.forecastContext}`
       { messages: input.messages, startDate: input.startDate, endDate: input.endDate },
       ctx,
       onStep,
-      'forecast',
+      forecastSessionId(sessionPrefix, input.scope),
       { instructions, propose: true, noSql: !ctx }
     )
+  }
+
+  public stopForecast(scope?: string, sessionPrefix = 'forecast') {
+    this.stop(forecastSessionId(sessionPrefix, scope))
   }
 
   public async chat(

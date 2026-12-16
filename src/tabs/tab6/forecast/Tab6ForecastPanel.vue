@@ -37,12 +37,12 @@ import {
 const props = defineProps<{ siteId: string }>()
 const cfg = useForecastConfig(props.siteId)
 
-type SubTab = ActivityId | 'summary' | 'vip' | 'ai'
+type SubTab = ActivityId | 'summary' | 'vip'
 const tabKey = `tab6ForecastTab_${props.siteId}`
 const loadTab = (): SubTab => {
   try {
     const t = localStorage.getItem(tabKey)
-    if (t === 'summary' || t === 'vip' || t === 'ai' || ACTIVITY_DEFS.some((d) => d.id === t)) return t as SubTab
+    if (t === 'summary' || t === 'vip' || ACTIVITY_DEFS.some((d) => d.id === t)) return t as SubTab
   } catch {}
   return ACTIVITY_DEFS[0].id
 }
@@ -60,9 +60,9 @@ const isOpened = (t: SubTab) => opened.value.has(t) || tab.value === t
  * 看过 VIP 总览 / 预测统计：每个活动在后台按固定周期（周俸禄上周、月俸禄上月、其他昨天）另算一份（不显示界面），
  * 结果存 stdResult，总览、汇总和导出都用它
  */
-const stdOn = ref(tab.value === 'summary' || tab.value === 'vip' || tab.value === 'ai')
+const stdOn = ref(tab.value === 'summary' || tab.value === 'vip')
 watch(tab, (t) => {
-  if (t === 'summary' || t === 'vip' || t === 'ai') stdOn.value = true
+  if (t === 'summary' || t === 'vip') stdOn.value = true
 })
 const markOpened = (t: SubTab) => {
   opened.value.add(t)
@@ -193,7 +193,6 @@ const fmtTime = (ts: number) => {
           </button>
           <button :class="{ active: tab === 'vip' }" @click="switchTab('vip')">👑 VIP</button>
           <button :class="{ active: tab === 'summary' }" @click="switchTab('summary')">📊 预测统计</button>
-          <button :class="{ active: tab === 'ai' }" @click="markOpened('ai')">🤖 AI</button>
         </div>
         <span class="fc-hint">各活动已分配 {{ Number(totalShare.toFixed(2)) }}% 活动彩金<template v-if="totalShare > 100">，<b class="fc-bad">超过 100%</b></template></span>
       </div>
@@ -201,6 +200,8 @@ const fmtTime = (ts: number) => {
 
     <template v-for="d in ACTIVITY_DEFS" :key="d.id">
       <template v-if="isOpened(d.id)">
+        <!-- 每个活动页最上面一个 AI，只看、只改这个活动 -->
+        <Tab6ForecastAiTool v-show="tab === d.id" :site-id="siteId" :activity-id="d.id" />
         <Tab6CheckinTool v-if="d.id === 'checkin'" v-show="tab === d.id" :site-id="siteId" />
         <Tab6PatronTool v-else-if="d.id === 'patron'" v-show="tab === d.id" :site-id="siteId" />
         <Tab6VipUpgradeTool v-else-if="d.id === 'vipUpgrade'" v-show="tab === d.id" :site-id="siteId" />
@@ -233,7 +234,6 @@ const fmtTime = (ts: number) => {
       <Tab6ShareWheelTool std :site-id="siteId" />
     </template>
     <Tab6VipOverview v-if="stdOn" v-show="tab === 'vip'" :site-id="siteId" />
-    <Tab6ForecastAiTool v-if="isOpened('ai')" v-show="tab === 'ai'" :site-id="siteId" />
 
     <div v-show="tab === 'summary'" class="panel-card">
       <div class="panel-header">

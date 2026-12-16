@@ -299,8 +299,7 @@ contextBridge.exposeInMainWorld('browserAPI', {
     getInfo: () => ipcRenderer.invoke('tab6:get-info'),
     queryAnalytics: (input: any) => ipcRenderer.invoke('tab6:query-analytics', input),
     aiGetConfig: () => ipcRenderer.invoke('tab6:ai-get-config'),
-    aiSaveConfig: (patch: any) => ipcRenderer.invoke('tab6:ai-save-config', patch),
-    aiStop: () => ipcRenderer.invoke('tab6:ai-stop'),
+    aiStop: (scope: string) => ipcRenderer.invoke('tab6:ai-stop', scope),
     aiChat: (input: any) => ipcRenderer.invoke('tab6:ai-chat', input),
     onAiStep: (callback: (step: any) => void) => {
       const listener = (_: any, step: any) => callback(step)

@@ -52,6 +52,9 @@ function normalizeServerUrl(raw: string): string {
   }
 }
 
+const aiRemoteError = (err?: string) =>
+  err === '未知接口' ? '对方电脑的程序版本太旧，不支持活动预测 AI，请先更新对方的程序' : `对方电脑的 AI：${err || '没有响应'}`
+
 export class Tab6Controller {
   private readStored() {
     return readConfig().tab6RemoteConfig || {}
@@ -93,11 +96,11 @@ export class Tab6Controller {
     return this.getConfig()
   }
 
-  private async post(path: string, body: unknown): Promise<any> {
+  private async post(path: string, body: unknown, timeoutMs = TAB6_REQUEST_TIMEOUT_MS): Promise<any> {
     const { serverUrl } = this.getConfig()
     if (!serverUrl) return { ok: false, error: '还没有填写对方电脑的地址' }
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), TAB6_REQUEST_TIMEOUT_MS)
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
     try {
       const resp = await fetch(`${serverUrl}${path}`, {
         method: 'POST',
@@ -127,6 +130,23 @@ export class Tab6Controller {
 
   public queryAnalytics(input: any): Promise<any> {
     return this.post('/api/query', { siteId: this.getConfig().siteId, input })
+  }
+
+  /** 活动预测 AI 走对方电脑：对方的 AI 设置和库；旧版本程序没有这个接口 */
+  public async aiGetConfig(): Promise<any> {
+    const res = await this.post('/api/ai-config', { siteId: this.getConfig().siteId })
+    return res?.ok ? { ...res.config, remote: true } : { remote: true, error: aiRemoteError(res?.error) }
+  }
+
+  public async aiForecastChat(input: any): Promise<any> {
+    // AI 要查好几轮库、最高推理强度可能要十几分钟
+    const res = await this.post('/api/ai-forecast-chat', { siteId: this.getConfig().siteId, input }, 30 * 60_000)
+    if (res && typeof res.reply === 'string') return res
+    return { ok: false, reply: '', steps: [], files: [], proposals: [], usage: null, model: '', error: aiRemoteError(res?.error) }
+  }
+
+  public aiForecastStop(scope: string): Promise<any> {
+    return this.post('/api/ai-forecast-stop', { siteId: this.getConfig().siteId, scope })
   }
 
   public markUserAsTest(keyword: string): Promise<any> {

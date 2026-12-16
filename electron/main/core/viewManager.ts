@@ -258,6 +258,7 @@ export class ViewManager {
         {
           getControllers: () => this.tab5Controllers,
           getTab3Reports: (siteId) => this.tab3Controller.getReportHistories(siteId),
+          getAiAnalyst: (siteId) => this.tab5AiAnalysts[siteId],
         },
         (state) => notifyRenderer('tab5:share-state', state)
       )
@@ -1664,25 +1665,28 @@ export class ViewManager {
     ipcMain.handle('tab5:share-save-config', (_, patch: any) => this.tab5ShareServer?.saveConfig(patch || {}) ?? null)
 
     // 窗口 6 (远程数据)：连别的电脑 Tab5 的数据共享服务，只读
-    // 活动预测 AI：用窗口 6 当前站点那套 AI 配置（Key / 模型和窗口 5 的 AI 数据分析共用），有本机库时可以查 SQL
+    // 活动预测 AI：连远程时用对方电脑的 AI（对方的 Key / 模型 / 推理强度和库），断开远程时用本机窗口 5 的 AI 设置和本机库
     const tab6AiAnalyst = () => this.tab5AiAnalysts[this.tab6Controller.getConfig().siteId]
-    ipcMain.handle('tab6:ai-get-config', () => tab6AiAnalyst().getPublicConfig())
-    ipcMain.handle('tab6:ai-save-config', (_, patch: any) =>
-      tab6AiAnalyst().saveConfig({ provider: patch?.provider, model: patch?.model, claudeModel: patch?.claudeModel })
+    const tab6AiRemote = () => !this.tab6Controller.getConfig().useLocal
+    ipcMain.handle('tab6:ai-get-config', () =>
+      tab6AiRemote() ? this.tab6Controller.aiGetConfig() : { ...tab6AiAnalyst().getPublicConfig(), remote: false }
     )
-    ipcMain.handle('tab6:ai-stop', () => tab6AiAnalyst().stop('forecast'))
-    ipcMain.handle('tab6:ai-chat', (_, input: any) => {
+    ipcMain.handle('tab6:ai-stop', (_, scope: string) =>
+      tab6AiRemote() ? this.tab6Controller.aiForecastStop(String(scope || '')) : tab6AiAnalyst().stopForecast(String(scope || ''))
+    )
+    ipcMain.handle('tab6:ai-chat', (_, raw: any) => {
+      const input = {
+        messages: Array.isArray(raw?.messages) ? raw.messages : [],
+        startDate: String(raw?.startDate || ''),
+        endDate: String(raw?.endDate || ''),
+        forecastContext: String(raw?.forecastContext || ''),
+        scope: String(raw?.scope || ''),
+      }
+      if (tab6AiRemote()) return this.tab6Controller.aiForecastChat(input)
       const siteId = this.tab6Controller.getConfig().siteId
       const ctx = this.tab5Controllers?.[siteId]?.getAiContext() ?? null
-      return this.tab5AiAnalysts[siteId].forecastChat(
-        {
-          messages: Array.isArray(input?.messages) ? input.messages : [],
-          startDate: String(input?.startDate || ''),
-          endDate: String(input?.endDate || ''),
-          forecastContext: String(input?.forecastContext || ''),
-        },
-        ctx,
-        (step) => this.notifyRendererFn('tab6:ai-step', { ...step, siteId })
+      return this.tab5AiAnalysts[siteId].forecastChat(input, ctx, (step) =>
+        this.notifyRendererFn('tab6:ai-step', { ...step, siteId, scope: input.scope })
       )
     })
     ipcMain.handle('tab6:get-config', () => this.tab6Controller.getConfig())

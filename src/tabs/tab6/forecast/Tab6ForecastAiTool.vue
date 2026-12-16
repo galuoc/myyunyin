@@ -1,18 +1,20 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
-import type { Tab5AiProvider, Tab5AiPublicConfig, Tab5AiSqlStep, Tab5AiUsage } from '../../../types/browser'
+import type { Tab5AiPublicConfig, Tab5AiSqlStep, Tab5AiUsage } from '../../../types/browser'
 import { renderSimpleMarkdown } from '../../tab5/utils/simpleMarkdown'
-import { ALL_PRESETS, CLAUDE_PRESETS, EFFORT_OPTIONS, OPENAI_PRESETS, PROVIDERS, effortNoteOf, formatCost } from '../../tab5/utils/aiModels'
-import { addDays, todayUtc7, useForecastConfig } from './forecastStore'
+import { ALL_PRESETS, EFFORT_OPTIONS, PROVIDERS, effortNoteOf, formatCost } from '../../tab5/utils/aiModels'
+import { ACTIVITY_DEFS, addDays, todayUtc7, useForecastConfig, type ActivityId } from './forecastStore'
 import { applyChanges, buildForecastContext, checkChange, revertChanges, showValue, type AppliedChange } from './forecastAi'
 
 /**
- * 活动预测 AI：把活动规则说明、当前配置、测算结果（和本机数据库，可查 SQL）喂给 AI，让它给建议或直接调配置。
- * AI 提的改动先列出来勾选应用；开了「自动应用」就收到马上应用，都能撤销。Key / 模型和窗口 5 的 AI 数据分析共用
+ * 活动预测 AI（每个活动页最上面一个）：只把这个活动的规则说明、配置、测算结果喂给 AI（有库时 AI 自己查实际），
+ * AI 只能改这个活动的配置，改动先列出来勾选应用；开了「自动应用」就收到马上应用，都能撤销。
+ * 窗口 6 连远程时用对方电脑的 AI（对方的 Key / 模型 / 推理强度和库），断开远程时用本机窗口 5 的 AI 设置
  */
 
-const props = defineProps<{ siteId: string }>()
+const props = defineProps<{ siteId: string; activityId: ActivityId }>()
 const cfg = useForecastConfig(props.siteId)
+const def = computed(() => ACTIVITY_DEFS.find((d) => d.id === props.activityId)!)
 
 interface Proposal {
   path: string
@@ -28,33 +30,29 @@ interface Msg {
   content: string
   steps?: Tab5AiSqlStep[]
   proposals?: Proposal[]
-  usage?: Tab5AiUsage
+  usage?: Tab5AiUsage | null
   model?: string
   error?: string
 }
 
-// ===== AI 配置（服务商 / 模型） =====
-const aiCfg = ref<Tab5AiPublicConfig | null>(null)
-const provider = computed<Tab5AiProvider>(() => aiCfg.value?.provider ?? 'openai')
-const presets = computed(() => (provider.value === 'claude' ? CLAUDE_PRESETS : OPENAI_PRESETS))
-const curModel = computed(() => (provider.value === 'claude' ? aiCfg.value?.claudeModel : aiCfg.value?.model) || '')
+// ===== AI 设置（只显示，在窗口 5 改；连远程时是对方电脑的） =====
+const aiCfg = ref<(Partial<Tab5AiPublicConfig> & { remote: boolean; error?: string }) | null>(null)
+const curModel = computed(() => (aiCfg.value?.provider === 'claude' ? aiCfg.value?.claudeModel : aiCfg.value?.model) || '')
+const hasKey = computed(() => (aiCfg.value?.provider === 'claude' ? aiCfg.value?.hasClaudeKey : aiCfg.value?.hasApiKey) ?? false)
+const providerLabel = computed(() => PROVIDERS.find((p) => p.id === aiCfg.value?.provider)?.label ?? '')
 const effortLabel = computed(() => EFFORT_OPTIONS.find((e) => e.id === aiCfg.value?.effort)?.label.replace(/（.*）/, '') ?? '高')
-const hasKey = computed(() => (provider.value === 'claude' ? aiCfg.value?.hasClaudeKey : aiCfg.value?.hasApiKey) ?? false)
+const modelLabel = (id?: string) => ALL_PRESETS.find((m) => m.id === id)?.label || id || ''
 async function loadAiCfg() {
   try {
     aiCfg.value = await window.browserAPI.tab6.aiGetConfig()
-  } catch {}
-}
-async function setProvider(p: Tab5AiProvider) {
-  aiCfg.value = await window.browserAPI.tab6.aiSaveConfig({ provider: p })
-}
-async function setModel(id: string) {
-  aiCfg.value = await window.browserAPI.tab6.aiSaveConfig(provider.value === 'claude' ? { claudeModel: id } : { model: id })
+  } catch (err: any) {
+    aiCfg.value = { remote: false, error: err?.message || String(err) }
+  }
 }
 
-// ===== 对话（按站点留在内存，切页面不丢） =====
-const store = ((globalThis as any).__tab6ForecastAi ??= {}) as Record<string, { messages: Msg[]; autoApply: boolean }>
-const state = ref((store[props.siteId] ??= { messages: [], autoApply: false }))
+// ===== 对话（按站点 + 活动留在内存，切页面不丢） =====
+const store = ((globalThis as any).__tab6ForecastAi ??= {}) as Record<string, { messages: Msg[]; autoApply: boolean; open: boolean }>
+const state = ref((store[`${props.siteId}:${props.activityId}`] ??= { messages: [], autoApply: false, open: false }))
 const messages = computed(() => state.value.messages)
 const question = ref('')
 const busy = ref(false)
@@ -63,10 +61,10 @@ const listEl = ref<HTMLElement | null>(null)
 const scrollDown = () => nextTick(() => listEl.value && (listEl.value.scrollTop = listEl.value.scrollHeight))
 
 const QUICK = [
-  { label: '🩺 全面体检', text: '逐个活动对比测算和实际（查数据库同期实际派发），找出差得多的活动和原因；再看各活动测算是否超预算、预算分配是否合理，按影响大小列出建议。' },
-  { label: '🎯 校准参数', text: '查最近 14 天实际派发，把各活动的校准参数（命中率、人均次数、系数、领取率、每天领取次数等）调到让测算贴近实际，用 propose_changes 提出来。' },
-  { label: '💰 控制在预算内', text: '测算超预算的活动，在不大改玩法的前提下调整规则（门槛 / 奖励金额 / 比例）让日均派发回到预算内，说明每条改动预计省多少，用 propose_changes 提出来。' },
-  { label: '📊 重新分配预算', text: '按各活动最近的实际派发和测算，建议每个活动占活动彩金的比例（sharePct）怎么分，合计不超过 100%，用 propose_changes 提出来。' },
+  { label: '🩺 测算对不上的原因', text: '查这个活动最近 14 天的实际派发，和测算逐项对比（按档位 / 天），找出差在哪、为什么。' },
+  { label: '🎯 校准到实际', text: '查这个活动最近 14 天的实际派发，调这个活动的校准参数（命中率、人均次数、系数、领取率、每天领取次数等，没有就说明）让测算贴近实际，用 propose_changes 提出来。' },
+  { label: '💰 控制在预算内', text: '这个活动测算如果超预算，在不大改玩法的前提下调整规则（门槛 / 奖励金额 / 比例）让日均派发回到预算内，说明每条改动预计省多少，用 propose_changes 提出来；没超就说明还剩多少空间。' },
+  { label: '📈 规则优化建议', text: '从拉充值、拉打码的效果和成本看，这个活动的档位设置合理吗？给出具体的调整建议（门槛、奖励、档位间距），用 propose_changes 提出来。' },
 ]
 
 /** 发给 AI 的历史：助手消息带上提过的改动和用户有没有应用 */
@@ -84,7 +82,8 @@ async function send(text?: string) {
   const q = (text ?? question.value).trim()
   if (!q || busy.value) return
   question.value = ''
-  // 窗口 5 可能改过推理强度 / 模型，每次提问前重新读一下显示
+  state.value.open = true
+  // 窗口 5（或对方电脑）可能改过模型 / 推理强度，每次提问前重新读一下显示
   void loadAiCfg()
   messages.value.push({ role: 'user', content: q })
   busy.value = true
@@ -96,12 +95,14 @@ async function send(text?: string) {
       messages: historyForAi(),
       startDate: addDays(endDate, -29),
       endDate,
-      forecastContext: buildForecastContext(cfg.value, `站点 ${props.siteId}`),
+      forecastContext: buildForecastContext(cfg.value, `站点 ${props.siteId}`, props.activityId),
+      scope: props.activityId,
     })
-    const proposals: Proposal[] = (res.proposals ?? []).map((p) => ({ ...p, checked: true, check: checkChange(cfg.value, p), applied: null }))
-    for (const p of proposals) if (!p.check.ok) p.checked = false
-    const msg: Msg = { role: 'assistant', content: res.reply || '', steps: res.steps, proposals, usage: res.usage, model: res.model, error: res.ok ? undefined : res.error }
-    messages.value.push(msg)
+    const proposals: Proposal[] = (res.proposals ?? []).map((p) => {
+      const check = checkChange(cfg.value, p, props.activityId)
+      return { ...p, checked: check.ok, check, applied: null }
+    })
+    messages.value.push({ role: 'assistant', content: res.reply || '', steps: res.steps, proposals, usage: res.usage, model: res.model, error: res.ok ? undefined : res.error })
     if (state.value.autoApply && proposals.length) applySelected(messages.value[messages.value.length - 1])
   } catch (err: any) {
     messages.value.push({ role: 'assistant', content: '', error: err?.message || String(err) })
@@ -112,16 +113,16 @@ async function send(text?: string) {
   }
 }
 function stop() {
-  void window.browserAPI.tab6.aiStop()
+  void window.browserAPI.tab6.aiStop(props.activityId)
 }
 function clearChat() {
-  if (busy.value || !confirm('清空对话？（已应用的改动不会撤销）')) return
+  if (busy.value || !confirm('清空这个活动的 AI 对话？（已应用的改动不会撤销）')) return
   messages.value.splice(0)
 }
 
 function applySelected(m: Msg) {
   const todo = (m.proposals ?? []).filter((p) => p.checked && !p.applied?.ok)
-  const res = applyChanges(cfg.value, todo)
+  const res = applyChanges(cfg.value, todo, props.activityId)
   todo.forEach((p, i) => (p.applied = res[i]))
 }
 function undo(m: Msg) {
@@ -129,7 +130,7 @@ function undo(m: Msg) {
   revertChanges(cfg.value, done.map((p) => p.applied!))
   for (const p of done) {
     p.applied = null
-    p.check = checkChange(cfg.value, p)
+    p.check = checkChange(cfg.value, p, props.activityId)
   }
 }
 const hasApplied = (m: Msg) => !!m.proposals?.some((p) => p.applied?.ok)
@@ -139,16 +140,14 @@ let offStep: (() => void) | null = null
 onMounted(() => {
   void loadAiCfg()
   offStep = window.browserAPI.tab6.onAiStep((s) => {
-    if (busy.value && (!s.siteId || s.siteId === props.siteId)) {
+    if (busy.value && s.scope === props.activityId && (!s.siteId || s.siteId === props.siteId)) {
       liveSteps.value.push(s)
       scrollDown()
     }
   })
-  scrollDown()
 })
 onUnmounted(() => offStep?.())
 
-const modelLabel = (id?: string) => ALL_PRESETS.find((m) => m.id === id)?.label || id || ''
 function onKey(e: KeyboardEvent) {
   if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
     e.preventDefault()
@@ -158,44 +157,38 @@ function onKey(e: KeyboardEvent) {
 </script>
 
 <template>
-  <div class="fc-wrap">
-    <div class="panel-card">
-      <div class="panel-header">
-        <span>🤖 AI 建议 / 自动调整 · 活动规则说明、当前配置、测算结果和本机数据库都会给 AI</span>
-        <div class="header-tools">
-          <button class="btn-mini" :disabled="busy || !messages.length" @click="clearChat">清空对话</button>
-        </div>
-      </div>
-      <div class="fc-bar">
-        <span class="fc-label">服务商</span>
-        <select class="fc-input" :value="provider" :disabled="busy" @change="setProvider(($event.target as HTMLSelectElement).value as Tab5AiProvider)">
-          <option v-for="p in PROVIDERS" :key="p.id" :value="p.id">{{ p.label }}</option>
-        </select>
-        <span class="fc-label">模型</span>
-        <select class="fc-input" :value="curModel" :disabled="busy" @change="setModel(($event.target as HTMLSelectElement).value)">
-          <option v-if="curModel && !presets.some((m) => m.id === curModel)" :value="curModel">{{ curModel }}</option>
-          <option v-for="m in presets" :key="m.id" :value="m.id">{{ m.label }}</option>
-        </select>
-        <span class="fc-label">推理强度</span>
-        <span class="fc-hint" :title="effortNoteOf(curModel)"><b>{{ effortLabel }}</b>（跟窗口 5「AI 数据分析」接口设置走，在那里改）</span>
-        <span v-if="aiCfg && !hasKey" class="fc-hint fc-bad">还没填 {{ provider === 'claude' ? 'Claude' : 'OpenAI' }} API Key，先到窗口 5「AI 数据分析」的接口设置里填</span>
-        <label class="ai-auto fc-right" title="AI 提出的改动收到就直接应用（可以撤销）">
+  <div class="panel-card ai-card">
+    <div class="panel-header ai-head" @click="state.open = !state.open">
+      <span>
+        {{ state.open ? '▾' : '▸' }} 🤖 AI 调整 · {{ def.icon }} {{ def.label }}
+        <span class="fc-hint">（只看、只改这个活动；{{ messages.length ? `${Math.ceil(messages.length / 2)} 轮对话` : '点开提问' }}）</span>
+      </span>
+      <div class="header-tools" @click.stop>
+        <label class="ai-auto" title="AI 提出的改动收到就直接应用（可以撤销）">
           <input v-model="state.autoApply" type="checkbox" />
-          自动应用 AI 的改动
+          自动应用
         </label>
-      </div>
-      <div class="fc-bar">
-        <span class="fc-label">快捷提问</span>
-        <button v-for="q in QUICK" :key="q.label" class="btn-mini" :disabled="busy" :title="q.text" @click="send(q.text)">{{ q.label }}</button>
+        <button class="btn-mini" :disabled="busy || !messages.length" @click="clearChat">清空</button>
       </div>
     </div>
-
-    <div class="panel-card">
-      <div ref="listEl" class="ai-list">
-        <div v-if="!messages.length && !busy" class="ai-empty">
-          问 AI 关于活动预测的任何问题，比如「天降宝箱为什么测算比实际高？」「签到第 3 天奖励改多少能省 20%？」。<br />
-          AI 会看各活动的规则说明、你现在的配置和测算结果，需要时自己写 SQL 查本机数据库；要改配置会列在回答下面，勾选后应用（或打开「自动应用」）。
-        </div>
+    <template v-if="state.open">
+      <div class="fc-bar">
+        <template v-if="aiCfg?.error">
+          <span class="fc-hint fc-bad">⚠️ {{ aiCfg.error }}</span>
+        </template>
+        <template v-else-if="aiCfg">
+          <span class="fc-hint">
+            {{ aiCfg.remote ? '用对方电脑的 AI' : '用本机窗口 5 的 AI' }}：{{ providerLabel }} · <b>{{ modelLabel(curModel) }}</b> · 推理强度
+            <b :title="effortNoteOf(curModel)">{{ effortLabel }}</b>
+            （{{ aiCfg.remote ? '在对方电脑' : '在' }}窗口 5「AI 数据分析」接口设置里改）
+          </span>
+          <span v-if="!hasKey" class="fc-hint fc-bad">{{ aiCfg.remote ? '对方电脑' : '本机' }}还没填 {{ aiCfg.provider === 'claude' ? 'Claude' : 'OpenAI' }} API Key</span>
+        </template>
+      </div>
+      <div class="fc-bar">
+        <button v-for="q in QUICK" :key="q.label" class="btn-mini" :disabled="busy" :title="q.text" @click="send(q.text)">{{ q.label }}</button>
+      </div>
+      <div v-if="messages.length || busy" ref="listEl" class="ai-list">
         <div v-for="(m, i) in messages" :key="i" class="ai-msg" :class="m.role">
           <div v-if="m.role === 'user'" class="ai-bubble">{{ m.content }}</div>
           <template v-else>
@@ -211,7 +204,7 @@ function onKey(e: KeyboardEvent) {
             <div v-if="m.content" class="md ai-reply" v-html="renderSimpleMarkdown(m.content)"></div>
             <div v-if="m.proposals?.length" class="ai-props">
               <div class="ai-props-head">
-                <b>💡 AI 提的配置改动（{{ m.proposals.length }} 条）</b>
+                <b>💡 AI 提的改动（{{ m.proposals.length }} 条）</b>
                 <button class="btn-mini btn-primary" :disabled="!hasPending(m)" @click="applySelected(m)">应用勾选的</button>
                 <button class="btn-mini" :disabled="!hasApplied(m)" @click="undo(m)">撤销</button>
               </div>
@@ -228,7 +221,7 @@ function onKey(e: KeyboardEvent) {
                 <tbody>
                   <tr v-for="(p, j) in m.proposals" :key="j" :class="{ 'ai-done': p.applied?.ok }">
                     <td><input v-model="p.checked" type="checkbox" :disabled="!p.check.ok || !!p.applied?.ok" /></td>
-                    <td class="mono">{{ p.path }}</td>
+                    <td class="mono">{{ p.path.replace(`activities.${activityId}.`, '') }}</td>
                     <td class="text-right mono">{{ p.check.ok ? showValue(p.check.oldValue) : '-' }}</td>
                     <td class="text-right mono font-bold">{{ showValue(p.value) }}</td>
                     <td>
@@ -240,28 +233,43 @@ function onKey(e: KeyboardEvent) {
                   </tr>
                 </tbody>
               </table>
-              <div class="fc-hint">应用后到对应活动页点「计算」看新结果（预测统计会自动按新规则重算）。</div>
+              <div class="fc-hint">应用后在下面点「计算」看新结果。</div>
             </div>
             <div v-if="m.usage" class="fc-hint">{{ formatCost(m.model, m.usage) || modelLabel(m.model) }}</div>
           </template>
         </div>
         <div v-if="busy" class="ai-msg assistant">
-          <div class="fc-hint">🤔 {{ modelLabel(curModel) }} 分析中…</div>
+          <div class="fc-hint">🤔 {{ modelLabel(curModel) }} 分析中…{{ aiCfg?.remote ? '（对方电脑算完一起返回）' : '' }}</div>
           <div v-for="(s, j) in liveSteps" :key="j" class="ai-step" :class="{ bad: !s.ok }">{{ s.ok ? '✓' : '✗' }} {{ s.purpose }}</div>
         </div>
       </div>
       <div class="ai-input">
-        <textarea v-model="question" rows="3" class="fc-input ai-text" placeholder="问 AI（⌘ / Ctrl + Enter 发送）" :disabled="busy" @keydown="onKey"></textarea>
+        <textarea
+          v-model="question"
+          rows="2"
+          class="fc-input ai-text"
+          :placeholder="`问 AI 关于「${def.label}」的问题，比如为什么测算比实际高、怎么调能省 20%（⌘ / Ctrl + Enter 发送）`"
+          :disabled="busy"
+          @keydown="onKey"
+        ></textarea>
         <button v-if="!busy" class="btn-mini btn-primary" :disabled="!question.trim()" @click="send()">发送</button>
         <button v-else class="btn-mini" @click="stop">停止</button>
       </div>
-    </div>
+    </template>
   </div>
 </template>
 
 <style scoped src="../../tab5/styles/tab5Shared.css"></style>
 <style scoped src="./forecast.css"></style>
 <style scoped>
+.ai-card {
+  border-color: #c7d2fe;
+}
+.ai-head {
+  cursor: pointer;
+  user-select: none;
+  background: #eef2ff;
+}
 .ai-auto {
   display: inline-flex;
   align-items: center;
@@ -271,18 +279,13 @@ function onKey(e: KeyboardEvent) {
   cursor: pointer;
 }
 .ai-list {
-  max-height: 62vh;
-  min-height: 240px;
+  max-height: 45vh;
   overflow-y: auto;
-  padding: 12px 14px;
+  padding: 10px 14px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
-}
-.ai-empty {
-  color: #64748b;
-  font-size: 12.5px;
-  line-height: 1.8;
+  gap: 10px;
+  border-bottom: 1px solid #e2e8f0;
 }
 .ai-msg.user {
   align-self: flex-end;
@@ -358,7 +361,6 @@ function onKey(e: KeyboardEvent) {
   align-items: flex-end;
   gap: 8px;
   padding: 10px 14px;
-  border-top: 1px solid #e2e8f0;
 }
 .ai-text {
   flex: 1;

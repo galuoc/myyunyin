@@ -4,8 +4,6 @@ import {
   PERIOD_DAYS,
   activityDailyBudgetFor,
   dailyBonusBudget,
-  rechargeBonusAvgPct,
-  rechargeBonusDaily,
   todayUtc7,
   type ActivityId,
   type ForecastConfig,
@@ -54,9 +52,6 @@ const ACTIVITY_DOCS: Record<ActivityId, string> = {
     'claimsPerDay 手填（参考近期每天实际领取次数的中位数）；其他规则只是照抄后台配置，不参与测算。实际：rewards task_type = 6 且 task_son_type = 17。',
 }
 
-const RECHARGE_BONUS_DOC =
-  '笔笔充（rechargeBonus）：每笔充值送 pct%，每周 memberWeekday（0 = 周日）会员日送 memberDayPct%。没有工具页，每天 = 平均日总充值 × (6 × pct + memberDayPct) ÷ 7 %。实际：daily_op_reports.recharge_gift。'
-
 /** forecastStore 源码里配置类型定义那一段（带注释），AI 照着它认路径和含义 */
 const typeDefs = (() => {
   const end = storeSrc.indexOf('/** 预算按多少天算一个周期 */')
@@ -72,53 +67,46 @@ function resultText(r: ForecastResult | null): string {
   return [head, ...rows, ...((r.breakdown?.length ?? 0) > 40 ? [`    - …共 ${r.breakdown!.length} 行`] : [])].join('\n')
 }
 
-/** 去掉测算结果后的配置（结果另外列，省 token，也避免 AI 去改它） */
-function configForAi(c: ForecastConfig) {
-  const activities: Record<string, any> = {}
-  for (const [id, a] of Object.entries(c.activities)) {
-    const { lastResult: _l, stdResult: _s, ...rest } = a as any
-    activities[id] = rest
-  }
-  return { avgDailyRecharge: c.avgDailyRecharge, bonusPct: c.bonusPct, rechargeBonus: c.rechargeBonus, activities }
+/** 去掉测算结果后的这个活动配置（结果另外列，省 token，也避免 AI 去改它） */
+function activityForAi(c: ForecastConfig, id: ActivityId) {
+  const { lastResult: _l, stdResult: _s, ...rest } = c.activities[id] as any
+  return rest
 }
 
-/** 拼给 AI 的页面上下文：文档 + 类型定义 + 预算 / 测算汇总 + 当前配置 JSON */
-export function buildForecastContext(c: ForecastConfig, siteLabel: string): string {
+/** 拼给 AI 的页面上下文（只讲这一个活动）：总预算 + 活动说明 + 预算 / 测算 + 类型定义 + 这个活动的配置 JSON */
+export function buildForecastContext(c: ForecastConfig, siteLabel: string, id: ActivityId): string {
+  const d = ACTIVITY_DEFS.find((x) => x.id === id)!
+  const a = c.activities[id]
   const bonusDaily = dailyBonusBudget(c)
-  const totalShare = ACTIVITY_DEFS.reduce((s, d) => s + (Number(c.activities[d.id].sharePct) || 0), 0) + (Number(c.rechargeBonus.sharePct) || 0)
-  const summary = ACTIVITY_DEFS.map((d) => {
-    const a = c.activities[d.id]
-    const daily = activityDailyBudgetFor(c, d.id, a.stdResult)
-    return [
-      `### ${d.icon} ${d.label}（activities.${d.id}，周期 ${d.period === 'day' ? '天' : d.period === 'week' ? '周' : '月'}）`,
-      `- 占活动彩金 ${a.sharePct}% → 每天预算 ${round(daily)}，每期预算 ${round(daily * PERIOD_DAYS[d.period])}`,
-      `- 规则说明：${ACTIVITY_DOCS[d.id]}`,
-      `- 固定周期测算（周俸禄上周、月俸禄上月、其他昨天）：${resultText(a.stdResult)}`,
-      `- 用户在页面上最近一次测算：${resultText(a.lastResult)}`,
-    ].join('\n')
-  }).join('\n\n')
-  const rb = c.rechargeBonus
-  return `## 站点与总预算
+  const totalShare = ACTIVITY_DEFS.reduce((s, x) => s + (Number(c.activities[x.id].sharePct) || 0), 0) + (Number(c.rechargeBonus.sharePct) || 0)
+  const daily = activityDailyBudgetFor(c, id, a.stdResult)
+  const extra =
+    id === 'vipWeekly' || id === 'vipMonthly'
+      ? `\n- 参考：VIP升级每一级「晋级需再打码」activities.vipUpgrade.levels[i].need = ${JSON.stringify(c.activities.vipUpgrade.levels.map((l) => l.need))}，needMode = ${c.activities.vipUpgrade.needMode}（incremental 每级再打、cumulative 累计）（只读，不能改）`
+      : ''
+  return `## 本次只调整「${d.icon} ${d.label}」（activities.${id}）
+propose_changes 的 path 只能以 activities.${id}. 开头，其他活动和总预算不能改（要动就在回答里建议用户自己改）。
+
+## 站点与总预算（只读）
 - 站点：${siteLabel}，今天（UTC+7）${todayUtc7()}
-- 平均日总充值 avgDailyRecharge = ${c.avgDailyRecharge ?? '未填'}，活动彩金占比 bonusPct = ${c.bonusPct}% → 每天活动彩金 ${round(bonusDaily)}
-- 各活动（含笔笔充）已分配 ${round(totalShare)}% 活动彩金
+- 平均日总充值 ${c.avgDailyRecharge ?? '未填'} × 活动彩金占比 ${c.bonusPct}% = 每天活动彩金 ${round(bonusDaily)}
+- 所有活动（含笔笔充）已分配 ${round(totalShare)}% 活动彩金
 
-## 各活动预算、规则说明和测算结果
-${summary}
-
-### 🔁 笔笔充（rechargeBonus）
-- 占活动彩金 ${rb.sharePct}% → 每天预算 ${round((bonusDaily * (Number(rb.sharePct) || 0)) / 100)}
-- 规则说明：${RECHARGE_BONUS_DOC}
-- 按现在配置平均赠送 ${round(rechargeBonusAvgPct(rb))}% → 每天 ${round(rechargeBonusDaily(c))}
+## ${d.label}
+- 周期：${d.period === 'day' ? '天' : d.period === 'week' ? '周' : '月'}
+- 占活动彩金 ${a.sharePct}% → 每天预算 ${round(daily)}，每期预算 ${round(daily * PERIOD_DAYS[d.period])}
+- 规则说明：${ACTIVITY_DOCS[id]}${extra}
+- 用户在页面上最近一次测算：${resultText(a.lastResult)}
+- 固定周期测算（周俸禄上周、月俸禄上月、其他昨天，看过预测统计才有）：${resultText(a.stdResult)}
 
 ## 配置的类型定义（forecastStore.ts 源码，注释就是字段含义）
 \`\`\`ts
 ${typeDefs}
 \`\`\`
 
-## 当前配置 JSON（propose_changes 的 path 按这个写；测算结果已单独列在上面）
+## 这个活动当前的配置 JSON（路径前缀 activities.${id}.，测算结果已单独列在上面）
 \`\`\`json
-${JSON.stringify(configForAi(c))}
+${JSON.stringify(activityForAi(c, id))}
 \`\`\`
 `
 }
@@ -164,7 +152,13 @@ function locate(root: any, path: string): { parent: any; key: string | number } 
 }
 
 /** 先校验不改：路径存在、值是合法 JSON、类型和原来一样（数字要是有限数） */
-export function checkChange(cfg: ForecastConfig, p: { path: string; value: string }): { ok: true; oldValue: unknown; newValue: unknown } | { ok: false; error: string } {
+export function checkChange(
+  cfg: ForecastConfig,
+  p: { path: string; value: string },
+  /** 只允许改这个活动（activities.<id>.） */
+  only?: ActivityId
+): { ok: true; oldValue: unknown; newValue: unknown } | { ok: false; error: string } {
+  if (only && !String(p.path).trim().startsWith(`activities.${only}.`)) return { ok: false, error: '不是这个活动的配置' }
   const loc = locate(cfg, p.path)
   if ('error' in loc) return { ok: false, error: loc.error }
   let next: unknown
@@ -183,9 +177,9 @@ export function checkChange(cfg: ForecastConfig, p: { path: string; value: strin
 }
 
 /** 应用一批改动，返回每条结果（成功的带旧值，撤销用） */
-export function applyChanges(cfg: ForecastConfig, list: { path: string; value: string; reason: string }[]): AppliedChange[] {
+export function applyChanges(cfg: ForecastConfig, list: { path: string; value: string; reason: string }[], only?: ActivityId): AppliedChange[] {
   return list.map((p) => {
-    const chk = checkChange(cfg, p)
+    const chk = checkChange(cfg, p, only)
     if (!chk.ok) return { path: p.path, reason: p.reason, ok: false, error: chk.error }
     const loc = locate(cfg, p.path) as { parent: any; key: string | number }
     loc.parent[loc.key] = JSON.parse(JSON.stringify(chk.newValue))

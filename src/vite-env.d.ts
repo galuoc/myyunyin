@@ -511,27 +511,31 @@ export interface BrowserAPI {
       pageSize?: number
       filters?: Record<string, any>
     }) => Promise<{ ok: true; menu: string; startDate: string; endDate: string; queryMs: number; data: any } | Tab6Error>
-    /** 活动预测 AI：Key / 模型和窗口 5 的 AI 数据分析共用（按窗口 6 当前站点） */
-    aiGetConfig: () => Promise<Tab5AiPublicConfig>
-    aiSaveConfig: (patch: { provider?: Tab5AiProvider; model?: string; claudeModel?: string }) => Promise<Tab5AiPublicConfig>
-    aiStop: () => Promise<void>
+    /** 活动预测 AI：连远程时是对方电脑的 AI 设置（remote = true，不含 Key），断开远程时是本机窗口 5 的 */
+    aiGetConfig: () => Promise<
+      Partial<Tab5AiPublicConfig> & { remote: boolean; error?: string }
+    >
+    /** scope = 活动 id，每个活动一个会话 */
+    aiStop: (scope: string) => Promise<void>
     aiChat: (input: {
       messages: Tab5AiChatMessage[]
       startDate: string
       endDate: string
       /** 活动规则说明、当前配置、测算结果（拼进系统提示词） */
       forecastContext: string
+      scope: string
     }) => Promise<{
       ok: boolean
       reply: string
       steps: Tab5AiSqlStep[]
       files: Tab5AiExportFile[]
-      usage: Tab5AiUsage
+      usage: Tab5AiUsage | null
       model: string
       proposals: { path: string; value: string; reason: string }[]
       error?: string
     }>
-    onAiStep: (callback: (step: Tab5AiSqlStep & { siteId?: Tab1SiteId }) => void) => () => void
+    /** 只有用本机 AI 时有实时进度（连远程时等对方算完一起返回） */
+    onAiStep: (callback: (step: Tab5AiSqlStep & { siteId?: Tab1SiteId; scope?: string }) => void) => () => void
     getTab3Reports: () => Promise<({ ok: true } & Tab6ReportHistories) | Tab6Error>
     /** 手动把会员（账号或 ID）标成测试层级，只改 Tab5 本地库（连远程时改对方电脑的库） */
     markTestUser: (

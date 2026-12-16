@@ -8,7 +8,7 @@ import { pipeline } from 'node:stream/promises'
 import zlib from 'node:zlib'
 import { app } from 'electron'
 import { readConfig, writeConfig } from '../../core/configStore'
-import { decryptKey, encryptKey } from './aiAnalyst'
+import { decryptKey, encryptKey, type Tab5AiAnalyst } from './aiAnalyst'
 import type { Tab5Controller } from './controller'
 import { ALLOWED_SITE_IDS, isSiteAllowed, type Tab1SiteId } from '../tab1/config'
 
@@ -79,6 +79,8 @@ export interface Tab5ShareDeps {
     dataCategoryHistory: any[]
     rechargeChannelHistory: any[]
   }
+  /** 窗口 6 连过来用活动预测 AI：用这台电脑的 AI 设置（Key / 模型 / 推理强度）和这台电脑的库 */
+  getAiAnalyst: (siteId: Tab1SiteId) => Tab5AiAnalyst
 }
 
 function lanAddresses(): string[] {
@@ -354,6 +356,21 @@ export class Tab5ShareServer {
         // 窗口 6 手动把会员标成测试层级（只改对方本地库）
         case '/api/mark-test-user':
           return this.send(res, 200, controllers[siteId].markUserAsTest(String(body?.keyword || '')))
+        // 活动预测 AI：Key 只在这台电脑用，不回传；查 SQL 用这台电脑的库
+        case '/api/ai-config': {
+          const { apiKeyMasked: _a, claudeKeyMasked: _c, extraNotes: _e, baseUrl: _b, ...pub } = this.deps.getAiAnalyst(siteId).getPublicConfig()
+          return this.send(res, 200, { ok: true, config: pub })
+        }
+        case '/api/ai-forecast-chat': {
+          const result = await this.deps
+            .getAiAnalyst(siteId)
+            .forecastChat(body?.input || {}, controllers[siteId].getAiContext(), () => {}, 'remote-forecast')
+          // 导出文件在这台电脑上，对方打不开，不回传路径
+          return this.send(res, 200, { ...result, files: [] })
+        }
+        case '/api/ai-forecast-stop':
+          this.deps.getAiAnalyst(siteId).stopForecast(String(body?.scope || ''), 'remote-forecast')
+          return this.send(res, 200, { ok: true })
         case '/api/tab3-reports':
           return this.send(res, 200, { ok: true, ...this.deps.getTab3Reports(siteId) })
         // 整库同步：先 start 生成快照，轮询 status 等 ready，再 download
