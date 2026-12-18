@@ -60,6 +60,7 @@ const state = ref<Tab1ScriptState>({
 })
 
 // 卡片展开/缩小状态（全部默认缩小）
+const isVipCardExpanded = ref(false)
 const isUserPushCardExpanded = ref(false)
 const isVideoPointCardExpanded = ref(false)
 const isWithdrawCardExpanded = ref(false)
@@ -76,6 +77,112 @@ const vpFreeEpisodesInput = ref('1,2')
 const vpPointPriceInput = ref(20)
 const vpSkipConfiguredInput = ref(false)
 const isSavingVideoPointCfg = ref(false)
+
+// VIP 等级规则批量修改本地状态
+const vipFileInputRef = ref<HTMLInputElement | null>(null)
+const vipShowOnlyChanged = ref(true)
+const vipImporting = ref(false)
+
+const vipBatch = computed(() => {
+  return (
+    state.value.vipBatch || {
+      fileName: '',
+      sheetName: '',
+      currency: 0,
+      excelCount: 0,
+      serverCount: 0,
+      matchedCount: 0,
+      changedCount: 0,
+      unmatchedLevels: [],
+      rows: [],
+      isLoadingList: false,
+      isRunning: false,
+      currentIndex: 0,
+      totalToRun: 0,
+      successCount: 0,
+      failCount: 0,
+      statusText: '',
+      lastRunText: '',
+    }
+  )
+})
+
+const vipFirstTestTarget = computed(() => {
+  const rows = vipBatch.value.rows || []
+  return (
+    rows.find((r) => r.matched && r.changes.length > 0) ||
+    rows.find((r) => r.matched) ||
+    null
+  )
+})
+
+const vipDisplayedRows = computed(() => {
+  const rows = vipBatch.value.rows || []
+  if (vipShowOnlyChanged.value) {
+    return rows.filter((r) => r.changes.length > 0 || !r.matched)
+  }
+  return rows
+})
+
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer)
+  const chunkSize = 0x8000
+  let binary = ''
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize))
+  }
+  return btoa(binary)
+}
+
+function handleTriggerVipImport() {
+  if (vipBatch.value.isRunning || vipImporting.value) return
+  if (vipFileInputRef.value) {
+    vipFileInputRef.value.value = ''
+    vipFileInputRef.value.click()
+  }
+}
+
+async function handleVipFileChange(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input?.files?.[0]
+  if (!file) return
+  vipImporting.value = true
+  try {
+    const buf = await file.arrayBuffer()
+    const base64Data = arrayBufferToBase64(buf)
+    const updated = await window.browserAPI.tab1.vipImportExcel({
+      fileName: file.name,
+      base64Data,
+      currency: vipBatch.value.currency || 0,
+    })
+    syncInputsFromState(updated, false, false)
+  } finally {
+    vipImporting.value = false
+    if (input) input.value = ''
+  }
+}
+
+async function handleRefreshVipDiff() {
+  if (vipBatch.value.isRunning || vipBatch.value.isLoadingList) return
+  const updated = await window.browserAPI.tab1.vipRefreshDiff(vipBatch.value.currency || 0)
+  syncInputsFromState(updated, false, false)
+}
+
+async function handleRunVipUpdate(mode: 'test_first' | 'all_changed' | 'single', level?: number) {
+  if (vipBatch.value.isRunning || vipBatch.value.isLoadingList) return
+  const updated = await window.browserAPI.tab1.vipRunUpdate({ mode, level })
+  syncInputsFromState(updated, false, false)
+}
+
+async function handleStopVipUpdate() {
+  const updated = await window.browserAPI.tab1.vipStopUpdate()
+  syncInputsFromState(updated, false, false)
+}
+
+async function handleClearVipBatch() {
+  const updated = await window.browserAPI.tab1.vipClear()
+  syncInputsFromState(updated, false, false)
+}
 
 // 用户消息推送任务列表本地状态
 const pushTaskList = ref<Tab1UserPushTaskItem[]>([])
@@ -532,6 +639,7 @@ async function handleStopVideoPointBatch() {
 }
 
 function getLogModeLabel(mode: string): string {
+  if (mode === 'vip_update') return '👑 VIP 修改'
   if (mode === 'video_point_setting') return '🎬 影视积分设置'
   if (mode === 'new_user_push') return '📣 新用户推送'
   if (mode === 'batch_user_push') return '👥 多用户推送'
@@ -597,6 +705,222 @@ onUnmounted(() => {
       </div>
       <div class="site-switch-tip">
         快捷键 Shift+Cmd/Ctrl+S 一键切换；联动更新 Tab1 后台、Tab3 商户号与 Tab5 展示库，两套库后台均独立定时同步。
+      </div>
+    </div>
+
+    <!-- 脚本卡片 0：VIP 等级规则批量修改（导入活动预测表 → 对比差异 → 测试修改1条 / 批量更新） -->
+    <div class="card">
+      <div
+        class="card-header clickable-header"
+        @click="isVipCardExpanded = !isVipCardExpanded"
+      >
+        <div class="header-title-wrap">
+          <span class="collapse-icon" :class="{ open: isVipCardExpanded }">▶</span>
+          <div>
+            <div class="script-name">VIP 等级规则批量修改</div>
+            <div class="script-file">导入活动预测表 → 显示改动对比 → 测试改第1级 / 批量提交</div>
+          </div>
+        </div>
+        <span
+          class="status-badge"
+          :class="
+            vipBatch.isRunning
+              ? 'running'
+              : vipBatch.changedCount > 0
+                ? 'warn-badge'
+                : 'stopped'
+          "
+        >
+          <span class="dot"></span>
+          <span>{{
+            vipBatch.isRunning
+              ? `修改中 (${vipBatch.currentIndex}/${vipBatch.totalToRun})`
+              : vipBatch.excelCount > 0
+                ? `待改 ${vipBatch.changedCount} 级`
+                : '未导入'
+          }}</span>
+        </span>
+      </div>
+
+      <div v-show="isVipCardExpanded" class="card-body">
+        <input
+          ref="vipFileInputRef"
+          type="file"
+          accept=".xlsx"
+          style="display: none"
+          @change="handleVipFileChange"
+        />
+
+        <!-- 导入与刷新按钮 -->
+        <div class="vip-top-actions">
+          <button
+            type="button"
+            class="btn btn-apply"
+            :disabled="vipBatch.isRunning || vipImporting"
+            @click="handleTriggerVipImport"
+          >
+            {{ vipImporting ? '解析中...' : '📥 导入活动预测表 (.xlsx)' }}
+          </button>
+          <button
+            type="button"
+            class="btn btn-restore"
+            :disabled="vipBatch.isRunning || vipBatch.isLoadingList || vipBatch.excelCount === 0"
+            @click="handleRefreshVipDiff"
+          >
+            {{ vipBatch.isLoadingList ? '拉取中...' : '🔄 刷新后台对比' }}
+          </button>
+          <button
+            v-if="vipBatch.excelCount > 0"
+            type="button"
+            class="vip-clear-btn"
+            :disabled="vipBatch.isRunning"
+            title="清空已导入表格"
+            @click="handleClearVipBatch"
+          >
+            清空
+          </button>
+        </div>
+
+        <!-- 摘要与状态 -->
+        <div class="clock-box">
+          <div class="clock-row">
+            <span class="clock-label">导入文件</span>
+            <span class="clock-val ellipsis" :title="vipBatch.fileName">
+              {{ vipBatch.fileName || '未导入（请选择 活动预测_xxx.xlsx）' }}
+            </span>
+          </div>
+          <div v-if="vipBatch.excelCount > 0" class="clock-row">
+            <span class="clock-label">对比统计</span>
+            <span class="clock-val">
+              表格 {{ vipBatch.excelCount }} 级 ｜ 后台 {{ vipBatch.serverCount }} 级 ｜
+              匹配 {{ vipBatch.matchedCount }} 级 ｜
+              <b :style="{ color: vipBatch.changedCount > 0 ? '#fbbf24' : '#34d399' }">
+                有改动 {{ vipBatch.changedCount }} 级
+              </b>
+            </span>
+          </div>
+          <div v-if="vipBatch.unmatchedLevels.length > 0" class="clock-row">
+            <span class="clock-label">后台未匹配</span>
+            <span class="clock-val" style="color: #f87171">
+              {{ vipBatch.unmatchedLevels.map((l) => `VIP${l}`).join('、') }}
+            </span>
+          </div>
+          <div class="clock-row">
+            <span class="clock-label">当前状态</span>
+            <span class="clock-val ellipsis" :title="vipBatch.statusText">
+              {{ vipBatch.statusText || '就绪' }}
+            </span>
+          </div>
+          <div v-if="vipBatch.lastRunText" class="clock-row">
+            <span class="clock-label">上次执行</span>
+            <span class="clock-val ellipsis" :title="vipBatch.lastRunText">
+              {{ vipBatch.lastRunText }}
+            </span>
+          </div>
+        </div>
+
+        <!-- 执行控制按钮 -->
+        <div v-if="vipBatch.rows.length > 0" class="control-row">
+          <template v-if="!vipBatch.isRunning">
+            <button
+              type="button"
+              class="btn btn-restore"
+              :disabled="!vipFirstTestTarget || vipBatch.isLoadingList"
+              @click="handleRunVipUpdate('test_first')"
+            >
+              🧪 测试修改第1条 ({{
+                vipFirstTestTarget ? `VIP${vipFirstTestTarget.level}` : '无'
+              }})
+            </button>
+            <button
+              type="button"
+              class="btn btn-start"
+              :disabled="vipBatch.changedCount === 0 || vipBatch.isLoadingList"
+              @click="handleRunVipUpdate('all_changed')"
+            >
+              🚀 批量修改全部 ({{ vipBatch.changedCount }} 级)
+            </button>
+          </template>
+          <button
+            v-else
+            type="button"
+            class="btn btn-stop"
+            @click="handleStopVipUpdate"
+          >
+            停止修改 ({{ vipBatch.currentIndex }}/{{ vipBatch.totalToRun }} · 完成后停止)
+          </button>
+        </div>
+
+        <!-- 差异明细列表 -->
+        <div v-if="vipBatch.rows.length > 0" class="vip-diff-section">
+          <div class="vip-diff-toolbar">
+            <span class="vip-diff-title">改动对比明细</span>
+            <label class="vip-filter-toggle">
+              <input v-model="vipShowOnlyChanged" type="checkbox" />
+              <span>仅显示有改动 ({{ vipBatch.changedCount }})</span>
+            </label>
+          </div>
+
+          <div v-if="vipDisplayedRows.length === 0" class="vip-diff-empty">
+            所有已匹配 VIP 等级均与表格一致，无需要修改的字段。
+          </div>
+
+          <div v-else class="vip-diff-list">
+            <div
+              v-for="row in vipDisplayedRows"
+              :key="row.level"
+              class="vip-diff-item"
+              :class="{
+                changed: row.matched && row.changes.length > 0,
+                unmatched: !row.matched,
+                same: row.matched && row.changes.length === 0,
+              }"
+            >
+              <div class="vip-diff-item-head">
+                <div class="vip-diff-item-left">
+                  <span class="vip-lv-tag">VIP{{ row.level }}</span>
+                  <span v-if="row.vipAwardId !== null" class="vip-id-tag">
+                    ID:{{ row.vipAwardId }}
+                  </span>
+                  <span v-if="!row.matched" class="vip-badge-err">后台无此等级</span>
+                  <span v-else-if="row.changes.length > 0" class="vip-badge-chg">
+                    改 {{ row.changes.length }} 项
+                  </span>
+                  <span v-else class="vip-badge-ok">已一致</span>
+                  <span
+                    v-if="row.lastResult"
+                    class="vip-res-tag"
+                    :class="row.lastResult.ok ? 'ok' : 'fail'"
+                    :title="`${row.lastResult.timeText} ${row.lastResult.message}`"
+                  >
+                    {{ row.lastResult.ok ? '✓ 已提交' : '✗ 失败' }}
+                  </span>
+                </div>
+                <button
+                  v-if="row.matched && row.changes.length > 0 && !vipBatch.isRunning"
+                  type="button"
+                  class="vip-single-btn"
+                  @click="handleRunVipUpdate('single', row.level)"
+                >
+                  仅改此级
+                </button>
+              </div>
+
+              <div v-if="row.changes.length > 0" class="vip-field-grid">
+                <div
+                  v-for="chg in row.changes"
+                  :key="chg.field"
+                  class="vip-field-row"
+                >
+                  <span class="vip-field-label">{{ chg.label }}</span>
+                  <span class="vip-field-old">{{ chg.oldVal }}</span>
+                  <span class="vip-field-arrow">→</span>
+                  <span class="vip-field-new">{{ chg.newVal }}</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
 
@@ -1886,5 +2210,228 @@ onUnmounted(() => {
   font-size: 10.5px;
   line-height: 1.4;
   color: #94a3b8;
+}
+
+/* VIP 批量修改卡片 */
+.status-badge.warn-badge {
+  background: rgba(245, 158, 11, 0.16);
+  color: #fbbf24;
+  border: 1px solid rgba(245, 158, 11, 0.35);
+}
+
+.status-badge.warn-badge .dot {
+  background: #fbbf24;
+}
+
+.vip-top-actions {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.vip-top-actions .btn {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 8px;
+  font-size: 11.5px;
+}
+
+.vip-clear-btn {
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid #334155;
+  background: #0f172a;
+  color: #94a3b8;
+  font-size: 11px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.vip-clear-btn:hover:not(:disabled) {
+  border-color: #f87171;
+  color: #fca5a5;
+}
+
+.vip-diff-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.vip-diff-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: #cbd5e1;
+}
+
+.vip-diff-title {
+  font-weight: 600;
+}
+
+.vip-filter-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: #94a3b8;
+  cursor: pointer;
+  user-select: none;
+}
+
+.vip-diff-empty {
+  padding: 10px;
+  border-radius: 6px;
+  border: 1px dashed #334155;
+  background: rgba(15, 23, 42, 0.55);
+  color: #34d399;
+  font-size: 11.5px;
+  text-align: center;
+}
+
+.vip-diff-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 360px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.vip-diff-item {
+  border-radius: 7px;
+  border: 1px solid #334155;
+  background: #0f172a;
+  padding: 7px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.vip-diff-item.changed {
+  border-color: rgba(245, 158, 11, 0.4);
+}
+
+.vip-diff-item.unmatched {
+  border-color: rgba(248, 113, 113, 0.45);
+}
+
+.vip-diff-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.vip-diff-item-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.vip-lv-tag {
+  font-size: 12px;
+  font-weight: 700;
+  color: #f8fafc;
+}
+
+.vip-id-tag {
+  font-size: 10px;
+  color: #64748b;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.vip-badge-chg {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(245, 158, 11, 0.16);
+  color: #fbbf24;
+  border: 1px solid rgba(245, 158, 11, 0.35);
+}
+
+.vip-badge-ok {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(16, 185, 129, 0.14);
+  color: #34d399;
+}
+
+.vip-badge-err {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(239, 68, 68, 0.16);
+  color: #f87171;
+}
+
+.vip-res-tag {
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.vip-res-tag.ok {
+  color: #34d399;
+}
+
+.vip-res-tag.fail {
+  color: #f87171;
+}
+
+.vip-single-btn {
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid rgba(59, 130, 246, 0.45);
+  background: rgba(37, 99, 235, 0.18);
+  color: #93c5fd;
+  font-size: 10.5px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.vip-single-btn:hover {
+  background: rgba(37, 99, 235, 0.32);
+  color: #e0f2fe;
+}
+
+.vip-field-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  border-top: 1px solid rgba(51, 65, 85, 0.65);
+  padding-top: 5px;
+}
+
+.vip-field-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.vip-field-label {
+  color: #94a3b8;
+  min-width: 58px;
+  font-family: inherit;
+  flex-shrink: 0;
+}
+
+.vip-field-old {
+  color: #64748b;
+  text-decoration: line-through;
+}
+
+.vip-field-arrow {
+  color: #475569;
+}
+
+.vip-field-new {
+  color: #34d399;
+  font-weight: 600;
 }
 </style>

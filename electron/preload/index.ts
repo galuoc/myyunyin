@@ -73,6 +73,13 @@ contextBridge.exposeInMainWorld('browserAPI', {
     runVideoPointBatch: (configPatch?: any) =>
       ipcRenderer.invoke('tab1:run-video-point-batch', configPatch),
     stopVideoPointBatch: () => ipcRenderer.invoke('tab1:stop-video-point-batch'),
+    vipImportExcel: (input: { fileName: string; base64Data: string; currency?: number }) =>
+      ipcRenderer.invoke('tab1:vip-import-excel', input),
+    vipRefreshDiff: (currency?: number) => ipcRenderer.invoke('tab1:vip-refresh-diff', currency),
+    vipRunUpdate: (input?: { mode?: 'test_first' | 'all_changed' | 'single'; level?: number }) =>
+      ipcRenderer.invoke('tab1:vip-run-update', input),
+    vipStopUpdate: () => ipcRenderer.invoke('tab1:vip-stop-update'),
+    vipClear: () => ipcRenderer.invoke('tab1:vip-clear'),
     runTaskNow: (mode: 'apply' | 'restore') => ipcRenderer.invoke('tab1:run-now', mode),
     clearLogs: () => ipcRenderer.invoke('tab1:clear-logs'),
     onStateUpdated: (callback: (state: any) => void) => {

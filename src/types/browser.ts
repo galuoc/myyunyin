@@ -93,6 +93,47 @@ export interface Tab1VideoPointState {
   lastRunText: string
 }
 
+export interface Tab1VipFieldDiff {
+  field: string
+  label: string
+  oldVal: string
+  newVal: string
+}
+
+export interface Tab1VipDiffRow {
+  level: number
+  vipAwardId: number | null
+  matched: boolean
+  currency: string
+  changes: Tab1VipFieldDiff[]
+  updatePayload: Record<string, any> | null
+  lastResult?: {
+    ok: boolean
+    message: string
+    timeText: string
+  }
+}
+
+export interface Tab1VipBatchState {
+  fileName: string
+  sheetName: string
+  currency: number
+  excelCount: number
+  serverCount: number
+  matchedCount: number
+  changedCount: number
+  unmatchedLevels: number[]
+  rows: Tab1VipDiffRow[]
+  isLoadingList: boolean
+  isRunning: boolean
+  currentIndex: number
+  totalToRun: number
+  successCount: number
+  failCount: number
+  statusText: string
+  lastRunText: string
+}
+
 export interface Tab1ScriptState {
   activeSiteId?: Tab1SiteId
   enabled: boolean
@@ -122,6 +163,7 @@ export interface Tab1ScriptState {
   batchUserPushLastRunText: string
   userPushTasks: Tab1UserPushTaskItem[]
   videoPoint: Tab1VideoPointState
+  vipBatch?: Tab1VipBatchState
 }
 
 export interface Tab2RequestResult {
@@ -644,6 +686,7 @@ export type Tab5AnalyticsMenu =
   | 'rechargeTier'
   | 'sourceMembers'
   | 'depositSeq'
+  | 'withdrawChannels'
   | 'betRatio'
   | 'forecast'
   | 'sql'
