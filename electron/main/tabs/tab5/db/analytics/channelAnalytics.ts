@@ -195,6 +195,34 @@ export class ChannelAnalytics {
   }
 
   /**
+   * 提现通道明细：日期范围内每笔成功提现（按提现日期 event_date），按时间先后；页面按通道分列显示 / 导出
+   * 通道名取 channel_name，没有就用三方 ID
+   */
+  public getWithdrawChannels(startDate: string, endDate: string) {
+    const rows: any[] = this.db
+      .prepare(
+        `SELECT COALESCE(NULLIF(TRIM(channel_name), ''), NULLIF(tripartite_id, ''), '未知通道') AS channel,
+                actual_money AS amount,
+                COALESCE(NULLIF(complete_time, ''), create_time) AS time,
+                user_account AS account,
+                order_no AS orderNo
+         FROM withdraws
+         WHERE is_success = 1 AND event_date >= ? AND event_date <= ?
+         ORDER BY event_ts, order_key`
+      )
+      .all(startDate, endDate)
+    return {
+      rows: rows.map((r) => ({
+        channel: String(r.channel),
+        amount: Number(Number(r.amount ?? 0).toFixed(2)),
+        time: String(r.time ?? ''),
+        account: String(r.account ?? ''),
+        orderNo: String(r.orderNo ?? ''),
+      })),
+    }
+  }
+
+  /**
    * 首存复存转化（2存 / 3存）：首充日期在范围内的会员（按首充那天算一批），每人带注册渠道、注册来源、成功充值笔数
    * - 当天笔数 = 首充那天的成功充值笔数；累计笔数 = 首充那天起到现在的
    * - 另带范围内每天各渠道 + 来源的注册人数（算首充率用）

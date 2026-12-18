@@ -1308,8 +1308,75 @@ export const TAB1_INJECTED_SCRIPT = `
     };
   }
 
+  // ==========================================
+  // 13. VIP 等级奖励配置查询与修改 (/vipAward/list -> /vipAward/update)
+  // ==========================================
+  async function fetchVipAwardList(currency = 0) {
+    const url =
+      getBaseUrl() +
+      '/vipAward/list?currency=' +
+      encodeURIComponent(String(currency ?? 0)) +
+      '&_=' +
+      Date.now();
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json, text/javascript, */*; q=0.01',
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+        lang: 'zh-CN',
+      },
+      credentials: 'include',
+    });
+
+    if (!res.ok) {
+      throw new Error('获取 VIP 列表失败: HTTP ' + res.status);
+    }
+    const json = await res.json();
+    if (!json || json.code !== 200) {
+      throw new Error(json?.msg || '获取 VIP 列表返回异常');
+    }
+    const list = Array.isArray(json.data) ? json.data : [];
+    return {
+      ok: true,
+      list,
+      msg: json.msg || 'success',
+    };
+  }
+
+  async function updateVipAward(payload) {
+    if (!payload || !payload.vipAwardId) {
+      throw new Error('缺少 vipAwardId，无法提交 VIP 修改');
+    }
+    const res = await fetch(getBaseUrl() + '/vipAward/update', {
+      method: 'POST',
+      headers: {
+        Accept: '*/*',
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+        lang: 'zh-CN',
+      },
+      credentials: 'include',
+      body: JSON.stringify(payload),
+    });
+
+    if (!res.ok) {
+      throw new Error('修改 VIP 失败: HTTP ' + res.status);
+    }
+    const json = await res.json();
+    if (!json || json.code !== 200) {
+      throw new Error(json?.msg || '修改 VIP 返回失败');
+    }
+    return {
+      ok: true,
+      code: json.code,
+      msg: json.msg || 'success',
+      data: json.data ?? null,
+    };
+  }
+
   window.__AUTO_SCRIPT__ = {
-    version: '2.6.0',
+    version: '2.7.0',
     config: CONFIG,
     executeTask,
     runApply: (source = '手动触发') => executeTask('apply', source),
@@ -1320,6 +1387,8 @@ export const TAB1_INJECTED_SCRIPT = `
     pushToAllNewUsers,
     pushToBatchUsers,
     processVideoPointSinglePage,
+    fetchVipAwardList,
+    updateVipAward,
     showPageToast,
   };
 })();

@@ -153,6 +153,18 @@ export interface BrowserAPI {
       configPatch?: Partial<Tab1VideoPointConfig> & { actionMode?: Tab1VideoPointActionMode }
     ) => Promise<Tab1ScriptState>
     stopVideoPointBatch: () => Promise<Tab1ScriptState>
+    vipImportExcel: (input: {
+      fileName: string
+      base64Data: string
+      currency?: number
+    }) => Promise<Tab1ScriptState>
+    vipRefreshDiff: (currency?: number) => Promise<Tab1ScriptState>
+    vipRunUpdate: (input?: {
+      mode?: 'test_first' | 'all_changed' | 'single'
+      level?: number
+    }) => Promise<Tab1ScriptState>
+    vipStopUpdate: () => Promise<Tab1ScriptState>
+    vipClear: () => Promise<Tab1ScriptState>
     runTaskNow: (mode: 'apply' | 'restore') => Promise<Tab1ScriptState>
     clearLogs: () => Promise<Tab1ScriptState>
     onStateUpdated: (callback: (state: Tab1ScriptState) => void) => () => void
@@ -510,7 +522,7 @@ export interface BrowserAPI {
     }) => Promise<Tab6PublicConfig>
     getInfo: () => Promise<{ ok: true; sites: Tab5WarehouseState[] } | Tab6Error>
     queryAnalytics: (input: {
-      menu: 'overview' | 'daily' | 'sameTime' | 'orders' | 'compare' | 'channels' | 'rewards' | 'recall' | 'abuse' | 'rechargeTier' | 'retentionUsers' | 'sourceMembers' | 'depositSeq' | 'betRatio' | 'forecast'
+      menu: 'overview' | 'daily' | 'sameTime' | 'orders' | 'compare' | 'channels' | 'rewards' | 'recall' | 'abuse' | 'rechargeTier' | 'retentionUsers' | 'sourceMembers' | 'depositSeq' | 'withdrawChannels' | 'betRatio' | 'forecast'
       startDate?: string
       endDate?: string
       keyword?: string

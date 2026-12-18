@@ -6,6 +6,13 @@ import { scheduleCookieSnapshot } from '../../core/cookieStore'
 export type Tab1ThursdayMode = 'apply' | 'restore' | 'restoreOrder' | 'restoreRate'
 import { TAB1_ALL_ALLOWED_ORIGINS, type Tab1SiteId } from './config'
 import { TAB1_INJECTED_SCRIPT } from './injectedScript'
+import {
+  buildVipDiffRows,
+  parseVipExcelBuffer,
+  type VipDiffRow,
+  type VipExcelRow,
+  type VipServerItem,
+} from './vipExcelHelper'
 
 export interface UserPushTaskRecord {
   id: string
@@ -55,6 +62,8 @@ export class Tab1Controller {
   private rechargePollStartedAt = 0
   private rechargePollRunId = 0
   private shouldStopVideoPoint = false
+  private shouldStopVipBatch = false
+  private vipExcelRowsCache: VipExcelRow[] = []
   private runningPushTaskIds = new Set<string>()
   private lastUserActiveTimestamp = Date.now()
   private lastRechargePollTimestamp = 0
@@ -105,6 +114,25 @@ export class Tab1Controller {
       matchedCount: 0,
       updatedCount: 0,
       savedPageBatchCount: 0,
+      statusText: '',
+      lastRunText: '',
+    },
+    vipBatch: {
+      fileName: '',
+      sheetName: '',
+      currency: 0,
+      excelCount: 0,
+      serverCount: 0,
+      matchedCount: 0,
+      changedCount: 0,
+      unmatchedLevels: [] as number[],
+      rows: [] as VipDiffRow[],
+      isLoadingList: false,
+      isRunning: false,
+      currentIndex: 0,
+      totalToRun: 0,
+      successCount: 0,
+      failCount: 0,
       statusText: '',
       lastRunText: '',
     },
@@ -323,6 +351,7 @@ export class Tab1Controller {
       batchUserPushLastRunText: this.state.batchUserPushLastRunText,
       userPushTasks: this.state.userPushTasks,
       videoPoint: this.state.videoPoint,
+      vipBatch: this.state.vipBatch,
     }
   }
 
@@ -1064,6 +1093,313 @@ export class Tab1Controller {
     return this.getPayload()
   }
 
+  private async fetchVipServerList(currency = 0): Promise<VipServerItem[]> {
+    const wc = this.getTab1WebContents()
+    if (!wc) {
+      throw new Error('窗口1未就绪或尚未进入后台页面')
+    }
+    const injected = await this.executeWithTimeout(this.injectScript(), 10000, '脚本注入')
+    if (!injected) {
+      throw new Error(this.lastInjectError || '窗口1脚本注入失败')
+    }
+    const res = await this.executeWithTimeout(
+      wc.executeJavaScript(
+        `window.__AUTO_SCRIPT__ && window.__AUTO_SCRIPT__.fetchVipAwardList(${JSON.stringify(currency)})`,
+        true
+      ),
+      20000,
+      '获取 VIP 列表'
+    )
+    if (!res || !res.ok || !Array.isArray(res.list)) {
+      throw new Error(res?.msg || '获取 VIP 列表失败')
+    }
+    return res.list as VipServerItem[]
+  }
+
+  public async importVipExcel(input: {
+    fileName?: string
+    base64Data?: string
+    currency?: number
+  }) {
+    const vb = this.state.vipBatch
+    if (vb.isRunning) {
+      return this.getPayload()
+    }
+
+    const fileName = String(input?.fileName || '活动预测表.xlsx').trim()
+    const base64Data = String(input?.base64Data || '').trim()
+    const currency =
+      input?.currency !== undefined && Number.isFinite(Number(input.currency))
+        ? Number(input.currency)
+        : vb.currency || 0
+
+    if (!base64Data) {
+      vb.statusText = '导入失败：文件内容为空'
+      this.broadcastState()
+      return this.getPayload()
+    }
+
+    try {
+      const buf = Buffer.from(base64Data, 'base64')
+      const parsed = parseVipExcelBuffer(buf)
+      this.vipExcelRowsCache = parsed.rows
+      vb.fileName = fileName
+      vb.sheetName = parsed.sheetName
+      vb.currency = currency
+      vb.excelCount = parsed.rows.length
+      vb.statusText = `已解析「${parsed.sheetName}」共 ${parsed.rows.length} 个 VIP 等级，正在拉取后台 VIP 列表对比...`
+      vb.isLoadingList = true
+      this.broadcastState()
+
+      await this.refreshVipDiff(currency, true)
+    } catch (err: any) {
+      vb.isLoadingList = false
+      vb.statusText = `导入解析失败：${err?.message || '未知错误'}`
+      this.broadcastState()
+    }
+
+    return this.getPayload()
+  }
+
+  public async refreshVipDiff(currency?: number, keepPrevResults = false) {
+    const vb = this.state.vipBatch
+    if (vb.isRunning) {
+      return this.getPayload()
+    }
+    if (this.vipExcelRowsCache.length === 0) {
+      vb.statusText = '请先导入活动预测 Excel 表'
+      this.broadcastState()
+      return this.getPayload()
+    }
+
+    const targetCurrency =
+      currency !== undefined && Number.isFinite(Number(currency)) ? Number(currency) : vb.currency || 0
+    vb.currency = targetCurrency
+    vb.isLoadingList = true
+    vb.statusText = '正在拉取后台 VIP 列表并对比差异...'
+    this.broadcastState()
+
+    try {
+      const prevResults = keepPrevResults
+        ? new Map(vb.rows.filter((r) => r.lastResult).map((r) => [r.level, r.lastResult]))
+        : undefined
+      const serverList = await this.fetchVipServerList(targetCurrency)
+      const diff = buildVipDiffRows(this.vipExcelRowsCache, serverList, prevResults)
+      vb.serverCount = serverList.length
+      vb.matchedCount = diff.matchedCount
+      vb.changedCount = diff.changedCount
+      vb.unmatchedLevels = diff.unmatchedLevels
+      vb.rows = diff.rows
+      vb.statusText =
+        diff.changedCount > 0
+          ? `对比完成：匹配 ${diff.matchedCount}/${vb.excelCount} 个等级，其中 ${diff.changedCount} 个等级有修改`
+          : `对比完成：匹配 ${diff.matchedCount}/${vb.excelCount} 个等级，全部与表格一致（无需修改）`
+    } catch (err: any) {
+      vb.statusText = `拉取后台 VIP 列表失败：${err?.message || '未知错误'}（请确认窗口1已登录后台后点“刷新后台对比”）`
+    } finally {
+      vb.isLoadingList = false
+      this.broadcastState()
+    }
+
+    return this.getPayload()
+  }
+
+  public clearVipBatch() {
+    const vb = this.state.vipBatch
+    if (vb.isRunning) return this.getPayload()
+    this.vipExcelRowsCache = []
+    vb.fileName = ''
+    vb.sheetName = ''
+    vb.excelCount = 0
+    vb.serverCount = 0
+    vb.matchedCount = 0
+    vb.changedCount = 0
+    vb.unmatchedLevels = []
+    vb.rows = []
+    vb.currentIndex = 0
+    vb.totalToRun = 0
+    vb.successCount = 0
+    vb.failCount = 0
+    vb.statusText = ''
+    this.broadcastState()
+    return this.getPayload()
+  }
+
+  public stopVipBatch() {
+    if (this.state.vipBatch.isRunning) {
+      this.shouldStopVipBatch = true
+      this.state.vipBatch.statusText = '正在停止 VIP 修改（完成当前条后结束）...'
+      this.broadcastState()
+    }
+    return this.getPayload()
+  }
+
+  public async runVipUpdate(input: {
+    mode?: 'test_first' | 'all_changed' | 'single'
+    level?: number
+  } = {}) {
+    const vb = this.state.vipBatch
+    if (vb.isRunning) return this.getPayload()
+
+    const mode = input?.mode || 'test_first'
+    if (this.vipExcelRowsCache.length === 0 || vb.rows.length === 0) {
+      vb.statusText = '请先导入表格并完成后台对比'
+      this.broadcastState()
+      return this.getPayload()
+    }
+
+    let targets: VipDiffRow[] = []
+    if (mode === 'single' && typeof input?.level === 'number') {
+      const found = vb.rows.find((r) => r.matched && r.level === input.level && r.updatePayload)
+      if (found) targets = [found]
+    } else if (mode === 'test_first') {
+      // 测试时优先改第一个有变化的等级（通常是 VIP1），若全部一致则取第一个匹配等级
+      const firstChanged = vb.rows.find((r) => r.matched && r.changes.length > 0 && r.updatePayload)
+      const firstMatched = vb.rows.find((r) => r.matched && r.updatePayload)
+      const pick = firstChanged || firstMatched
+      if (pick) targets = [pick]
+    } else {
+      targets = vb.rows.filter((r) => r.matched && r.changes.length > 0 && r.updatePayload)
+    }
+
+    if (targets.length === 0) {
+      vb.statusText = '没有可修改的目标等级'
+      this.broadcastState()
+      return this.getPayload()
+    }
+
+    const wc = this.getTab1WebContents()
+    if (!wc) {
+      vb.statusText = '窗口1未就绪或尚未进入后台页面'
+      this.broadcastState()
+      return this.getPayload()
+    }
+
+    const injected = await this.executeWithTimeout(this.injectScript(), 10000, '脚本注入')
+    if (!injected) {
+      vb.statusText = this.lastInjectError || '窗口1脚本注入失败'
+      this.broadcastState()
+      return this.getPayload()
+    }
+
+    const sourceLabel =
+      mode === 'test_first'
+        ? `测试修改第1条 (VIP${targets[0].level})`
+        : mode === 'single'
+          ? `单条修改 (VIP${targets[0].level})`
+          : `批量修改 (${targets.length}条)`
+
+    this.shouldStopVipBatch = false
+    vb.isRunning = true
+    vb.currentIndex = 0
+    vb.totalToRun = targets.length
+    vb.successCount = 0
+    vb.failCount = 0
+    vb.statusText = `开始执行：${sourceLabel}...`
+    this.broadcastState()
+
+    const stepLogs: Array<{ name: string; ok: boolean; message: string }> = []
+    const resultMap = new Map<number, VipDiffRow['lastResult']>()
+
+    try {
+      for (let i = 0; i < targets.length; i++) {
+        if (this.shouldStopVipBatch) {
+          stepLogs.push({
+            name: '手动停止',
+            ok: true,
+            message: `已在第 ${i}/${targets.length} 条处停止`,
+          })
+          break
+        }
+
+        const row = targets[i]
+        vb.currentIndex = i + 1
+        vb.statusText = `正在修改 VIP${row.level} (vipAwardId=${row.vipAwardId}) [${i + 1}/${targets.length}]...`
+        this.broadcastState()
+
+        try {
+          const res = await this.executeWithTimeout(
+            wc.executeJavaScript(
+              `window.__AUTO_SCRIPT__ && window.__AUTO_SCRIPT__.updateVipAward(${JSON.stringify(row.updatePayload)})`,
+              true
+            ),
+            20000,
+            `修改 VIP${row.level}`
+          )
+          const ok = Boolean(res?.ok)
+          const msg = res?.msg || (ok ? '修改成功' : '修改失败')
+          if (ok) {
+            vb.successCount++
+          } else {
+            vb.failCount++
+          }
+          const rInfo = { ok, message: msg, timeText: formatNowTimeText() }
+          row.lastResult = rInfo
+          resultMap.set(row.level, rInfo)
+          const diffSummary =
+            row.changes.length > 0
+              ? row.changes.map((c) => `${c.label}:${c.oldVal}->${c.newVal}`).join('; ')
+              : '提交原值校验'
+          stepLogs.push({
+            name: `VIP${row.level} (ID:${row.vipAwardId})`,
+            ok,
+            message: `${msg} | ${diffSummary}`,
+          })
+        } catch (err: any) {
+          vb.failCount++
+          const errMsg = err?.message || '请求异常'
+          const rInfo = { ok: false, message: errMsg, timeText: formatNowTimeText() }
+          row.lastResult = rInfo
+          resultMap.set(row.level, rInfo)
+          stepLogs.push({
+            name: `VIP${row.level} (ID:${row.vipAwardId})`,
+            ok: false,
+            message: errMsg,
+          })
+        }
+
+        this.broadcastState()
+
+        if (i + 1 < targets.length && !this.shouldStopVipBatch) {
+          await new Promise((resolve) => setTimeout(resolve, 250))
+        }
+      }
+
+      const stoppedText = this.shouldStopVipBatch ? '（已手动停止）' : ''
+      vb.lastRunText = `${formatNowTimeText()} ${sourceLabel}：成功 ${vb.successCount} / 失败 ${vb.failCount}${stoppedText}`
+
+      this.state.logs.unshift({
+        ok: vb.failCount === 0,
+        mode: 'vip_update',
+        source: sourceLabel,
+        timeText: formatNowTimeText(),
+        steps: stepLogs.slice(0, 40),
+      })
+      this.state.logs = this.state.logs.slice(0, 30)
+      this.saveState()
+
+      // 提交结束后自动重新拉取一次后台 VIP 列表，验证修改是否已生效并更新差异展示
+      try {
+        const serverList = await this.fetchVipServerList(vb.currency)
+        const diff = buildVipDiffRows(this.vipExcelRowsCache, serverList, resultMap)
+        vb.serverCount = serverList.length
+        vb.matchedCount = diff.matchedCount
+        vb.changedCount = diff.changedCount
+        vb.unmatchedLevels = diff.unmatchedLevels
+        vb.rows = diff.rows
+        vb.statusText = `${sourceLabel} 完成（成功 ${vb.successCount}，失败 ${vb.failCount}），已重新拉取后台确认，剩余差异 ${diff.changedCount} 项`
+      } catch (refreshErr: any) {
+        vb.statusText = `${sourceLabel} 完成（成功 ${vb.successCount}，失败 ${vb.failCount}），自动刷新对比失败：${refreshErr?.message || '未知错误'}`
+      }
+    } finally {
+      vb.isRunning = false
+      this.shouldStopVipBatch = false
+      this.broadcastState()
+    }
+
+    return this.getPayload()
+  }
+
   public onTick(): void {
     this.checkIdleKeepAlive()
     this.checkWithdrawPushPoll(false)
@@ -1354,6 +1690,26 @@ export class Tab1Controller {
 
     ipcMain.handle('tab1:stop-video-point-batch', () => {
       return this.stopVideoPointBatch()
+    })
+
+    ipcMain.handle('tab1:vip-import-excel', async (_, input: any = {}) => {
+      return await this.importVipExcel(input)
+    })
+
+    ipcMain.handle('tab1:vip-refresh-diff', async (_, currency?: number) => {
+      return await this.refreshVipDiff(currency, false)
+    })
+
+    ipcMain.handle('tab1:vip-run-update', async (_, input: any = {}) => {
+      return await this.runVipUpdate(input)
+    })
+
+    ipcMain.handle('tab1:vip-stop-update', () => {
+      return this.stopVipBatch()
+    })
+
+    ipcMain.handle('tab1:vip-clear', () => {
+      return this.clearVipBatch()
     })
 
     ipcMain.handle('tab1:run-now', async (_, mode: 'apply' | 'restore') => {

@@ -4922,7 +4922,7 @@ export class Tab5Controller {
   }
 
   public async queryAnalytics(input: {
-    menu: 'overview' | 'daily' | 'sameTime' | 'channels' | 'rewards' | 'users' | 'orders' | 'compare' | 'recall' | 'abuse' | 'rechargeTier' | 'retentionUsers' | 'sourceMembers' | 'depositSeq' | 'betRatio' | 'forecast' | 'sql' | 'ai' | 'local' | 'telegram'
+    menu: 'overview' | 'daily' | 'sameTime' | 'channels' | 'rewards' | 'users' | 'orders' | 'compare' | 'recall' | 'abuse' | 'rechargeTier' | 'retentionUsers' | 'sourceMembers' | 'depositSeq' | 'withdrawChannels' | 'betRatio' | 'forecast' | 'sql' | 'ai' | 'local' | 'telegram'
     startDate?: string
     endDate?: string
     sortBy?: 'recharge' | 'withdraw' | 'net' | 'reward'
@@ -4977,6 +4977,9 @@ export class Tab5Controller {
         break
       case 'depositSeq':
         data = this.db.channels.getDepositSequence(startDate, endDate)
+        break
+      case 'withdrawChannels':
+        data = this.db.channels.getWithdrawChannels(startDate, endDate)
         break
       case 'betRatio': {
         const res = await this.queryBetRatio(startDate, endDate)
