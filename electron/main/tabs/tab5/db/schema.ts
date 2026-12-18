@@ -290,6 +290,13 @@ function createTablesAndMigrate(db: DatabaseSync): void {
       db.exec(`CREATE INDEX IF NOT EXISTS idx_${tbl}_order_no ON ${tbl}(order_no);`)
     }
   }
+  // 提现的转账方式（后台 financeAuditWithdrawType：1 自动转账、2 手动），0 = 没记到（加这列之前同步的单）
+  {
+    const cols = new Set((db.prepare(`PRAGMA table_info(withdraws)`).all() as any[]).map((c) => String(c.name)))
+    if (!cols.has('finance_withdraw_type')) {
+      db.exec(`ALTER TABLE withdraws ADD COLUMN finance_withdraw_type INTEGER NOT NULL DEFAULT 0;`)
+    }
+  }
   try {
     db.exec(`
       UPDATE withdraws

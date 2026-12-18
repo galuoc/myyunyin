@@ -155,6 +155,16 @@ function parseRewardSonType(raw: any): number {
   return 0
 }
 
+/** 提现转账方式：后台 financeAuditWithdrawType 1 自动转账、2 手动；没给数字时看中文文案，都没有为 0 */
+function parseFinanceWithdrawType(w: any): number {
+  const n = Number(w?.financeAuditWithdrawType)
+  if (n === 1 || n === 2) return n
+  const s = String(w?.financeAuditWithdrawTypeFormatter ?? w?.financeAuditWithdrawTypeName ?? '')
+  if (s.includes('自动')) return 1
+  if (s.includes('手动') || s.includes('人工')) return 2
+  return 0
+}
+
 function getUtc7HHMM(): string {
   const d = new Date(Date.now() + 7 * 3600 * 1000)
   const hh = String(d.getUTCHours()).padStart(2, '0')
@@ -2914,6 +2924,7 @@ export class Tab5Controller {
           withdrawType: String(
             w?.financeAuditWithdrawTypeFormatter ?? w?.withdrawType ?? ''
           ).trim(),
+          financeWithdrawType: parseFinanceWithdrawType(w),
           orderMoney,
           actualMoney: actualMoney || orderMoney,
           fee: parseMoney(w?.fee ?? w?.withdrawFee ?? w?.serviceFee),

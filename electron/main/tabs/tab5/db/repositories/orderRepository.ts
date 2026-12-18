@@ -123,9 +123,9 @@ export class OrderRepository {
     const stmt = this.db.prepare(`
       INSERT INTO withdraws (
         order_key, order_no, user_id, user_account, order_status, order_status_text, is_success,
-        tripartite_id, channel_name, withdraw_type, order_money, actual_money, fee, currency,
+        tripartite_id, channel_name, withdraw_type, finance_withdraw_type, order_money, actual_money, fee, currency,
         create_time, create_ts, complete_time, complete_ts, event_ts, event_date, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(order_key) DO UPDATE SET
         order_no = CASE WHEN excluded.order_no != '' THEN excluded.order_no ELSE withdraws.order_no END,
         user_id = excluded.user_id,
@@ -136,6 +136,7 @@ export class OrderRepository {
         tripartite_id = excluded.tripartite_id,
         channel_name = excluded.channel_name,
         withdraw_type = excluded.withdraw_type,
+        finance_withdraw_type = CASE WHEN excluded.finance_withdraw_type > 0 THEN excluded.finance_withdraw_type ELSE withdraws.finance_withdraw_type END,
         order_money = excluded.order_money,
         actual_money = excluded.actual_money,
         fee = excluded.fee,
@@ -178,6 +179,7 @@ export class OrderRepository {
           r.tripartiteId,
           r.channelName,
           r.withdrawType,
+          r.financeWithdrawType || 0,
           r.orderMoney,
           r.actualMoney,
           r.fee,

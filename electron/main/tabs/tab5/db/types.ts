@@ -72,6 +72,8 @@ export interface Tab5WithdrawRecord {
   tripartiteId: string
   channelName: string
   withdrawType: string
+  /** 后台 financeAuditWithdrawType：1 自动转账、2 手动，0 = 没给 */
+  financeWithdrawType: number
   orderMoney: number
   actualMoney: number
   fee: number

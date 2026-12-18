@@ -205,7 +205,8 @@ export class ChannelAnalytics {
                 actual_money AS amount,
                 COALESCE(NULLIF(complete_time, ''), create_time) AS time,
                 user_account AS account,
-                order_no AS orderNo
+                order_no AS orderNo,
+                finance_withdraw_type AS transferType
          FROM withdraws
          WHERE is_success = 1 AND event_date >= ? AND event_date <= ?
          ORDER BY event_ts, order_key`
@@ -218,6 +219,8 @@ export class ChannelAnalytics {
         time: String(r.time ?? ''),
         account: String(r.account ?? ''),
         orderNo: String(r.orderNo ?? ''),
+        /** 1 自动转账、2 手动、0 没记到 */
+        transferType: Number(r.transferType) || 0,
       })),
     }
   }
