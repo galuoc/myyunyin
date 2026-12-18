@@ -2442,6 +2442,133 @@ export class Tab5Controller {
     }
   }
 
+  /** 养客记录每天的总条数缓存（key = agentId|日期）：今天 30 秒，往日 30 分钟 */
+  private patronDayTotalCache = new Map<string, { total: number; at: number }>()
+
+  /** 单日拉取 /v2/user/getUserPatronControlLogList 一页（后端限制查询时间范围不能超过 1 天） */
+  private async fetchPatronDayPage(
+    day: string,
+    page: number,
+    size: number
+  ): Promise<{ total: number; rows: any[] }> {
+    const token = await this.tokenResolver()
+    if (!token) {
+      throw new Error('窗口 2 尚未登录或未获取到 Token，无法拉取养客记录')
+    }
+    const queryParams: Record<string, any> = {
+      page,
+      size,
+      agent_id: this.siteProfile.agentId,
+      type: 14,
+      start_time: Math.floor(Date.parse(`${day}T00:00:00+07:00`) / 1000),
+      end_time: Math.floor(Date.parse(`${day}T23:59:59+07:00`) / 1000),
+    }
+    // 接口异常（请求失败或返回 code 不对）重试，最多 TAB1_RETRY_TIMES 次，每次隔 1 秒
+    let body: any = null
+    // 后端网关超时 (502/503/504) 多给几次机会并逐步拉长等待；其它异常按原来的 TAB1_RETRY_TIMES 重试
+    const GATEWAY_RETRY_TIMES = 6
+    for (let attempt = 0; ; attempt++) {
+      let reason = ''
+      let gateway = false
+      try {
+        const res = await executeTab2EncryptedRequest({
+          url: '/v2/user/getUserPatronControlLogList',
+          method: 'GET',
+          params: queryParams,
+          token,
+        })
+        if (res.ok && res.decryptedData && [0, 1, 200].includes(res.decryptedData.code)) {
+          body = res.decryptedData
+          break
+        }
+        gateway = [502, 503, 504, 520, 522, 524].includes(res.status)
+        reason = gateway
+          ? `后端超时 HTTP ${res.status}（${day} 第 ${page} 页）`
+          : res.error ||
+            (res.decryptedData?.msg ? `${res.decryptedData.msg} (code ${res.decryptedData.code})` : '') ||
+            `/v2/user/getUserPatronControlLogList ${day} 第 ${page} 页 HTTP ${res.status} 失败`
+      } catch (err: any) {
+        reason = err?.message || String(err)
+        // fetch failed 等网络层错误也按网关超时处理（连接被断开）
+        gateway = true
+      }
+      const maxTimes = gateway ? GATEWAY_RETRY_TIMES : TAB1_RETRY_TIMES
+      if (attempt >= maxTimes) throw new Error(reason)
+      const delayMs = gateway ? Math.min(30000, 3000 * (attempt + 1)) : TAB1_RETRY_DELAY_MS
+      this.pushLog(
+        false,
+        `[接口异常] 养客记录：${reason}，${Math.round(delayMs / 1000)} 秒后第 ${attempt + 1}/${maxTimes} 次重试`
+      )
+      await new Promise((r) => setTimeout(r, delayMs))
+    }
+    const total = Number(body?.data?.total ?? 0)
+    this.patronDayTotalCache.set(`${this.siteProfile.agentId}|${day}`, { total, at: Date.now() })
+    return {
+      total,
+      rows: Array.isArray(body?.data?.list) ? body.data.list : [],
+    }
+  }
+
+  private async getPatronDayTotal(day: string): Promise<number> {
+    const today = getUtc7DateString(0)
+    const ttl = day >= today ? 30 * 1000 : 30 * 60 * 1000
+    const hit = this.patronDayTotalCache.get(`${this.siteProfile.agentId}|${day}`)
+    if (hit && Date.now() - hit.at < ttl) return hit.total
+    const res = await this.fetchPatronDayPage(day, 1, 1)
+    if (TAB5_PAGE_DELAY_MS > 0) await new Promise((r) => setTimeout(r, TAB5_PAGE_DELAY_MS))
+    return res.total
+  }
+
+  /**
+   * 养客记录按日期范围分页：后端现在限制单次查询不能超过 1 天，
+   * 这里按天（从 endDate 往 startDate 倒序）逐天查询，再拼成一个虚拟的连续列表，
+   * 对外保持原来 (page, size, startDate, endDate) → { total, rows } 的语义。
+   */
+  private async fetchPatronRangePage(
+    pageNumber: number,
+    pageSize: number,
+    startDate: string,
+    endDate: string
+  ): Promise<{ total: number; rows: any[] }> {
+    const today = getUtc7DateString(0)
+    const end = endDate > today ? today : endDate
+    if (startDate >= end) {
+      return await this.fetchPatronDayPage(startDate > end ? startDate : end, pageNumber, pageSize)
+    }
+    const days: string[] = []
+    for (let d = end; d >= startDate && days.length < 3660; d = addDaysToDate(d, -1)) days.push(d)
+
+    const totals: number[] = []
+    for (const d of days) {
+      totals.push(await this.getPatronDayTotal(d))
+    }
+    const total = totals.reduce((a, b) => a + b, 0)
+
+    const wantFrom = (pageNumber - 1) * pageSize
+    const wantTo = wantFrom + pageSize
+    const rows: any[] = []
+    let base = 0
+    for (let i = 0; i < days.length && base < wantTo; i++) {
+      const dayTotal = totals[i]
+      const lo = Math.max(wantFrom, base) - base
+      const hi = Math.min(wantTo, base + dayTotal) - base
+      base += dayTotal
+      if (hi <= lo) continue
+      // 当天需要 [lo, hi) 这段，按 pageSize 对齐取覆盖它的页再截取
+      const firstPage = Math.floor(lo / pageSize) + 1
+      const lastPage = Math.floor((hi - 1) / pageSize) + 1
+      for (let p = firstPage; p <= lastPage; p++) {
+        const res = await this.fetchPatronDayPage(days[i], p, pageSize)
+        const pageStart = (p - 1) * pageSize
+        const from = Math.max(lo, pageStart) - pageStart
+        const to = Math.min(hi, pageStart + pageSize) - pageStart
+        rows.push(...res.rows.slice(from, to))
+        if (TAB5_PAGE_DELAY_MS > 0) await new Promise((r) => setTimeout(r, TAB5_PAGE_DELAY_MS))
+      }
+    }
+    return { total, rows }
+  }
+
   private async fetchSourcePage(
     source: Tab5SyncSource,
     pageNumber: number,
@@ -2552,50 +2679,7 @@ export class Tab5Controller {
       }
 
       if (source === 'patrons') {
-        const token = await this.tokenResolver()
-        if (!token) {
-          throw new Error('窗口 2 尚未登录或未获取到 Token，无法拉取养客记录')
-        }
-        const startTs = Math.floor(Date.parse(`${startDate}T00:00:00+07:00`) / 1000)
-        const endTs = Math.floor(Date.parse(`${endDate}T23:59:59+07:00`) / 1000)
-        const queryParams: Record<string, any> = {
-          page: pageNumber,
-          size: pageSize,
-          agent_id: this.siteProfile.agentId,
-          type: 14,
-          start_time: startTs,
-          end_time: endTs,
-        }
-        // 接口异常（请求失败或返回 code 不对）重试，最多 TAB1_RETRY_TIMES 次，每次隔 1 秒
-        let body: any = null
-        for (let attempt = 0; ; attempt++) {
-          let reason = ''
-          try {
-            const res = await executeTab2EncryptedRequest({
-              url: '/v2/user/getUserPatronControlLogList',
-              method: 'GET',
-              params: queryParams,
-              token,
-            })
-            if (!res.ok) {
-              reason = res.error || `/v2/user/getUserPatronControlLogList 第 ${pageNumber} 页 HTTP ${res.status} 失败`
-            } else if (!res.decryptedData || ![0, 1, 200].includes(res.decryptedData.code)) {
-              reason = res.decryptedData?.msg || '窗口 2 养客接口返回异常或 Token 已过期'
-            } else {
-              body = res.decryptedData
-              break
-            }
-          } catch (err: any) {
-            reason = err?.message || String(err)
-          }
-          if (attempt >= TAB1_RETRY_TIMES) throw new Error(reason)
-          this.pushLog(false, `[接口异常] 养客记录：${reason}，1 秒后第 ${attempt + 1}/${TAB1_RETRY_TIMES} 次重试`)
-          await new Promise((r) => setTimeout(r, TAB1_RETRY_DELAY_MS))
-        }
-        return {
-          total: Number(body?.data?.total ?? 0),
-          rows: Array.isArray(body?.data?.list) ? body.data.list : [],
-        }
+        return await this.fetchPatronRangePage(pageNumber, pageSize, startDate, endDate)
       }
 
       const taskTypeParam =

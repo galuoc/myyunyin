@@ -21,7 +21,8 @@ export const TAB5_SYNC_SOURCES: {
       source: 'patrons',
       label: '养客记录',
       endpoint: '/v2/user/getUserPatronControlLogList',
-      pageSize: 100,
+      // 后端每行都要现算养客统计，单页 50/100 条经常超过 Cloudflare 60 秒网关超时 (504)，20 条基本 1~10 秒
+      pageSize: 20,
     },
   ]
 

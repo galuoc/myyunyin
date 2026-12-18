@@ -501,7 +501,12 @@ export async function executeTab2EncryptedRequest(
       requestEnvelope: envelope,
       rawEncryptedResponse: rawJson,
       decryptedData: rawJson,
-      error: rawJson?.msg || rawJson?.message || '响应未包含加密字段 ciphertext',
+      error:
+        rawJson?.msg ||
+        rawJson?.message ||
+        `响应未包含加密字段 ciphertext (HTTP ${resp.status}: ${String(rawText || '(空)')
+          .replace(/\s+/g, ' ')
+          .slice(0, 160)})`,
       durationMs: Date.now() - startTime,
     }
   } catch (err: any) {
