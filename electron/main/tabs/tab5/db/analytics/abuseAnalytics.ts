@@ -159,13 +159,15 @@ export class AbuseAnalytics {
       c.withdrawCount = Number(w.wcnt) || 0
     }
 
+    // 按候选会员逐个走 idx_rewards_user：CROSS JOIN 固定候选在外层，+is_claimed 不让它改用 is_claimed 开头的覆盖索引
+    // （否则会把全部已领取优惠扫一遍、每条再扫一遍候选表，201 的库要几分钟，页面一直卡在查询中）
     const rewards: any[] = this.db
       .prepare(
         `SELECT r.user_account, SUM(r.prize_amount) AS amt, COUNT(*) AS cnt, COUNT(DISTINCT r.task_type) AS types,
                 SUM(CASE WHEN r.task_type = 9 AND r.task_name LIKE '%新人福利充值%' THEN 1 ELSE 0 END) AS newbie_cnt,
                 SUM(CASE WHEN r.task_type = 9 AND r.task_name LIKE '%新人福利充值%' THEN r.prize_amount ELSE 0 END) AS newbie_amt
-         FROM rewards r JOIN abuse_cand c ON c.account = r.user_account
-         WHERE r.is_claimed = 1
+         FROM abuse_cand c CROSS JOIN rewards r ON r.user_account = c.account
+         WHERE +r.is_claimed = 1
          GROUP BY r.user_account`
       )
       .all()
