@@ -40,6 +40,8 @@ export interface PersistedBrowserConfig {
   rechargeSuccessContentTemplate?: string
   rechargeFailTitleTemplate?: string
   rechargeFailContentTemplate?: string
+  rechargeCancelTitleTemplate?: string
+  rechargeCancelContentTemplate?: string
   withdrawPendingOrderIds?: number[]
   rechargeLastPollText?: string
   newUserPushEnabled?: boolean
@@ -82,6 +84,8 @@ export interface PersistedBrowserConfig {
   // Tab 5 Telegram AI 机器人：201 / 106 各一个机器人；tab5TelegramConfig 是旧配置，只迁移给 201
   tab5TelegramConfigBySite?: Record<string, Tab5StoredTelegramConfig>
   tab5TelegramConfig?: Tab5StoredTelegramConfig
+  // Tab 5 群报表 AI 分析机器人（专门分析表格，Token 要和问答机器人分开；分析规则放在 userData/tab5-report-bot/rules 文件里）
+  tab5ReportBot?: Tab5StoredReportBotConfig
   // Tab 5 本地 AI 模型（llama-server + GGUF），两个站点共用
   tab5LocalAi?: Partial<import('../tabs/tab5/aiProviders/localProvider').LocalAiConfig>
   // Tab 5 数据共享服务：让别的电脑的 Tab6 连本机数据库（只读）；密码加密方式同上
@@ -132,6 +136,19 @@ export interface Tab5StoredTelegramConfig {
   tokenEnc?: string
   tokenPlain?: string
   users?: import('../tabs/tab5/telegramBot').TgUser[]
+}
+
+export interface Tab5StoredReportBotConfig {
+  enabled?: boolean
+  tokenEnc?: string
+  tokenPlain?: string
+  targetChatId?: string
+  sourceChatIds?: string
+  autoAnalyze?: boolean
+  autoSend?: boolean
+  aiSiteId?: string
+  maxChars?: number
+  chats?: Record<string, import('../tabs/tab5/reportBot').RbChat>
 }
 
 function getConfigPath(): string {

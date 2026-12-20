@@ -32,6 +32,7 @@ import { Tab4Controller } from '../tabs/tab4/controller'
 import { Tab5Controller } from '../tabs/tab5/controller'
 import { Tab5AiAnalyst } from '../tabs/tab5/aiAnalyst'
 import { Tab5TelegramBot } from '../tabs/tab5/telegramBot'
+import { Tab5ReportBot } from '../tabs/tab5/reportBot'
 import { Tab5ShareServer } from '../tabs/tab5/shareServer'
 import { attachmentFromBuffer } from '../tabs/tab5/aiAttachments'
 import { xlsxReadSheets } from '../tabs/tab5/userExcelImporter'
@@ -151,6 +152,8 @@ export class ViewManager {
     '106': new Tab5AiAnalyst('106'),
   }
   private tab5TelegramBots: Record<Tab1SiteId, Tab5TelegramBot> | null = null
+  /** 群报表 AI 分析：全部项目共用一个机器人 */
+  private tab5ReportBot: Tab5ReportBot | null = null
   private tab5ShareServer: Tab5ShareServer | null = null
   private offLocalState: (() => void) | null = null
   // 软件锁：超时无操作锁住，锁住时隐藏所有内嵌网页
@@ -254,6 +257,10 @@ export class ViewManager {
           }
         )
       this.tab5TelegramBots = { '201': createBot('201'), '106': createBot('106') }
+      this.tab5ReportBot = new Tab5ReportBot(
+        (siteId) => this.tab5AiAnalysts[siteId],
+        (state) => notifyRenderer('tab5:rb-state', state)
+      )
       this.offLocalState = localLlama.onState((state) => notifyRenderer('tab5:local-state', state))
       // 数据共享服务：别的电脑的 Tab6 通过它只读查询本机两个站点的库
       this.tab5ShareServer = new Tab5ShareServer(
@@ -1610,6 +1617,26 @@ export class ViewManager {
     ipcMain.handle('tab5:tg-clear-chat', (_, userId: number) => this.tab5TelegramBot?.clearChat(Number(userId)) ?? null)
     ipcMain.handle('tab5:tg-stop-user', (_, userId: number) => this.tab5TelegramBot?.stopUser(Number(userId)))
     ipcMain.handle('tab5:tg-show-file', (_, filePath: string) => this.tab5TelegramBot?.showFile(String(filePath || '')))
+    // 群报表 AI 分析机器人
+    ipcMain.handle('tab5:rb-get-state', () => this.tab5ReportBot?.getState() ?? null)
+    ipcMain.handle('tab5:rb-save-config', (_, patch: any) => this.tab5ReportBot?.saveConfig(patch || {}) ?? null)
+    ipcMain.handle('tab5:rb-get-rules', (_, typeKey?: string) => this.tab5ReportBot?.getRules(String(typeKey || '')) ?? null)
+    ipcMain.handle('tab5:rb-save-rules', (_, input: { typeKey?: string; text: string }) =>
+      this.tab5ReportBot?.saveRules(String(input?.typeKey || ''), String(input?.text ?? '')) ?? null
+    )
+    ipcMain.handle('tab5:rb-open-dir', (_, what?: 'root' | 'rules') => this.tab5ReportBot?.openDataDir(what === 'rules' ? 'rules' : 'root'))
+    ipcMain.handle('tab5:rb-remove-chat', (_, chatId: string) => this.tab5ReportBot?.removeChat(String(chatId || '')) ?? null)
+    ipcMain.handle('tab5:rb-analyze', (_, id: string) => this.tab5ReportBot?.analyze(String(id || '')) ?? null)
+    ipcMain.handle('tab5:rb-stop', (_, id: string) => this.tab5ReportBot?.stopAnalyze(String(id || '')))
+    ipcMain.handle('tab5:rb-send', (_, id: string) => this.tab5ReportBot?.send(String(id || '')) ?? null)
+    ipcMain.handle('tab5:rb-delete', (_, id: string) => this.tab5ReportBot?.deleteReport(String(id || '')) ?? null)
+    ipcMain.handle('tab5:rb-show-file', (_, id: string) => this.tab5ReportBot?.showFile(String(id || '')))
+    ipcMain.handle('tab5:rb-summarize', (_, input: { date: string; send?: boolean }) =>
+      this.tab5ReportBot?.summarizeDay(String(input?.date || ''), !!input?.send) ?? null
+    )
+    ipcMain.handle('tab5:rb-send-summary', (_, id: string) => this.tab5ReportBot?.sendSummary(String(id || '')) ?? null)
+    ipcMain.handle('tab5:rb-delete-summary', (_, id: string) => this.tab5ReportBot?.deleteSummary(String(id || '')) ?? null)
+    ipcMain.handle('tab5:rb-test-send', () => this.tab5ReportBot?.testSend() ?? { ok: false, error: '模块未启用' })
     ipcMain.handle('tab5:ai-get-config', () => this.tab5AiAnalyst.getPublicConfig())
     ipcMain.handle('tab5:ai-save-config', (_, patch: any) => this.tab5AiAnalyst.saveConfig(patch || {}))
     ipcMain.handle('tab5:ai-test', () => this.tab5AiAnalyst.testConnection())
@@ -1942,6 +1969,7 @@ export class ViewManager {
     }
     this.tab5TelegramBots?.['201'].destroy()
     this.tab5TelegramBots?.['106'].destroy()
+    this.tab5ReportBot?.destroy()
     this.tab5ShareServer?.destroy()
     this.offLocalState?.()
     localLlama.stop()

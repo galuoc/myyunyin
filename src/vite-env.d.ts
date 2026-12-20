@@ -36,6 +36,8 @@ import type {
   Tab5LocalAiConfig,
   Tab5LocalAiState,
   Tab5TgBotState,
+  Tab5RbState,
+  Tab5RbConfig,
   Tab5TgUserStatus,
   Tab5AnalyticsMenu,
   Tab5SyncSource,
@@ -122,6 +124,8 @@ export interface BrowserAPI {
       successContentTemplate?: string
       failTitleTemplate?: string
       failContentTemplate?: string
+      cancelTitleTemplate?: string
+      cancelContentTemplate?: string
       pollNow?: boolean
     }) => Promise<Tab1ScriptState>
     setNewUserPushConfig: (patch: {
@@ -491,6 +495,26 @@ export interface BrowserAPI {
     tgStopUser: (userId: number) => Promise<void>
     tgShowFile: (filePath: string) => Promise<void>
     onTgState: (callback: (state: Tab5TgBotState) => void) => () => void
+    /** 群报表 AI 分析机器人 */
+    rbGetState: () => Promise<Tab5RbState | null>
+    /** token 传空字符串保持原值，传 null 清除 */
+    rbSaveConfig: (patch: Partial<Omit<Tab5RbConfig, 'hasToken' | 'tokenMasked'>> & { token?: string | null }) => Promise<Tab5RbState | null>
+    /** 读分析规则；typeKey 空 = 通用规则 */
+    rbGetRules: (typeKey?: string) => Promise<{ typeKey: string; path: string; text: string } | null>
+    /** 保存分析规则；专属规则清空会删掉文件 */
+    rbSaveRules: (typeKey: string, text: string) => Promise<{ typeKey: string; path: string; text: string } | null>
+    rbOpenDir: (what?: 'root' | 'rules') => Promise<void>
+    rbRemoveChat: (chatId: string) => Promise<Tab5RbState | null>
+    rbAnalyze: (id: string) => Promise<Tab5RbState | null>
+    rbStop: (id: string) => Promise<void>
+    rbSend: (id: string) => Promise<Tab5RbState | null>
+    rbDelete: (id: string) => Promise<Tab5RbState | null>
+    rbShowFile: (id: string) => Promise<void>
+    rbSummarize: (date: string, send?: boolean) => Promise<Tab5RbState | null>
+    rbSendSummary: (id: string) => Promise<Tab5RbState | null>
+    rbDeleteSummary: (id: string) => Promise<Tab5RbState | null>
+    rbTestSend: () => Promise<{ ok: boolean; error?: string }>
+    onRbState: (callback: (state: Tab5RbState) => void) => () => void
     onStateUpdated: (callback: (state: Tab5WarehouseState) => void) => () => void
     shareGetState: () => Promise<Tab5ShareServerState | null>
     /** password 传空字符串表示重新随机生成 */

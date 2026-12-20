@@ -133,9 +133,10 @@ export async function runClaudeAnalysis(
           cache_control: { type: 'ephemeral' },
           thinking: { type: 'adaptive' },
           output_config: { effort: input.effort ?? 'high' },
-          tools,
-          // 最后一轮不再允许调用工具，让模型基于已有结果作答
-          tool_choice: isLastRound ? { type: 'none' } : { type: 'auto' },
+          // 最后一轮不再允许调用工具，让模型基于已有结果作答；没有工具（纯文字分析）时两个都不传
+          ...(tools.length
+            ? { tools, tool_choice: isLastRound ? ({ type: 'none' } as const) : ({ type: 'auto' } as const) }
+            : {}),
           messages,
           ...(withFallback ? { betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' as const } : {}),
         },

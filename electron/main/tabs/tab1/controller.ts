@@ -82,6 +82,8 @@ export class Tab1Controller {
     rechargeSuccessContentTemplate: '',
     rechargeFailTitleTemplate: '',
     rechargeFailContentTemplate: '',
+    rechargeCancelTitleTemplate: '',
+    rechargeCancelContentTemplate: '',
     rechargePendingOrderIds: [] as number[],
     rechargeLastPollText: '',
     newUserPushEnabled: false,
@@ -178,6 +180,12 @@ export class Tab1Controller {
     }
     if (typeof data.rechargeFailContentTemplate === 'string') {
       this.state.rechargeFailContentTemplate = data.rechargeFailContentTemplate
+    }
+    if (typeof data.rechargeCancelTitleTemplate === 'string') {
+      this.state.rechargeCancelTitleTemplate = data.rechargeCancelTitleTemplate
+    }
+    if (typeof data.rechargeCancelContentTemplate === 'string') {
+      this.state.rechargeCancelContentTemplate = data.rechargeCancelContentTemplate
     }
     if (Array.isArray(data.withdrawPendingOrderIds)) {
       this.state.rechargePendingOrderIds = data.withdrawPendingOrderIds.slice(-500)
@@ -303,6 +311,8 @@ export class Tab1Controller {
       rechargeSuccessContentTemplate: this.state.rechargeSuccessContentTemplate,
       rechargeFailTitleTemplate: this.state.rechargeFailTitleTemplate,
       rechargeFailContentTemplate: this.state.rechargeFailContentTemplate,
+      rechargeCancelTitleTemplate: this.state.rechargeCancelTitleTemplate,
+      rechargeCancelContentTemplate: this.state.rechargeCancelContentTemplate,
       withdrawPendingOrderIds: this.state.rechargePendingOrderIds.slice(-500),
       rechargeLastPollText: this.state.rechargeLastPollText,
       newUserPushEnabled: this.state.newUserPushEnabled,
@@ -337,6 +347,8 @@ export class Tab1Controller {
       rechargeSuccessContentTemplate: this.state.rechargeSuccessContentTemplate,
       rechargeFailTitleTemplate: this.state.rechargeFailTitleTemplate,
       rechargeFailContentTemplate: this.state.rechargeFailContentTemplate,
+      rechargeCancelTitleTemplate: this.state.rechargeCancelTitleTemplate,
+      rechargeCancelContentTemplate: this.state.rechargeCancelContentTemplate,
       rechargePendingOrderIds: this.state.rechargePendingOrderIds,
       rechargeLastPollText: this.state.rechargeLastPollText,
       lastRechargePollTimestamp: this.lastRechargePollTimestamp,
@@ -551,9 +563,9 @@ export class Tab1Controller {
     if (!this.state.rechargePushEnabled) return
 
     const nowMs = Date.now()
-    // 防止因页面跳转或网络挂起导致 isRechargePolling 永久死锁（超过 35s 自动释放）
+    // 防止因页面跳转或网络挂起导致 isRechargePolling 永久死锁（超过 65s 自动释放；一轮最多翻 5 页，超时 60s）
     if (this.isRechargePolling) {
-      if (this.rechargePollStartedAt > 0 && nowMs - this.rechargePollStartedAt > 35000) {
+      if (this.rechargePollStartedAt > 0 && nowMs - this.rechargePollStartedAt > 65000) {
         this.isRechargePolling = false
         this.rechargePollStartedAt = 0
       } else {
@@ -596,6 +608,8 @@ export class Tab1Controller {
         successContentTemplate: this.state.rechargeSuccessContentTemplate,
         failTitleTemplate: this.state.rechargeFailTitleTemplate,
         failContentTemplate: this.state.rechargeFailContentTemplate,
+        cancelTitleTemplate: this.state.rechargeCancelTitleTemplate,
+        cancelContentTemplate: this.state.rechargeCancelContentTemplate,
         pendingOrderIds: this.state.rechargePendingOrderIds,
       }
 
@@ -604,7 +618,7 @@ export class Tab1Controller {
           `window.__AUTO_SCRIPT__ && window.__AUTO_SCRIPT__.pollRechargeAndPush(${JSON.stringify(pollOptions)})`,
           true
         ),
-        30000,
+        60000,
         '提现轮询执行'
       )
 
@@ -1515,6 +1529,12 @@ export class Tab1Controller {
       }
       if (typeof patch.failContentTemplate === 'string') {
         this.state.rechargeFailContentTemplate = patch.failContentTemplate
+      }
+      if (typeof patch.cancelTitleTemplate === 'string') {
+        this.state.rechargeCancelTitleTemplate = patch.cancelTitleTemplate
+      }
+      if (typeof patch.cancelContentTemplate === 'string') {
+        this.state.rechargeCancelContentTemplate = patch.cancelContentTemplate
       }
 
       if (!this.state.rechargePushEnabled) {

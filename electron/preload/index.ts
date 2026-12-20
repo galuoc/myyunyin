@@ -269,6 +269,27 @@ contextBridge.exposeInMainWorld('browserAPI', {
       ipcRenderer.on('tab5:tg-state', listener)
       return () => ipcRenderer.off('tab5:tg-state', listener)
     },
+    // 群报表 AI 分析机器人
+    rbGetState: () => ipcRenderer.invoke('tab5:rb-get-state'),
+    rbSaveConfig: (patch: any) => ipcRenderer.invoke('tab5:rb-save-config', patch),
+    rbGetRules: (typeKey?: string) => ipcRenderer.invoke('tab5:rb-get-rules', typeKey),
+    rbSaveRules: (typeKey: string, text: string) => ipcRenderer.invoke('tab5:rb-save-rules', { typeKey, text }),
+    rbOpenDir: (what?: 'root' | 'rules') => ipcRenderer.invoke('tab5:rb-open-dir', what),
+    rbRemoveChat: (chatId: string) => ipcRenderer.invoke('tab5:rb-remove-chat', chatId),
+    rbAnalyze: (id: string) => ipcRenderer.invoke('tab5:rb-analyze', id),
+    rbStop: (id: string) => ipcRenderer.invoke('tab5:rb-stop', id),
+    rbSend: (id: string) => ipcRenderer.invoke('tab5:rb-send', id),
+    rbDelete: (id: string) => ipcRenderer.invoke('tab5:rb-delete', id),
+    rbShowFile: (id: string) => ipcRenderer.invoke('tab5:rb-show-file', id),
+    rbSummarize: (date: string, send?: boolean) => ipcRenderer.invoke('tab5:rb-summarize', { date, send }),
+    rbSendSummary: (id: string) => ipcRenderer.invoke('tab5:rb-send-summary', id),
+    rbDeleteSummary: (id: string) => ipcRenderer.invoke('tab5:rb-delete-summary', id),
+    rbTestSend: () => ipcRenderer.invoke('tab5:rb-test-send'),
+    onRbState: (callback: (state: any) => void) => {
+      const listener = (_: any, state: any) => callback(state)
+      ipcRenderer.on('tab5:rb-state', listener)
+      return () => ipcRenderer.off('tab5:rb-state', listener)
+    },
     onAiStep: (callback: (step: any) => void) => {
       const listener = (_: any, step: any) => callback(step)
       ipcRenderer.on('tab5:ai-step', listener)

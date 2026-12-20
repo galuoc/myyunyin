@@ -149,6 +149,8 @@ export interface Tab1ScriptState {
   rechargeSuccessContentTemplate: string
   rechargeFailTitleTemplate: string
   rechargeFailContentTemplate: string
+  rechargeCancelTitleTemplate: string
+  rechargeCancelContentTemplate: string
   rechargePendingOrderIds: number[]
   rechargeLastPollText: string
   lastRechargePollTimestamp: number
@@ -694,6 +696,7 @@ export type Tab5AnalyticsMenu =
   | 'ai'
   | 'local'
   | 'telegram'
+  | 'reports'
 
 export interface Tab5SyncStateRow {
   source: Tab5SyncSource
@@ -871,6 +874,85 @@ export interface Tab5TgBotState {
   chats: Record<string, Tab5TgChatEntry[]>
   busyUserIds: number[]
   queuedUserIds: number[]
+}
+
+/** 群报表 AI 分析机器人（对应 electron/main/tabs/tab5/reportBot.ts） */
+export type Tab5RbStatus = 'received' | 'queued' | 'analyzing' | 'done' | 'error'
+
+export interface Tab5RbChat {
+  id: string
+  title: string
+  type: string
+  lastSeenAt: number
+}
+
+export interface Tab5RbReport {
+  id: string
+  chatId: string
+  chatTitle: string
+  fromName: string
+  fileName: string
+  /** 表格类型：文件名去掉日期数字和符号，同类表格共用专属规则、互相对比 */
+  typeKey: string
+  /** 这份表格在本机的目录 */
+  dir: string
+  path: string
+  size: number
+  caption: string
+  messageId: number
+  receivedAt: number
+  sheets: { name: string; rows: number; cols: number; csvPath?: string }[]
+  status: Tab5RbStatus
+  analysis?: string
+  error?: string
+  model?: string
+  usage?: Tab5AiUsage
+  analyzedAt?: number
+  compareWithId?: string
+  compareWithName?: string
+  sentAt?: number
+  sendError?: string
+}
+
+export interface Tab5RbSummary {
+  id: string
+  date: string
+  reportIds: string[]
+  text: string
+  model?: string
+  usage?: Tab5AiUsage
+  createdAt: number
+  sentAt?: number
+  sendError?: string
+}
+
+export interface Tab5RbConfig {
+  enabled: boolean
+  hasToken: boolean
+  tokenMasked: string
+  targetChatId: string
+  sourceChatIds: string
+  autoAnalyze: boolean
+  autoSend: boolean
+  aiSiteId: '201' | '106'
+  maxChars: number
+}
+
+export interface Tab5RbState {
+  config: Tab5RbConfig
+  running: boolean
+  botUsername: string
+  canReadAllGroupMessages: boolean | null
+  statusText: string
+  lastError: string
+  aiReady: boolean
+  dataDir: string
+  chats: Tab5RbChat[]
+  /** 最近的表格（界面只显示这么多，本机全部保留） */
+  reports: Tab5RbReport[]
+  totalReports: number
+  summaries: Tab5RbSummary[]
+  busyIds: string[]
 }
 
 export interface Tab5ChannelStatsStatus {

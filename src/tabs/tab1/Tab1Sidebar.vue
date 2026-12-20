@@ -23,6 +23,8 @@ const state = ref<Tab1ScriptState>({
   rechargeSuccessContentTemplate: '',
   rechargeFailTitleTemplate: '',
   rechargeFailContentTemplate: '',
+  rechargeCancelTitleTemplate: '',
+  rechargeCancelContentTemplate: '',
   rechargePendingOrderIds: [],
   rechargeLastPollText: '',
   lastRechargePollTimestamp: 0,
@@ -199,6 +201,8 @@ const successTitleInput = ref('')
 const successContentInput = ref('')
 const failTitleInput = ref('')
 const failContentInput = ref('')
+const cancelTitleInput = ref('')
+const cancelContentInput = ref('')
 const refreshMinsInput = ref(10)
 
 const isSavingRechargeCfg = ref(false)
@@ -267,6 +271,8 @@ function syncInputsFromState(next: Tab1ScriptState, isInitial = false, forceSync
     successContentInput.value = state.value.rechargeSuccessContentTemplate || ''
     failTitleInput.value = state.value.rechargeFailTitleTemplate || ''
     failContentInput.value = state.value.rechargeFailContentTemplate || ''
+    cancelTitleInput.value = state.value.rechargeCancelTitleTemplate || ''
+    cancelContentInput.value = state.value.rechargeCancelContentTemplate || ''
     refreshMinsInput.value = state.value.autoRefreshMinutes || 10
     if (next.videoPoint?.config) {
       vpPageSizeInput.value = next.videoPoint.config.pageSize || 10
@@ -498,6 +504,8 @@ function collectWithdrawPayload(extra: Record<string, any> = {}) {
     successContentTemplate: successContentInput.value || '',
     failTitleTemplate: failTitleInput.value || '',
     failContentTemplate: failContentInput.value || '',
+    cancelTitleTemplate: cancelTitleInput.value || '',
+    cancelContentTemplate: cancelContentInput.value || '',
     ...extra,
   }
   if (!state.value.rechargePushEnabled) {
@@ -1506,6 +1514,23 @@ onUnmounted(() => {
           <RichTextContentEditor
             v-model="failContentInput"
             placeholder="失败内容（支持粘贴加粗与换行），如：尊敬的会员，您的提现订单未完成（{orderStatusFormatter}），请重新发起。"
+          />
+        </div>
+
+        <div class="form-group" style="border-color: rgba(148, 163, 184, 0.45)">
+          <div class="form-label">
+            <span style="color: #cbd5e1; font-weight: 600">模版三：【取消】推送模版</span>
+            <span class="form-hint">风控审核取消 / 风控审核拒绝 / 财务审核取消 / 财务审核拒绝 / 超时关闭 都用这个；标题留空 = 这些状态不推送</span>
+          </div>
+          <input
+            v-model="cancelTitleInput"
+            class="text-input"
+            type="text"
+            placeholder="取消标题，如：提现取消通知"
+          />
+          <RichTextContentEditor
+            v-model="cancelContentInput"
+            placeholder="取消内容（支持粘贴加粗与换行），如：尊敬的会员，您的提现申请已取消，金额已退回账户余额。"
           />
         </div>
 

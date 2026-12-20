@@ -1,0 +1,1122 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { app, shell } from 'electron'
+import { readConfig, writeConfig, type Tab5StoredReportBotConfig } from '../../core/configStore'
+import type { Tab1SiteId } from '../tab1/config'
+import { parseXlsxAllSheets } from '../tab2/ppBetLimitHelper'
+import { decryptKey, encryptKey, maskKey, type Tab5AiAnalyst, type Tab5AiUsage } from './aiAnalyst'
+import { htmlToPlain, markdownToTelegramBlocks, packTelegramMessages } from './telegramFormat'
+import { renderTablePng } from './tableImage'
+
+/**
+ * Tab5「群报表 AI 分析」：一个独立的 Telegram 机器人（Token 不能和 201 / 106 的问答机器人共用），专门分析表格
+ * - 监听群里发的表格文件（Excel 每个工作表都读、CSV），每份表格都完整存到本机（原文件 + 每个工作表一份 CSV + meta.json + analysis.md），方便以后再分析
+ * - 用配好的云端 AI（ChatGPT / Claude，用哪个站点的 AI 设置可选）找异常和明显提升；有上一期同类表格时一起给 AI 对比
+ * - 分析规则放在本机文件里：通用规则 + 每类表格（文件名去掉日期数字后相同）的专属规则，每次分析都读最新的
+ * - 分析结果精简后发到指定的群（填群 ID）
+ * 注意：机器人要在 BotFather 关掉 Group Privacy（或设为群管理员），否则收不到群里的文件
+ *
+ * 本机目录（userData/tab5-report-bot）：
+ *   README.md                       目录说明
+ *   reports.json                    所有表格的索引（界面用）
+ *   rules/_通用规则.md               所有表格都用的规则
+ *   rules/<表格类型>.md               某一类表格的专属规则
+ *   tables/<YYYY-MM-DD>/<时间>_<文件名>/
+ *       original.<扩展名>             原文件
+ *       sheets/01_<工作表名>.csv      每个工作表一份 CSV（UTF-8 带 BOM，Excel 可直接打开）
+ *       meta.json                     来源群、发送人、时间、工作表行列数、表格类型
+ *       analysis.md                   AI 分析结论（分析后才有）
+ */
+
+export type RbStatus = 'received' | 'queued' | 'analyzing' | 'done' | 'error'
+
+/** 机器人见过的群 */
+export interface RbChat {
+  id: string
+  title: string
+  type: string
+  lastSeenAt: number
+}
+
+export interface RbSheetInfo {
+  name: string
+  rows: number
+  cols: number
+  /** 这个工作表导出的 CSV 路径 */
+  csvPath?: string
+}
+
+export interface RbReport {
+  id: string
+  chatId: string
+  chatTitle: string
+  fromName: string
+  fileName: string
+  /** 表格类型：文件名去掉扩展名、数字、符号后的部分，同类表格共用专属规则、互相对比 */
+  typeKey: string
+  /** 这份表格的目录 */
+  dir: string
+  /** 原文件 */
+  path: string
+  size: number
+  caption: string
+  messageId: number
+  receivedAt: number
+  sheets: RbSheetInfo[]
+  status: RbStatus
+  analysis?: string
+  error?: string
+  model?: string
+  usage?: Tab5AiUsage
+  analyzedAt?: number
+  compareWithId?: string
+  compareWithName?: string
+  sentAt?: number
+  sendError?: string
+}
+
+/** 某天全部表格的汇总 */
+export interface RbSummary {
+  id: string
+  date: string
+  reportIds: string[]
+  text: string
+  model?: string
+  usage?: Tab5AiUsage
+  createdAt: number
+  sentAt?: number
+  sendError?: string
+}
+
+export interface RbPublicConfig {
+  enabled: boolean
+  hasToken: boolean
+  tokenMasked: string
+  /** 分析结果发到这个群 */
+  targetChatId: string
+  /** 只监听这些群（逗号分隔的群 ID），空 = 机器人所在的群都监听 */
+  sourceChatIds: string
+  autoAnalyze: boolean
+  autoSend: boolean
+  /** 用哪个站点的 AI 设置（服务商、Key、模型） */
+  aiSiteId: Tab1SiteId
+  /** 每条分析的字数上限 */
+  maxChars: number
+}
+
+export interface RbState {
+  config: RbPublicConfig
+  running: boolean
+  botUsername: string
+  /** getMe 的 can_read_all_group_messages：false 说明没关隐私模式，群里的文件收不到 */
+  canReadAllGroupMessages: boolean | null
+  statusText: string
+  lastError: string
+  aiReady: boolean
+  dataDir: string
+  chats: RbChat[]
+  /** 最近的表格（界面只显示这么多，本机全部保留） */
+  reports: RbReport[]
+  totalReports: number
+  summaries: RbSummary[]
+  /** 正在分析 / 汇总的表格 ID 或 summary:日期 */
+  busyIds: string[]
+}
+
+const API_BASE = 'https://api.telegram.org'
+const POLL_TIMEOUT_SEC = 25
+const RETRY_DELAY_MS = 5_000
+const TG_MESSAGE_LIMIT = 4000
+const MAX_FILE_BYTES = 20 * 1024 * 1024
+/** 推给界面的表格条数；本机全部保留不删 */
+const STATE_REPORTS = 300
+const MAX_SUMMARIES = 60
+/** 本期表格给 AI 的最大字符数；上一期对比用的少一些 */
+const CURRENT_BUDGET_CHARS = 90_000
+const PREVIOUS_BUDGET_CHARS = 40_000
+const TABLE_EXTS = new Set(['.xlsx', '.xlsm', '.csv', '.tsv'])
+const DEFAULT_MAX_CHARS = 600
+const GENERAL_RULES_NAME = '_通用规则'
+
+const DEFAULT_GENERAL_RULES = `# 通用分析规则（所有表格都用）
+# 每行一条，AI 每次分析都会读这里最新的内容。可以在页面上改，也可以直接改这个文件。
+# 以 # 开头的行是注释，不会发给 AI。
+
+- 重点看最新一天（或最新一期）和之前的对比，变化超过 20% 的都要说。
+- 提现 / 充值比例明显偏高、杀率（盈亏率）为负或明显偏低，算异常。
+- 数据明显录错（负数、合计对不上、某天整行为 0）要指出来。
+`
+
+const README = `# 群报表 AI 分析 · 本机数据目录
+
+机器人从 Telegram 群里收到的每一份表格都完整保存在这里，方便以后再分析。
+
+- reports.json：所有表格的索引（id、来源群、发送人、时间、状态、分析结论）
+- rules/_通用规则.md：所有表格都用的分析规则
+- rules/<表格类型>.md：某一类表格的专属规则（表格类型 = 文件名去掉扩展名、日期数字和符号）
+- tables/<YYYY-MM-DD>/<时间>_<文件名>/
+  - original.*：原文件
+  - sheets/NN_<工作表名>.csv：每个工作表一份 CSV（UTF-8 带 BOM）
+  - meta.json：来源群、发送人、收到时间（UTC+7）、表格类型、各工作表行列数
+  - analysis.md：AI 分析结论（分析后才有，重新分析会覆盖）
+
+时间都是 UTC+7。规则文件改完立即生效（下一次分析时读取）。
+`
+
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const t = setTimeout(resolve, ms)
+    signal.addEventListener('abort', () => {
+      clearTimeout(t)
+      resolve()
+    })
+  })
+}
+
+function utc7Text(ts: number): string {
+  return new Date(ts + 7 * 3600_000).toISOString().slice(0, 16).replace('T', ' ')
+}
+
+function utc7Date(ts: number): string {
+  return new Date(ts + 7 * 3600_000).toISOString().slice(0, 10)
+}
+
+function escapeHtml(s: string): string {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+}
+
+function safeFileName(s: string, max = 80): string {
+  return s.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').replace(/\s+/g, ' ').trim().slice(0, max) || '未命名'
+}
+
+function splitMessage(text: string): string[] {
+  const out: string[] = []
+  let rest = text
+  while (rest.length > TG_MESSAGE_LIMIT) {
+    let cut = rest.lastIndexOf('\n', TG_MESSAGE_LIMIT)
+    if (cut < TG_MESSAGE_LIMIT * 0.5) cut = TG_MESSAGE_LIMIT
+    out.push(rest.slice(0, cut))
+    rest = rest.slice(cut).replace(/^\n/, '')
+  }
+  if (rest.trim()) out.push(rest)
+  return out
+}
+
+/** 简单 CSV / TSV 解析（支持引号） */
+function parseDelimited(text: string, sep: string): string[][] {
+  const rows: string[][] = []
+  let row: string[] = []
+  let cell = ''
+  let quoted = false
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    if (quoted) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          cell += '"'
+          i++
+        } else quoted = false
+      } else cell += ch
+    } else if (ch === '"' && cell === '') quoted = true
+    else if (ch === sep) {
+      row.push(cell)
+      cell = ''
+    } else if (ch === '\n' || ch === '\r') {
+      if (ch === '\r' && text[i + 1] === '\n') i++
+      row.push(cell)
+      rows.push(row)
+      row = []
+      cell = ''
+    } else cell += ch
+  }
+  if (cell !== '' || row.length) {
+    row.push(cell)
+    rows.push(row)
+  }
+  return rows
+}
+
+/** 读表格的所有工作表；去掉整行空白和行尾空格子 */
+export function readReportSheets(filePath: string, fileName: string): { name: string; rows: string[][] }[] {
+  const ext = path.extname(fileName).toLowerCase()
+  const buf = fs.readFileSync(filePath)
+  let sheets: { name: string; rows: string[][] }[]
+  if (ext === '.xlsx' || ext === '.xlsm') sheets = parseXlsxAllSheets(buf)
+  else if (ext === '.csv') {
+    const text = buf.toString('utf8').replace(/^﻿/, '')
+    sheets = [{ name: path.basename(fileName, ext), rows: parseDelimited(text, text.includes('\t') && !text.includes(',') ? '\t' : ',') }]
+  } else if (ext === '.tsv') sheets = [{ name: path.basename(fileName, ext), rows: parseDelimited(buf.toString('utf8').replace(/^﻿/, ''), '\t') }]
+  else if (ext === '.xls') throw new Error('不支持旧版 .xls，请另存为 .xlsx 后重新发')
+  else throw new Error(`不支持 ${ext || '这种'} 文件，只分析 Excel(.xlsx) 和 CSV`)
+  return sheets.map((s) => ({
+    name: s.name,
+    rows: s.rows
+      .map((r) => {
+        const cells = r.map((c) => String(c ?? '').replace(/\s+/g, ' ').trim())
+        while (cells.length && cells[cells.length - 1] === '') cells.pop()
+        return cells
+      })
+      .filter((r) => r.length > 0),
+  }))
+}
+
+/** 长小数缩短到 4 位，省 token */
+function compactCell(c: string): string {
+  return /^-?\d+\.\d{5,}$/.test(c) ? String(Number(Number(c).toFixed(4))) : c
+}
+
+/** 所有工作表转成给 AI 看的文本：每张表一段，超出预算时保留开头和结尾 */
+export function sheetsToText(sheets: { name: string; rows: string[][] }[], budget: number): string {
+  if (!sheets.length) return '（文件里没有工作表）'
+  const per = Math.max(4000, Math.floor(budget / sheets.length))
+  return sheets
+    .map((s) => {
+      const cols = s.rows.reduce((m, r) => Math.max(m, r.length), 0)
+      const head = `### 工作表「${s.name}」（${s.rows.length} 行 × ${cols} 列）`
+      if (!s.rows.length) return `${head}\n（空表）`
+      const lines = s.rows.map((r) => r.map(compactCell).join('\t'))
+      const full = lines.join('\n')
+      if (full.length <= per) return `${head}\n${full}`
+      const top: string[] = []
+      let used = 0
+      let i = 0
+      for (; i < lines.length && used + lines[i].length < per * 0.75; i++) {
+        top.push(lines[i])
+        used += lines[i].length + 1
+      }
+      const tail: string[] = []
+      let tailUsed = 0
+      for (let j = lines.length - 1; j >= i && tailUsed + lines[j].length < per * 0.25; j--) {
+        tail.unshift(lines[j])
+        tailUsed += lines[j].length + 1
+      }
+      const omitted = lines.length - top.length - tail.length
+      return `${head}\n${top.join('\n')}\n…（中间省略 ${omitted} 行）…\n${tail.join('\n')}`
+    })
+    .join('\n\n')
+}
+
+/** 表格类型：文件名去掉扩展名、日期（含「12月18日」这类写法）和数字、空白符号；文件名全是数字时用工作表名 */
+export function tableTypeKey(fileName: string, sheetNames: string[] = []): string {
+  const clean = (s: string) =>
+    s
+      .toLowerCase()
+      .replace(/\d+\s*(年|月|日|号|期|周)/g, '')
+      .replace(/\d+/g, '')
+      .replace(/[\s\-_.()（）【】\[\]~～,，、:：#&+=@!！'"]+/g, '')
+      .replace(/[\\/:*?"<>|\u0000-\u001f]/g, '')
+      .slice(0, 60)
+  const key = clean(path.basename(fileName, path.extname(fileName)))
+  if (key) return key
+  const bySheets = clean(sheetNames.join('+'))
+  return bySheets ? `表_${bySheets}` : '未命名表格'
+}
+
+function toCsv(rows: string[][]): string {
+  const cell = (v: string) => (/[",\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v)
+  return '﻿' + rows.map((r) => r.map(cell).join(',')).join('\r\n')
+}
+
+/** 规则文件去掉 # 注释行和空行 */
+function rulesForAi(text: string): string {
+  return text
+    .split(/\r?\n/)
+    .filter((l) => l.trim() && !l.trim().startsWith('#'))
+    .join('\n')
+    .trim()
+}
+
+export class Tab5ReportBot {
+  private running = false
+  private pollAbort: AbortController | null = null
+  private offset = 0
+  private botUsername = ''
+  private canReadAll: boolean | null = null
+  private statusText = '未启动'
+  private lastError = ''
+  private reports: RbReport[] = []
+  private summaries: RbSummary[] = []
+  private busy = new Set<string>()
+  private queue: string[] = []
+  private working = false
+  private saveTimer: NodeJS.Timeout | null = null
+
+  constructor(
+    private readonly getAnalyst: (siteId: Tab1SiteId) => Tab5AiAnalyst,
+    private readonly notify: (state: RbState) => void
+  ) {
+    this.load()
+    this.ensureDataDir()
+    // 上次退出时还在分析 / 排队的，改回「未分析」，需要的话手动再分析
+    for (const r of this.reports) if (r.status === 'analyzing' || r.status === 'queued') r.status = 'received'
+    if (this.readStored().enabled && this.getToken()) void this.start()
+  }
+
+  // ---------- 持久化 ----------
+
+  private readStored(): Tab5StoredReportBotConfig {
+    return readConfig().tab5ReportBot || {}
+  }
+
+  private writeStored(patch: Partial<Tab5StoredReportBotConfig>) {
+    writeConfig({ tab5ReportBot: { ...this.readStored(), ...patch } })
+  }
+
+  private getToken(): string {
+    const s = this.readStored()
+    return decryptKey(s.tokenEnc, s.tokenPlain)
+  }
+
+  private root(): string {
+    return path.join(app.getPath('userData'), 'tab5-report-bot')
+  }
+
+  private rulesDir(): string {
+    return path.join(this.root(), 'rules')
+  }
+
+  private indexPath(): string {
+    return path.join(this.root(), 'reports.json')
+  }
+
+  /** 建目录、写说明和默认通用规则（已有的不覆盖） */
+  private ensureDataDir() {
+    try {
+      fs.mkdirSync(this.rulesDir(), { recursive: true })
+      fs.mkdirSync(path.join(this.root(), 'tables'), { recursive: true })
+      fs.writeFileSync(path.join(this.root(), 'README.md'), README, 'utf-8')
+      const general = this.rulePath(GENERAL_RULES_NAME)
+      if (!fs.existsSync(general)) fs.writeFileSync(general, DEFAULT_GENERAL_RULES, 'utf-8')
+    } catch (err) {
+      console.error('[Tab5ReportBot] 建数据目录失败:', err)
+    }
+  }
+
+  private load() {
+    try {
+      const p = this.indexPath()
+      if (!fs.existsSync(p)) return
+      const json = JSON.parse(fs.readFileSync(p, 'utf-8'))
+      this.reports = Array.isArray(json?.reports) ? json.reports : []
+      this.summaries = Array.isArray(json?.summaries) ? json.summaries : []
+    } catch (err) {
+      console.error('[Tab5ReportBot] 读取表格索引失败:', err)
+    }
+  }
+
+  private saveNow() {
+    try {
+      fs.mkdirSync(this.root(), { recursive: true })
+      fs.writeFileSync(this.indexPath(), JSON.stringify({ reports: this.reports, summaries: this.summaries }, null, 1), 'utf-8')
+    } catch (err) {
+      console.error('[Tab5ReportBot] 保存表格索引失败:', err)
+    }
+  }
+
+  private scheduleSave() {
+    if (this.saveTimer) return
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = null
+      this.saveNow()
+    }, 1_000)
+  }
+
+  private getConfig(): RbPublicConfig {
+    const s = this.readStored()
+    const token = this.getToken()
+    return {
+      enabled: !!s.enabled,
+      hasToken: !!token,
+      tokenMasked: maskKey(token),
+      targetChatId: String(s.targetChatId || ''),
+      sourceChatIds: String(s.sourceChatIds || ''),
+      autoAnalyze: s.autoAnalyze !== false,
+      autoSend: !!s.autoSend,
+      aiSiteId: s.aiSiteId === '106' ? '106' : '201',
+      maxChars: Math.min(3000, Math.max(200, Number(s.maxChars) || DEFAULT_MAX_CHARS)),
+    }
+  }
+
+  private getChats(): Record<string, RbChat> {
+    return this.readStored().chats || {}
+  }
+
+  private analyst(): Tab5AiAnalyst {
+    return this.getAnalyst(this.getConfig().aiSiteId)
+  }
+
+  // ---------- 规则 ----------
+
+  private rulePath(typeKey: string): string {
+    return path.join(this.rulesDir(), `${safeFileName(typeKey, 60)}.md`)
+  }
+
+  /** 读规则文件原文；typeKey 为空读通用规则 */
+  public getRules(typeKey = ''): { typeKey: string; path: string; text: string } {
+    const key = typeKey || GENERAL_RULES_NAME
+    const p = this.rulePath(key)
+    let text = ''
+    try {
+      if (fs.existsSync(p)) text = fs.readFileSync(p, 'utf-8')
+    } catch {
+      text = ''
+    }
+    return { typeKey: key, path: p, text }
+  }
+
+  /** 保存规则；专属规则内容清空时删掉文件 */
+  public saveRules(typeKey: string, text: string): { typeKey: string; path: string; text: string } {
+    const key = typeKey || GENERAL_RULES_NAME
+    const p = this.rulePath(key)
+    fs.mkdirSync(this.rulesDir(), { recursive: true })
+    if (!String(text).trim() && key !== GENERAL_RULES_NAME) fs.rmSync(p, { force: true })
+    else fs.writeFileSync(p, String(text), 'utf-8')
+    return this.getRules(key)
+  }
+
+  // ---------- 状态 ----------
+
+  public getState(): RbState {
+    return {
+      config: this.getConfig(),
+      running: this.running,
+      botUsername: this.botUsername,
+      canReadAllGroupMessages: this.canReadAll,
+      statusText: this.statusText,
+      lastError: this.lastError,
+      aiReady: this.analyst().isReady(),
+      dataDir: this.root(),
+      chats: Object.values(this.getChats()).sort((a, b) => b.lastSeenAt - a.lastSeenAt),
+      reports: this.reports.slice(0, STATE_REPORTS),
+      totalReports: this.reports.length,
+      summaries: this.summaries,
+      busyIds: [...this.busy],
+    }
+  }
+
+  private emit() {
+    this.notify(this.getState())
+  }
+
+  // ---------- 配置 ----------
+
+  public async saveConfig(
+    patch: Partial<Omit<RbPublicConfig, 'hasToken' | 'tokenMasked'>> & { token?: string | null }
+  ): Promise<RbState> {
+    const next: Partial<Tab5StoredReportBotConfig> = {}
+    if (patch.token === null) {
+      next.tokenEnc = undefined
+      next.tokenPlain = undefined
+    } else if (patch.token && patch.token.trim()) {
+      const k = encryptKey(patch.token.trim())
+      next.tokenEnc = k.enc
+      next.tokenPlain = k.plain
+      if (this.running) this.stop()
+    }
+    if (patch.enabled !== undefined) next.enabled = !!patch.enabled
+    if (patch.targetChatId !== undefined) next.targetChatId = String(patch.targetChatId).trim()
+    if (patch.sourceChatIds !== undefined) next.sourceChatIds = String(patch.sourceChatIds).trim()
+    if (patch.autoAnalyze !== undefined) next.autoAnalyze = !!patch.autoAnalyze
+    if (patch.autoSend !== undefined) next.autoSend = !!patch.autoSend
+    if (patch.aiSiteId !== undefined) next.aiSiteId = patch.aiSiteId === '106' ? '106' : '201'
+    if (patch.maxChars !== undefined) next.maxChars = Number(patch.maxChars) || DEFAULT_MAX_CHARS
+    this.writeStored(next)
+
+    const shouldRun = !!this.readStored().enabled && !!this.getToken()
+    if (shouldRun && !this.running) await this.start()
+    else if (!shouldRun && this.running) this.stop()
+    this.emit()
+    return this.getState()
+  }
+
+  public removeChat(chatId: string): RbState {
+    const chats = this.getChats()
+    delete chats[String(chatId)]
+    this.writeStored({ chats })
+    this.emit()
+    return this.getState()
+  }
+
+  // ---------- Telegram API ----------
+
+  private async api<T = any>(method: string, params: Record<string, any>, signal?: AbortSignal, timeoutMs = 20_000): Promise<T> {
+    const token = this.getToken()
+    if (!token) throw new Error('尚未填写 Bot Token')
+    const timeout = AbortSignal.timeout(timeoutMs)
+    const resp = await fetch(`${API_BASE}/bot${token}/${method}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    })
+    const json: any = await resp.json().catch(() => null)
+    if (!json?.ok) throw new Error(json?.description || `HTTP ${resp.status}`)
+    return json.result as T
+  }
+
+  private async sendText(chatId: string, text: string) {
+    for (const part of splitMessage(text)) {
+      await this.api('sendMessage', { chat_id: chatId, text: part, link_preview_options: { is_disabled: true } })
+    }
+  }
+
+  private async sendHtml(chatId: string, blocks: string[]) {
+    for (const html of packTelegramMessages(blocks, TG_MESSAGE_LIMIT)) {
+      try {
+        await this.api('sendMessage', { chat_id: chatId, text: html, parse_mode: 'HTML', link_preview_options: { is_disabled: true } })
+      } catch (err: any) {
+        // HTML 解析失败改发纯文字；群 ID 不对之类的错误照样抛出
+        if (!/parse|entit|tag/i.test(String(err?.message || ''))) throw err
+        await this.sendText(chatId, htmlToPlain(html))
+      }
+    }
+  }
+
+  private async sendPhoto(chatId: string, png: Buffer) {
+    const form = new FormData()
+    form.append('chat_id', chatId)
+    form.append('photo', new Blob([new Uint8Array(png)], { type: 'image/png' }), 'table.png')
+    const resp = await fetch(`${API_BASE}/bot${this.getToken()}/sendPhoto`, { method: 'POST', body: form, signal: AbortSignal.timeout(60_000) })
+    const json: any = await resp.json().catch(() => null)
+    if (!json?.ok) throw new Error(json?.description || `HTTP ${resp.status}`)
+  }
+
+  /** Markdown 转 Telegram HTML 发送，宽表格转图片 */
+  private async sendMarkdown(chatId: string, markdown: string, footer: string) {
+    const blocks = markdownToTelegramBlocks(markdown)
+    let pending: string[] = []
+    for (const block of blocks) {
+      if (block.kind === 'html') {
+        pending.push(block.html)
+        continue
+      }
+      if (pending.length) await this.sendHtml(chatId, pending)
+      pending = []
+      try {
+        await this.sendPhoto(chatId, await renderTablePng(block.head, block.rows, block.rightAlign))
+      } catch {
+        pending.push(block.preHtml)
+      }
+    }
+    if (footer) pending.push(`<i>${escapeHtml(footer)}</i>`)
+    if (pending.length) await this.sendHtml(chatId, pending)
+  }
+
+  // ---------- 启停 ----------
+
+  private async start() {
+    if (this.running) return
+    this.running = true
+    this.lastError = ''
+    this.statusText = '正在连接 Telegram...'
+    this.emit()
+    const abort = new AbortController()
+    this.pollAbort = abort
+    try {
+      const me = await this.api<{ username: string; can_read_all_group_messages?: boolean }>('getMe', {}, abort.signal)
+      this.botUsername = me.username || ''
+      this.canReadAll = typeof me.can_read_all_group_messages === 'boolean' ? me.can_read_all_group_messages : null
+    } catch (err: any) {
+      this.running = false
+      this.pollAbort = null
+      this.statusText = '连接失败'
+      this.lastError = `Bot Token 无效或无法连接 Telegram：${err?.message || err}`
+      this.emit()
+      return
+    }
+    this.statusText = `运行中 @${this.botUsername}`
+    this.emit()
+    void this.pollLoop(abort.signal)
+  }
+
+  public stop() {
+    this.running = false
+    this.pollAbort?.abort()
+    this.pollAbort = null
+    this.statusText = '已停止'
+    this.emit()
+  }
+
+  public destroy() {
+    this.stop()
+    for (const id of this.busy) this.analyst().stop(`rb:${id}`)
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer)
+      this.saveTimer = null
+    }
+    this.saveNow()
+  }
+
+  private async pollLoop(signal: AbortSignal) {
+    while (!signal.aborted) {
+      try {
+        const updates = await this.api<any[]>(
+          'getUpdates',
+          { offset: this.offset, timeout: POLL_TIMEOUT_SEC, allowed_updates: ['message', 'channel_post', 'my_chat_member'] },
+          signal,
+          (POLL_TIMEOUT_SEC + 10) * 1000
+        )
+        if (this.lastError) {
+          this.lastError = ''
+          this.statusText = `运行中 @${this.botUsername}`
+          this.emit()
+        }
+        for (const u of updates) {
+          this.offset = Math.max(this.offset, Number(u.update_id) + 1)
+          void this.handleUpdate(u).catch((err) => console.error('[Tab5ReportBot] 处理消息失败:', err))
+        }
+      } catch (err: any) {
+        if (signal.aborted) break
+        const msg = String(err?.message || err)
+        this.lastError = /conflict|terminated by other/i.test(msg)
+          ? `这个 Bot Token 正被别的程序使用（比如 201 / 106 的问答机器人也填了同一个 Token），请给表格分析单独建一个机器人。（${RETRY_DELAY_MS / 1000} 秒后重试）`
+          : `接收消息失败：${msg}（${RETRY_DELAY_MS / 1000} 秒后重试）`
+        this.emit()
+        await sleep(RETRY_DELAY_MS, signal)
+      }
+    }
+  }
+
+  // ---------- 消息处理 ----------
+
+  private touchChat(chat: any): RbChat | null {
+    const id = String(chat?.id ?? '')
+    if (!id || chat?.type === 'private') return null
+    const chats = this.getChats()
+    const c: RbChat = chats[id] || { id, title: '', type: '', lastSeenAt: 0 }
+    c.title = String(chat.title || c.title || id)
+    c.type = String(chat.type || c.type)
+    c.lastSeenAt = Date.now()
+    chats[id] = c
+    this.writeStored({ chats })
+    return c
+  }
+
+  private isSourceChat(chatId: string): boolean {
+    const list = this.getConfig()
+      .sourceChatIds.split(/[\s,，;；]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+    return list.length === 0 || list.includes(chatId)
+  }
+
+  private async handleUpdate(update: any) {
+    if (update?.my_chat_member) {
+      // 被拉进群 / 移出群：记下群信息，界面上就能看到群 ID
+      this.touchChat(update.my_chat_member.chat)
+      this.emit()
+      return
+    }
+    const msg = update?.message || update?.channel_post
+    if (!msg) return
+    const chat = this.touchChat(msg.chat)
+    const text = String(msg.text || msg.caption || '').trim()
+    const cmd = /^\/([a-zA-Z_]+)(?:@\w+)?\b/.exec(text)?.[1]?.toLowerCase() || ''
+
+    if (cmd === 'chatid') {
+      await this.sendText(String(msg.chat.id), `本群 ID：${msg.chat.id}${chat ? `\n群名：${chat.title}` : ''}`).catch(() => {})
+      this.emit()
+      return
+    }
+    if (!chat) {
+      if (msg.chat?.type === 'private') {
+        await this.sendText(String(msg.chat.id), '这是表格分析机器人：把我拉进群，群里发的 Excel / CSV 表格会自动保存并分析。在群里发 /chatid 可以看到群 ID。').catch(() => {})
+      }
+      return
+    }
+    this.emit()
+
+    const doc = msg.document
+    if (!doc?.file_id) return
+    const fileName = String(doc.file_name || `file_${msg.message_id}`)
+    const ext = path.extname(fileName).toLowerCase()
+    if (!TABLE_EXTS.has(ext) && ext !== '.xls') return
+    if (!this.isSourceChat(chat.id)) return
+
+    try {
+      const report = await this.saveReport(msg, chat, doc, fileName)
+      if (report.status !== 'error' && this.getConfig().autoAnalyze) this.enqueue(report.id)
+    } catch (err: any) {
+      this.lastError = `保存表格失败（${fileName}）：${err?.message || err}`
+      this.emit()
+    }
+  }
+
+  /** 下载表格，按「日期 / 时间_文件名」存一个目录：原文件、每个工作表的 CSV、meta.json */
+  private async saveReport(msg: any, chat: RbChat, doc: any, fileName: string): Promise<RbReport> {
+    if (Number(doc.file_size || 0) > MAX_FILE_BYTES) throw new Error('文件超过 20MB，机器人无法下载')
+    const info = await this.api<{ file_path: string }>('getFile', { file_id: doc.file_id })
+    const resp = await fetch(`${API_BASE}/file/bot${this.getToken()}/${info.file_path}`, { signal: AbortSignal.timeout(120_000) })
+    if (!resp.ok) throw new Error(`下载失败 HTTP ${resp.status}`)
+    const buf = Buffer.from(await resp.arrayBuffer())
+
+    const receivedAt = Date.now()
+    const stamp = new Date(receivedAt + 7 * 3600_000).toISOString().slice(11, 19).replace(/:/g, '')
+    const ext = path.extname(fileName).toLowerCase()
+    let dir = path.join(this.root(), 'tables', utc7Date(receivedAt), `${stamp}_${safeFileName(path.basename(fileName, ext), 60)}`)
+    if (fs.existsSync(dir)) dir += `_${msg.message_id}`
+    fs.mkdirSync(path.join(dir, 'sheets'), { recursive: true })
+    const filePath = path.join(dir, `original${ext}`)
+    fs.writeFileSync(filePath, buf)
+
+    const from = msg.from || {}
+    const report: RbReport = {
+      id: `${chat.id}_${msg.message_id}_${receivedAt}`,
+      chatId: chat.id,
+      chatTitle: chat.title,
+      fromName: `${from.first_name || ''} ${from.last_name || ''}`.trim() || (from.username ? `@${from.username}` : String(msg.sender_chat?.title || '')),
+      fileName,
+      typeKey: tableTypeKey(fileName),
+      dir,
+      path: filePath,
+      size: buf.length,
+      caption: String(msg.caption || '').slice(0, 500),
+      messageId: Number(msg.message_id),
+      receivedAt,
+      sheets: [],
+      status: 'received',
+    }
+    try {
+      const sheets = readReportSheets(filePath, fileName)
+      report.typeKey = tableTypeKey(fileName, sheets.map((s) => s.name))
+      report.sheets = sheets.map((s, i) => {
+        const csvPath = path.join(dir, 'sheets', `${String(i + 1).padStart(2, '0')}_${safeFileName(s.name, 50)}.csv`)
+        fs.writeFileSync(csvPath, toCsv(s.rows), 'utf-8')
+        return { name: s.name, rows: s.rows.length, cols: s.rows.reduce((m, r) => Math.max(m, r.length), 0), csvPath }
+      })
+    } catch (err: any) {
+      report.status = 'error'
+      report.error = err?.message || String(err)
+    }
+    this.writeMeta(report)
+    this.reports.unshift(report)
+    this.scheduleSave()
+    this.emit()
+    return report
+  }
+
+  private writeMeta(r: RbReport) {
+    try {
+      const meta = {
+        id: r.id,
+        fileName: r.fileName,
+        typeKey: r.typeKey,
+        chatId: r.chatId,
+        chatTitle: r.chatTitle,
+        fromName: r.fromName,
+        caption: r.caption,
+        receivedAt: utc7Text(r.receivedAt) + ' (UTC+7)',
+        size: r.size,
+        status: r.status,
+        error: r.error,
+        sheets: r.sheets.map((s) => ({ name: s.name, rows: s.rows, cols: s.cols, csv: s.csvPath ? path.relative(r.dir, s.csvPath) : undefined })),
+        analyzedAt: r.analyzedAt ? utc7Text(r.analyzedAt) + ' (UTC+7)' : undefined,
+        model: r.model,
+        compareWith: r.compareWithName,
+      }
+      fs.writeFileSync(path.join(r.dir, 'meta.json'), JSON.stringify(meta, null, 2), 'utf-8')
+    } catch (err) {
+      console.error('[Tab5ReportBot] 写 meta.json 失败:', err)
+    }
+  }
+
+  // ---------- 分析 ----------
+
+  private enqueue(id: string) {
+    const r = this.reports.find((x) => x.id === id)
+    if (!r || this.busy.has(id) || this.queue.includes(id)) return
+    r.status = 'queued'
+    this.queue.push(id)
+    this.emit()
+    void this.drain()
+  }
+
+  /** 一次分析一份，按收到顺序 */
+  private async drain() {
+    if (this.working) return
+    this.working = true
+    try {
+      while (this.queue.length) {
+        const id = this.queue.shift()!
+        await this.analyzeNow(id, this.getConfig().autoSend)
+      }
+    } finally {
+      this.working = false
+    }
+  }
+
+  /** 页面上点「分析」：排进队列 */
+  public analyze(id: string): RbState {
+    this.enqueue(id)
+    return this.getState()
+  }
+
+  /** 找上一期同类表格：同一类（文件名去掉数字后相同）、更早收到、文件能读（分析失败的也算）；优先同一个群 */
+  private findPrevious(r: RbReport): RbReport | null {
+    const earlier = (x: RbReport) =>
+      x.receivedAt < r.receivedAt || (x.receivedAt === r.receivedAt && x.chatId === r.chatId && x.messageId < r.messageId)
+    const candidates = this.reports.filter(
+      (x) => x.id !== r.id && x.typeKey === r.typeKey && earlier(x) && x.sheets.length > 0 && fs.existsSync(x.path)
+    )
+    return candidates.find((x) => x.chatId === r.chatId) || candidates[0] || null
+  }
+
+  private buildInstructions(maxChars: number, generalRules: string, typeRules: string, typeKey: string): string {
+    return `你是博彩 / 游戏运营公司的资深数据分析师，负责审阅群里发的运营表格，帮管理层快速发现问题。
+
+## 任务
+1. 表格可能有多个工作表，每个工作表都要看，不能漏掉任何一张。
+2. 找出【异常】：指标大幅下滑或异常飙升、比例不合理（如提现 / 充值、杀率、转化率、留存）、数据前后矛盾或明显录错、某渠道 / 游戏 / 日期突然变化。
+3. 找出【明显提升】：表现明显变好的指标、渠道、活动。
+4. 提供了上一期同类表格时必须对比，写出变化幅度（%）；表里本身有多天数据时，用最新一天和前几天比。
+5. 下面的「分析规则」是用户定的，优先级最高，必须逐条检查。
+
+## 输出格式（会直接发到 Telegram 群，务必精简明了）
+第一行：📊 表格名（日期）
+⚠️ 异常：最多 5 条，按严重程度排序
+📈 提升：最多 3 条
+💡 建议：最多 2 条，没有可省略
+- 每条一行，以「- 」开头，先写结论再给关键数字，例如：- 充值 ↓32%：1.2亿 → 8,150万，主要是 XX 渠道下降
+- 没有异常就写「✅ 未发现明显异常」；不要复述整张表，不要开场白和总结套话，不要用表格和标题。
+- 全文不超过 ${maxChars} 字；数字用千分位，大数字可用万 / 亿。
+- 只根据表格内容下结论，看不出来的不要编；Excel 日期可能显示为序列号（如 46000 ≈ 2025-12-09）。
+
+## 分析规则
+### 通用规则
+${generalRules || '（无）'}
+### 这类表格（${typeKey}）的专属规则
+${typeRules || '（无）'}`
+  }
+
+  private async analyzeNow(id: string, sendAfter: boolean) {
+    const r = this.reports.find((x) => x.id === id)
+    if (!r) return
+    const cfg = this.getConfig()
+    const analyst = this.analyst()
+    this.busy.add(id)
+    r.status = 'analyzing'
+    r.error = undefined
+    this.emit()
+    try {
+      if (!analyst.isReady()) throw new Error(`${cfg.aiSiteId} 的 AI 设置还没填 API Key（Tab5 → AI 数据分析里配置）`)
+      if (!fs.existsSync(r.path)) throw new Error('文件在本机已被删除')
+      const sheets = readReportSheets(r.path, r.fileName)
+      const prev = this.findPrevious(r)
+      let prevText = ''
+      if (prev) {
+        try {
+          prevText = sheetsToText(readReportSheets(prev.path, prev.fileName), PREVIOUS_BUDGET_CHARS)
+        } catch {
+          prevText = ''
+        }
+      }
+      const content = [
+        `文件：${r.fileName}（来自群「${r.chatTitle}」，${r.fromName || '未知'} 发送于 ${utc7Text(r.receivedAt)}，UTC+7）`,
+        r.caption ? `发送时的说明：${r.caption}` : '',
+        `共 ${sheets.length} 个工作表：${sheets.map((s) => `「${s.name}」${s.rows.length} 行`).join('、')}`,
+        '',
+        '# 本期表格',
+        sheetsToText(sheets, CURRENT_BUDGET_CHARS),
+        ...(prevText
+          ? ['', `# 上一期同类表格（用于对比）：${prev!.fileName}，收到于 ${utc7Text(prev!.receivedAt)}`, prevText]
+          : ['', '（没有找到上一期同类表格，只根据本期数据分析）']),
+      ].join('\n')
+
+      const instructions = this.buildInstructions(
+        cfg.maxChars,
+        rulesForAi(this.getRules().text),
+        rulesForAi(this.getRules(r.typeKey).text),
+        r.typeKey
+      )
+      const res = await analyst.chat(
+        { messages: [{ role: 'user', content }], startDate: '', endDate: '' },
+        null,
+        () => {},
+        `rb:${id}`,
+        { instructions, noSql: true }
+      )
+      if (!res.ok) throw new Error(res.error || '分析失败')
+      r.analysis = res.reply.trim() || '（AI 没有给出结论）'
+      r.model = res.model
+      r.usage = res.usage
+      r.analyzedAt = Date.now()
+      r.compareWithId = prev?.id
+      r.compareWithName = prev?.fileName
+      r.status = 'done'
+      try {
+        fs.writeFileSync(
+          path.join(r.dir, 'analysis.md'),
+          `<!-- ${r.fileName} · 分析于 ${utc7Text(r.analyzedAt)} (UTC+7) · ${r.model}${prev ? ` · 对比 ${prev.fileName}` : ''} -->\n\n${r.analysis}\n`,
+          'utf-8'
+        )
+      } catch {
+        // 写结论文件失败不影响结果
+      }
+    } catch (err: any) {
+      r.status = 'error'
+      r.error = err?.message || String(err)
+    } finally {
+      this.busy.delete(id)
+      this.writeMeta(r)
+      this.scheduleSave()
+      this.emit()
+    }
+    if (r.status === 'done' && sendAfter) await this.send(id).catch(() => {})
+  }
+
+  /** 把分析结果发到目标群 */
+  public async send(id: string): Promise<RbState> {
+    const r = this.reports.find((x) => x.id === id)
+    if (!r?.analysis) return this.getState()
+    const target = this.getConfig().targetChatId
+    try {
+      if (!target) throw new Error('还没填发送的群 ID')
+      if (!this.getToken()) throw new Error('还没填 Bot Token')
+      await this.sendMarkdown(target, r.analysis, `📎 ${r.fileName} · ${r.chatTitle}`)
+      r.sentAt = Date.now()
+      r.sendError = undefined
+    } catch (err: any) {
+      r.sendError = err?.message || String(err)
+    }
+    this.scheduleSave()
+    this.emit()
+    return this.getState()
+  }
+
+  public stopAnalyze(id: string) {
+    this.queue = this.queue.filter((x) => x !== id)
+    const r = this.reports.find((x) => x.id === id)
+    if (r && r.status === 'queued') r.status = 'received'
+    this.analyst().stop(`rb:${id}`)
+    this.emit()
+  }
+
+  /** 删除一份表格（连同它的目录） */
+  public deleteReport(id: string): RbState {
+    this.stopAnalyze(id)
+    const idx = this.reports.findIndex((x) => x.id === id)
+    if (idx >= 0) {
+      const r = this.reports[idx]
+      const tablesRoot = path.resolve(this.root(), 'tables')
+      if (r.dir && path.resolve(r.dir).startsWith(tablesRoot + path.sep)) fs.rmSync(r.dir, { recursive: true, force: true })
+      this.reports.splice(idx, 1)
+    }
+    this.scheduleSave()
+    this.emit()
+    return this.getState()
+  }
+
+  public showFile(id: string) {
+    const r = this.reports.find((x) => x.id === id)
+    if (r && fs.existsSync(r.path)) shell.showItemInFolder(r.path)
+  }
+
+  /** 在文件管理器打开数据目录；typeKey 给了就定位到那份规则文件 */
+  public openDataDir(what: 'root' | 'rules' = 'root') {
+    const target = what === 'rules' ? this.rulesDir() : this.root()
+    fs.mkdirSync(target, { recursive: true })
+    void shell.openPath(target)
+  }
+
+  // ---------- 当天汇总 ----------
+
+  /** 把某天（UTC+7）所有已分析的表格结论汇总成一条 */
+  public async summarizeDay(date: string, sendAfter: boolean): Promise<RbState> {
+    const key = `summary:${date}`
+    if (this.busy.has(key)) return this.getState()
+    const list = this.reports.filter((r) => utc7Date(r.receivedAt) === date && r.status === 'done' && r.analysis)
+    if (!list.length) {
+      this.lastError = `${date} 还没有分析完成的表格，无法汇总`
+      this.emit()
+      return this.getState()
+    }
+    const cfg = this.getConfig()
+    this.busy.add(key)
+    this.emit()
+    try {
+      const analyst = this.analyst()
+      if (!analyst.isReady()) throw new Error(`${cfg.aiSiteId} 的 AI 设置还没填 API Key`)
+      const content = [
+        `日期：${date}（UTC+7），共 ${list.length} 份表格的分析结论：`,
+        ...list
+          .slice()
+          .reverse()
+          .map((r, i) => `\n## ${i + 1}. ${r.fileName}（群「${r.chatTitle}」）\n${r.analysis}`),
+      ].join('\n')
+      const instructions = `你是运营总监的助理。下面是同一天各份表格的 AI 分析结论，请汇总成一条发到管理群的日报。
+## 输出格式（Telegram 群，精简明了）
+第一行：🗂 表格分析汇总（${date}）
+然后每份表格一行：「- 表格名：一句话总体判断 + 最关键的 1 个数字」
+最后「🔥 重点关注」：最需要处理的 1~3 件事
+- 不要表格和标题，不超过 ${Math.max(cfg.maxChars, 600)} 字，只用下面给的结论，不要编新数字。`
+      const res = await analyst.chat(
+        { messages: [{ role: 'user', content }], startDate: '', endDate: '' },
+        null,
+        () => {},
+        `rb:${key}`,
+        { instructions, noSql: true }
+      )
+      if (!res.ok) throw new Error(res.error || '汇总失败')
+      const summary: RbSummary = {
+        id: `${date}_${Date.now()}`,
+        date,
+        reportIds: list.map((r) => r.id),
+        text: res.reply.trim(),
+        model: res.model,
+        usage: res.usage,
+        createdAt: Date.now(),
+      }
+      this.summaries.unshift(summary)
+      this.summaries.splice(MAX_SUMMARIES)
+      if (sendAfter) await this.sendSummaryInner(summary)
+    } catch (err: any) {
+      this.lastError = `汇总失败：${err?.message || err}`
+    } finally {
+      this.busy.delete(key)
+      this.scheduleSave()
+      this.emit()
+    }
+    return this.getState()
+  }
+
+  private async sendSummaryInner(s: RbSummary) {
+    const target = this.getConfig().targetChatId
+    try {
+      if (!target) throw new Error('还没填发送的群 ID')
+      await this.sendMarkdown(target, s.text, '')
+      s.sentAt = Date.now()
+      s.sendError = undefined
+    } catch (err: any) {
+      s.sendError = err?.message || String(err)
+    }
+  }
+
+  public async sendSummary(id: string): Promise<RbState> {
+    const s = this.summaries.find((x) => x.id === id)
+    if (s) {
+      await this.sendSummaryInner(s)
+      this.scheduleSave()
+      this.emit()
+    }
+    return this.getState()
+  }
+
+  public deleteSummary(id: string): RbState {
+    this.summaries = this.summaries.filter((x) => x.id !== id)
+    this.scheduleSave()
+    this.emit()
+    return this.getState()
+  }
+
+  /** 发一条测试消息到目标群，确认群 ID 和机器人权限没问题 */
+  public async testSend(): Promise<{ ok: boolean; error?: string }> {
+    const target = this.getConfig().targetChatId
+    if (!target) return { ok: false, error: '还没填发送的群 ID' }
+    try {
+      await this.sendText(target, '✅ 表格分析机器人：测试消息，之后分析结果会发到这个群。')
+      return { ok: true }
+    } catch (err: any) {
+      return { ok: false, error: err?.message || String(err) }
+    }
+  }
+}

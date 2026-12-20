@@ -20,6 +20,7 @@ import Tab5FourTabComparePanel from './components/Tab5FourTabComparePanel.vue'
 import Tab5SqlConsolePanel from './components/Tab5SqlConsolePanel.vue'
 import Tab5AiAnalystPanel from './components/Tab5AiAnalystPanel.vue'
 import Tab5TelegramBotPanel from './components/Tab5TelegramBotPanel.vue'
+import Tab5ReportBotPanel from './components/Tab5ReportBotPanel.vue'
 import Tab5LocalAiPanel from './components/Tab5LocalAiPanel.vue'
 import Tab5ShareServerDialog from './components/Tab5ShareServerDialog.vue'
 import Tab5ShareLogDialog from './components/Tab5ShareLogDialog.vue'
@@ -36,6 +37,7 @@ const MENU_ITEMS: { id: Tab5AnalyticsMenu; icon: string; label: string; desc: st
   { id: 'ai', icon: '🤖', label: 'AI 数据分析', desc: 'ChatGPT / Claude 自动查库并分析数据' },
   { id: 'local', icon: '🖥️', label: '本地 AI 模型', desc: '本机显卡运行 Qwen，启停 / 测试 / 设置' },
   { id: 'telegram', icon: '📨', label: 'Telegram AI 机器人', desc: '直接提问用本地 AI，/ai 用云端 AI' },
+  { id: 'reports', icon: '📑', label: '群报表 AI 分析', desc: '机器人收各项目群报表，AI 找异常 / 提升并发群' },
 ]
 
 const activeMenu = ref<Tab5AnalyticsMenu>('overview')
@@ -725,6 +727,8 @@ onUnmounted(() => {
           :key="`tg-${activeSiteId}`"
           :site-id="activeSiteId"
         />
+
+        <Tab5ReportBotPanel v-else-if="activeMenu === 'reports'" />
       </div>
     </section>
 

@@ -495,7 +495,19 @@ export const TAB1_INJECTED_SCRIPT = `
   // ==========================================
   // 9. 提现列表轮询监听 + 自动消息推送与自动审核通过
   // ==========================================
-  const TARGET_WITHDRAW_STATUSES = ['支付成功', '支付失败'];
+  // 最终状态 → 推送分组：成功 / 失败 / 取消（风控、财务的取消和拒绝、超时关闭都算取消）
+  const WITHDRAW_STATUS_GROUP = {
+    '支付成功': 'success',
+    '支付失败': 'fail',
+    '风控审核取消': 'cancel',
+    '风控审核拒绝': 'cancel',
+    '财务审核取消': 'cancel',
+    '财务审核拒绝': 'cancel',
+    '超时关闭': 'cancel',
+  };
+  const WITHDRAW_GROUP_LABEL = { success: '支付成功', fail: '支付失败', cancel: '取消' };
+  // 待推订单被新单挤出第一页时，最多往后翻这么多页去找它的最新状态
+  const WITHDRAW_MAX_PAGES = 5;
 
   function getTodayDateString() {
     const d = new Date();
@@ -547,8 +559,8 @@ export const TAB1_INJECTED_SCRIPT = `
     }
   }
 
-  async function fetchWithdrawList(pageSize = 100) {
-    const url = getBaseUrl() + '/withdraw/list?offset=0&limit=' + pageSize + '&userAccount=&orderStatus=&startTime=&endTime=&timeSearchType=2&tripartiteId=&financeAuditWithdrawType=&withdrawOrderMoney=&testTierFilter=2&pageNumber=1&pageSize=' + pageSize + '&_=' + Date.now();
+  async function fetchWithdrawList(pageSize = 100, pageNumber = 1) {
+    const url = getBaseUrl() + '/withdraw/list?offset=' + (pageNumber - 1) * pageSize + '&limit=' + pageSize + '&userAccount=&orderStatus=&startTime=&endTime=&timeSearchType=2&tripartiteId=&financeAuditWithdrawType=&withdrawOrderMoney=&testTierFilter=2&pageNumber=' + pageNumber + '&pageSize=' + pageSize + '&_=' + Date.now();
     const res = await fetchWithTimeout(url, {
       method: 'GET',
       headers: {
@@ -727,6 +739,14 @@ export const TAB1_INJECTED_SCRIPT = `
     const failContentTemplate = String(
       options.failContentTemplate ?? options.contentTemplate ?? ''
     ).trim();
+    const templates = {
+      success: { title: successTitleTemplate, content: successContentTemplate },
+      fail: { title: failTitleTemplate, content: failContentTemplate },
+      cancel: {
+        title: String(options.cancelTitleTemplate ?? '').trim(),
+        content: String(options.cancelContentTemplate ?? '').trim(),
+      },
+    };
 
     const pendingSet = new Set(
       Array.isArray(options.pendingOrderIds)
@@ -763,11 +783,32 @@ export const TAB1_INJECTED_SCRIPT = `
 
     const nextBaselineId = Math.max(parsedBase, maxIdInList);
 
+    // 待推订单被新单挤出第一页时往后翻页找（最多 WITHDRAW_MAX_PAGES 页），不再直接丢掉
+    let allLoaded = list.length < 100;
+    const minIdOf = (arr) => arr.reduce((m, it) => {
+      const v = Number(it?.id) || 0;
+      return v > 0 && v < m ? v : m;
+    }, Infinity);
+    let minLoadedId = minIdOf(list);
+    for (let page = 2; page <= WITHDRAW_MAX_PAGES && !allLoaded; page++) {
+      const minPending = Array.from(pendingSet).reduce((m, v) => (v < m ? v : m), Infinity);
+      if (!(minPending < minLoadedId)) break;
+      const more = await fetchWithdrawList(100, page);
+      if (more.length < 100) allLoaded = true;
+      if (!more.length) break;
+      list.push(...more);
+      for (const item of more) {
+        const id = Number(item?.id) || 0;
+        if (id > parsedBase) pendingSet.add(id);
+      }
+      minLoadedId = Math.min(minLoadedId, minIdOf(more));
+    }
+
     const listIdSet = new Set();
     const pendingOrdersInList = [];
     for (const item of list) {
       const id = Number(item?.id) || 0;
-      if (!id) continue;
+      if (!id || listIdSet.has(id)) continue;
       listIdSet.add(id);
       if (pendingSet.has(id)) {
         pendingOrdersInList.push(item);
@@ -775,8 +816,9 @@ export const TAB1_INJECTED_SCRIPT = `
     }
     pendingOrdersInList.sort((a, b) => (Number(a.id) || 0) - (Number(b.id) || 0));
 
+    // 只丢掉翻过的范围内确实找不到的单（被删了）；比翻到的最小 ID 还早的先留着，下一轮再找
     for (const cachedId of Array.from(pendingSet)) {
-      if (!listIdSet.has(cachedId)) {
+      if (!listIdSet.has(cachedId) && (allLoaded || cachedId > minLoadedId)) {
         pendingSet.delete(cachedId);
       }
     }
@@ -784,35 +826,48 @@ export const TAB1_INJECTED_SCRIPT = `
     const pushedRecords = [];
     const todayStr = getTodayDateString();
 
-    // 本次拉到、状态已是支付成功 / 支付失败的订单：按状态分两组，每组一条消息推给这组全部用户
-    const groups = { success: [], fail: [] };
+    // 本次拉到、已是最终状态的订单：按 成功 / 失败 / 取消 分三组，每组一条消息推给这组全部用户
+    const groups = { success: [], fail: [], cancel: [] };
     const cleanupSteps = [];
     for (const order of pendingOrdersInList) {
-      const statusText = order?.orderStatusFormatter;
-      if (!TARGET_WITHDRAW_STATUSES.includes(statusText)) {
+      const groupKey = WITHDRAW_STATUS_GROUP[String(order?.orderStatusFormatter || '').trim()];
+      if (!groupKey) {
         continue;
       }
       if (!String(order.userAccount || '').trim()) {
         pendingSet.delete(Number(order.id));
         continue;
       }
-      groups[statusText === '支付成功' ? 'success' : 'fail'].push(order);
+      groups[groupKey].push(order);
     }
 
-    for (const key of ['success', 'fail']) {
+    for (const key of ['success', 'fail', 'cancel']) {
       const orders = groups[key];
       if (orders.length === 0) continue;
-      const isSuccess = key === 'success';
       const users = Array.from(new Set(orders.map((o) => String(o.userAccount).trim())));
-      const statusText = isSuccess ? '支付成功' : '支付失败';
+      const statusText = WITHDRAW_GROUP_LABEL[key];
+      const tpl = templates[key];
+      if (!tpl.title) {
+        // 没填这一组的模板：不推，订单移出待推缓存，免得每轮重复报错
+        for (const o of orders) pendingSet.delete(Number(o.id));
+        pushedRecords.push({
+          ok: false,
+          orderIds: orders.map((o) => Number(o.id)),
+          userAccounts: users,
+          orderStatusFormatter: statusText,
+          title: '',
+          error: '没填「' + statusText + '」的消息标题，已跳过',
+        });
+        continue;
+      }
       // 一条消息发多人：模板里的 {字段} 只有这组订单都一样时才替换成值，否则留空（如 {userAccount}）
       const common = {};
       for (const k of Object.keys(orders[0] || {})) {
         const v = orders[0][k];
         common[k] = orders.every((o) => o[k] === v) ? v : '';
       }
-      const renderedTitle = renderTemplateText(isSuccess ? successTitleTemplate : failTitleTemplate, common).trim();
-      const renderedContent = renderTemplateText(isSuccess ? successContentTemplate : failContentTemplate, common).trim();
+      const renderedTitle = renderTemplateText(tpl.title, common).trim();
+      const renderedContent = renderTemplateText(tpl.content, common).trim();
 
       try {
         await createAnnouncementPush({
