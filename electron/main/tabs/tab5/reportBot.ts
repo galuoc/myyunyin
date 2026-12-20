@@ -7,6 +7,7 @@ import { parseXlsxAllSheets } from '../tab2/ppBetLimitHelper'
 import { decryptKey, encryptKey, maskKey, type Tab5AiAnalyst, type Tab5AiUsage } from './aiAnalyst'
 import { htmlToPlain, markdownToTelegramBlocks, packTelegramMessages } from './telegramFormat'
 import { renderTablePng } from './tableImage'
+import { buildDailyComparison } from './reportDaily'
 
 /**
  * Tab5「群报表 AI 分析」：一个独立的 Telegram 机器人（Token 不能和 201 / 106 的问答机器人共用），专门分析表格
@@ -868,11 +869,12 @@ export class Tab5ReportBot {
 1. 表格可能有多个工作表，每个工作表都要看，不能漏掉任何一张。
 2. 找出【异常】：指标大幅下滑或异常飙升、比例不合理（如提现 / 充值、杀率、转化率、留存）、数据前后矛盾或明显录错、某渠道 / 游戏 / 日期突然变化。
 3. 找出【明显提升】：表现明显变好的指标、渠道、活动。
-4. 提供了上一期同类表格时必须对比，写出变化幅度（%）；表里本身有多天数据时，用最新一天和前几天比。
-5. 下面的「分析规则」是用户定的，优先级最高，必须逐条检查。
+4. 带日期的报表（给了「最新一天对比」时）：只分析最新那一天和最近几天的走势——今天对比前一天 / 前 7 天均值 / 上周同日，近 3 天均值对比再往前 7 天；变化幅度直接用程序算好的数。更早日期的历史问题不要再报（之前的日报已经报过）。几个对比方向一致、幅度大的才是真异常；只比前一天大变、比均值正常的，多半是前一天本身异常，要说明；单日波动不大但近 3 天持续走低 / 走高的，算趋势要报。
+5. 不是按日的报表：提供了上一期同类表格时必须对比，写出变化幅度（%）。
+6. 下面的「分析规则」是用户定的，优先级最高，必须逐条检查。
 
 ## 输出格式（会直接发到 Telegram 群，务必精简明了）
-第一行：📊 表格名（日期）
+第一行：📊 表格名（最新数据的日期）
 ⚠️ 异常：最多 5 条，按严重程度排序
 📈 提升：最多 3 条
 💡 建议：最多 2 条，没有可省略
@@ -901,7 +903,9 @@ ${typeRules || '（无）'}`
       if (!analyst.isReady()) throw new Error(`${cfg.aiSiteId} 的 AI 设置还没填 API Key（Tab5 → AI 数据分析里配置）`)
       if (!fs.existsSync(r.path)) throw new Error('文件在本机已被删除')
       const sheets = readReportSheets(r.path, r.fileName)
-      const prev = this.findPrevious(r)
+      // 按日报表：程序先算好最新一天的对比；表里已有历史，不再拿上一份文件对比
+      const daily = buildDailyComparison(sheets)
+      const prev = daily ? null : this.findPrevious(r)
       let prevText = ''
       if (prev) {
         try {
@@ -915,11 +919,21 @@ ${typeRules || '（无）'}`
         r.caption ? `发送时的说明：${r.caption}` : '',
         `共 ${sheets.length} 个工作表：${sheets.map((s) => `「${s.name}」${s.rows.length} 行`).join('、')}`,
         '',
-        '# 本期表格',
-        sheetsToText(sheets, CURRENT_BUDGET_CHARS),
-        ...(prevText
-          ? ['', `# 上一期同类表格（用于对比）：${prev!.fileName}，收到于 ${utc7Text(prev!.receivedAt)}`, prevText]
-          : ['', '（没有找到上一期同类表格，只根据本期数据分析）']),
+        ...(daily
+          ? [
+              `# 最新一天（${daily.latestDate}）对比（程序已算好，数字以这里为准）`,
+              daily.text,
+              '',
+              '# 原始表格（按日的表只保留最近 15 天，供核对和找原因）',
+              sheetsToText(daily.recentSheets, CURRENT_BUDGET_CHARS),
+            ]
+          : [
+              '# 本期表格',
+              sheetsToText(sheets, CURRENT_BUDGET_CHARS),
+              ...(prevText
+                ? ['', `# 上一期同类表格（用于对比）：${prev!.fileName}，收到于 ${utc7Text(prev!.receivedAt)}`, prevText]
+                : ['', '（没有找到上一期同类表格，只根据本期数据分析）']),
+            ]),
       ].join('\n')
 
       const instructions = this.buildInstructions(

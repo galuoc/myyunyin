@@ -1,7 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { formatNumberWithCommas } from '../tab3/utils/formatters'
 import { buildWorksheetXml, triggerMultiSheetXlsxDownload, type ExcelCellItem } from '../tab3/utils/excelExport'
+import ChannelGroupPicker from '../tab5/components/ChannelGroupPicker.vue'
+import { matchGroupName } from '../tab5/utils/channelGroups'
 
 /**
  * 存款统计：范围内每天首充、2存…10存各多少人（第几存按会员全部时间的成功充值先后），可按注册渠道筛选，下面按渠道汇总
@@ -50,19 +52,17 @@ const chSet = computed(() => new Set(channels.value))
 const chOk = (ch: string) => !channels.value.length || chSet.value.has(ch)
 /** 这条记录要不要算：勾了只看当天首充时，2存起只算 same = 1 的 */
 const rowOk = (s: SeqRow) => s.seq === 1 || !sameOn.value || s.same === 1
-const channelLabel = computed(() => (channels.value.length ? channels.value.join('、') : '全部'))
+const channelLabel = computed(() => {
+  if (!channels.value.length) return '全部'
+  const g = matchGroupName(channels.value, (ch) => channelSummary.value.some((c) => c.ch === ch))
+  return g ? `分组 ${g}（${channels.value.join('、')}）` : channels.value.join('、')
+})
+/** 下拉框选项：渠道 + 首充人数（首充多的在前） */
+const channelOptions = computed(() => channelSummary.value.map((c) => ({ name: c.ch, count: c.seq[0].users })))
 watch(report, () => {
   const has = new Set(channelSummary.value.map((c) => c.ch))
   channels.value = channels.value.filter((ch) => has.has(ch))
 })
-
-const chOpen = ref(false)
-const chBox = ref<HTMLElement | null>(null)
-function onDocClick(e: MouseEvent) {
-  if (chOpen.value && chBox.value && !chBox.value.contains(e.target as Node)) chOpen.value = false
-}
-onMounted(() => document.addEventListener('mousedown', onDocClick))
-onUnmounted(() => document.removeEventListener('mousedown', onDocClick))
 
 /** 范围内每一天（没人充值的日子也列出来） */
 const dates = computed(() => {
@@ -196,22 +196,7 @@ function exportExcel() {
         <span>🧮 存款统计 · 每天第几笔存款各多少人（第几存按会员全部时间的成功充值先后）</span>
         <div class="dc-tools">
           <span class="dc-label">渠道</span>
-          <div ref="chBox" class="dc-ch">
-            <button class="select-input dc-ch-btn" :title="channelLabel" @click="chOpen = !chOpen">
-              {{ channels.length ? (channels.length === 1 ? channels[0] : `已选 ${channels.length} 个渠道`) : '全部渠道' }} ▾
-            </button>
-            <div v-if="chOpen" class="dc-ch-pop">
-              <label class="dc-ch-item dc-ch-all">
-                <input type="checkbox" :checked="!channels.length" @change="channels = []" />
-                全部渠道
-              </label>
-              <label v-for="c in channelSummary" :key="c.ch" class="dc-ch-item">
-                <input type="checkbox" :checked="chSet.has(c.ch)" @change="pick(c.ch)" />
-                <span class="dc-ch-name">{{ c.ch }}</span>
-                <span class="dc-ch-n">首充 {{ c.seq[0].users }}</span>
-              </label>
-            </div>
-          </div>
+          <ChannelGroupPicker v-model="channels" :options="channelOptions" count-label="首充" />
           <label class="dc-same" :title="hasSameField ? '勾上：2存、3存…只算首充也在这一天的会员（当天首充后又复充）；不勾：所有会员' : '数据端版本太旧，没有这个数据，需先升级数据端'">
             <input v-model="sameDayOnly" type="checkbox" :disabled="!hasSameField" />
             2存起只看当天首充的人
@@ -308,56 +293,6 @@ function exportExcel() {
   display: flex;
   align-items: center;
   gap: 6px;
-}
-.dc-ch {
-  position: relative;
-}
-.dc-ch-btn {
-  max-width: 220px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  cursor: pointer;
-  text-align: left;
-}
-.dc-ch-pop {
-  position: absolute;
-  top: calc(100% + 4px);
-  left: 0;
-  z-index: 30;
-  min-width: 240px;
-  max-height: 360px;
-  overflow: auto;
-  padding: 6px;
-  background: #fff;
-  border: 1px solid #cbd5e1;
-  border-radius: 8px;
-  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.15);
-}
-.dc-ch-item {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 6px;
-  border-radius: 4px;
-  font-size: 12.5px;
-  cursor: pointer;
-  white-space: nowrap;
-}
-.dc-ch-item:hover {
-  background: #f1f5f9;
-}
-.dc-ch-all {
-  border-bottom: 1px solid #e2e8f0;
-  margin-bottom: 4px;
-  font-weight: 600;
-}
-.dc-ch-name {
-  flex: 1;
-}
-.dc-ch-n {
-  color: #94a3b8;
-  font-size: 11.5px;
 }
 .dc-same {
   display: flex;
