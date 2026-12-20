@@ -276,6 +276,7 @@ function saveCurrent() {
   margin-bottom: 8px;
   padding-bottom: 8px;
   border-bottom: 1px solid #e2e8f0;
+  flex-shrink: 0;
 }
 .group-title {
   font-size: 11.5px;
