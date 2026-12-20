@@ -4,7 +4,17 @@ import { app, shell } from 'electron'
 import { readConfig, writeConfig, type Tab5StoredReportBotConfig } from '../../core/configStore'
 import type { Tab1SiteId } from '../tab1/config'
 import { parseXlsxAllSheets } from '../tab2/ppBetLimitHelper'
-import { decryptKey, encryptKey, maskKey, type Tab5AiAnalyst, type Tab5AiUsage } from './aiAnalyst'
+import {
+  decryptKey,
+  encryptKey,
+  maskKey,
+  type Tab5AiAnalyst,
+  type Tab5AiAttachment,
+  type Tab5AiContext,
+  type Tab5AiExportFile,
+  type Tab5AiUsage,
+} from './aiAnalyst'
+import { AI_MAX_TOTAL_BYTES, attachmentFromBuffer } from './aiAttachments'
 import { htmlToPlain, markdownToTelegramBlocks, packTelegramMessages } from './telegramFormat'
 import { renderTablePng } from './tableImage'
 import { buildDailyComparison } from './reportDaily'
@@ -15,6 +25,8 @@ import { buildDailyComparison } from './reportDaily'
  * - 用配好的云端 AI（ChatGPT / Claude，用哪个站点的 AI 设置可选）找异常和明显提升；有上一期同类表格时一起给 AI 对比
  * - 分析规则放在本机文件里：通用规则 + 每类表格（文件名去掉日期数字后相同）的专属规则，每次分析都读最新的
  * - 分析结果精简后发到指定的群（填群 ID）
+ * - 群里 @机器人 提问（可带多张图片 / 多个文件，或回复某条消息）：和 Tab5「AI 数据分析」一样能查库，而且 201 / 106 两个站点的库都能查；
+ *   只在设置里配了的群（「只监听这些群」+「发送到群」）回答，私聊和其他群不回答
  * 注意：机器人要在 BotFather 关掉 Group Privacy（或设为群管理员），否则收不到群里的文件
  *
  * 本机目录（userData/tab5-report-bot）：
@@ -103,6 +115,32 @@ export interface RbPublicConfig {
   aiSiteId: Tab1SiteId
   /** 每条分析的字数上限 */
   maxChars: number
+  /** 允许在配置的群里 @机器人 提问（能查 201 / 106 的库） */
+  qaEnabled: boolean
+}
+
+/** 群里 @机器人 的一次提问 */
+export interface RbQa {
+  id: string
+  chatId: string
+  chatTitle: string
+  fromName: string
+  fromId: number
+  messageId: number
+  question: string
+  /** 随提问一起的文件 / 图片（已存到本机 qa 目录） */
+  files: { name: string; path: string; size: number }[]
+  status: 'running' | 'done' | 'error'
+  answer?: string
+  error?: string
+  model?: string
+  usage?: Tab5AiUsage
+  /** 查了几次库，各查的哪个站点 */
+  sqlCount?: number
+  sqlSites?: string[]
+  exports?: string[]
+  at: number
+  answeredAt?: number
 }
 
 export interface RbState {
@@ -122,6 +160,10 @@ export interface RbState {
   summaries: RbSummary[]
   /** 正在分析 / 汇总的表格 ID 或 summary:日期 */
   busyIds: string[]
+  /** 最近的提问（新的在前） */
+  qa: RbQa[]
+  /** 可以 @机器人 提问的群 ID（「只监听这些群」+「发送到群」） */
+  qaChatIds: string[]
 }
 
 const API_BASE = 'https://api.telegram.org'
@@ -138,7 +180,23 @@ const PREVIOUS_BUDGET_CHARS = 40_000
 const TABLE_EXTS = new Set(['.xlsx', '.xlsm', '.csv', '.tsv'])
 const DEFAULT_MAX_CHARS = 600
 const GENERAL_RULES_NAME = '_通用规则'
-
+/** 提问记录保留条数 */
+const MAX_QA = 300
+const STATE_QA = 60
+/** 同时最多回答几个提问（每个群同一时间只答一个） */
+const QA_MAX_CONCURRENT = 2
+/** 带给 AI 的同群最近几轮问答 */
+const QA_CONTEXT_TURNS = 6
+const QA_DEFAULT_RANGE_DAYS = 30
+const MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+/** 相册（多图 / 多文件）在 Telegram 里是多条消息，等这么久收齐 */
+const MEDIA_GROUP_WAIT_MS = 1_500
+const QA_HELP = [
+  '🤖 表格分析机器人：@我 + 问题即可，例如：',
+  '@{bot} 201 昨天的充值、提现和首充人数？',
+  '@{bot} 对比 201 和 106 最近 7 天的杀率',
+  '可以同时发多张图片 / 多个文件（Excel、CSV、PDF、图片），在说明里 @我 提问；也可以回复某条文件消息并 @我。',
+].join('\n')
 const DEFAULT_GENERAL_RULES = `# 通用分析规则（所有表格都用）
 # 每行一条，AI 每次分析都会读这里最新的内容。可以在页面上改，也可以直接改这个文件。
 # 以 # 开头的行是注释，不会发给 AI。
@@ -161,6 +219,8 @@ const README = `# 群报表 AI 分析 · 本机数据目录
   - meta.json：来源群、发送人、收到时间（UTC+7）、表格类型、各工作表行列数
   - analysis.md：AI 分析结论（分析后才有，重新分析会覆盖）
 
+- qa/<YYYY-MM-DD>/：群里 @机器人 提问时带的图片 / 文件（提问和回答记录在 reports.json 的 qa 里）
+
 时间都是 UTC+7。规则文件改完立即生效（下一次分析时读取）。
 `
 
@@ -180,6 +240,25 @@ function utc7Text(ts: number): string {
 
 function utc7Date(ts: number): string {
   return new Date(ts + 7 * 3600_000).toISOString().slice(0, 10)
+}
+
+function utc7DateOffset(days: number): string {
+  return new Date(Date.now() + 7 * 3600_000 + days * 86400_000).toISOString().slice(0, 10)
+}
+
+type TgFile = { fileId: string; name: string; mime: string; size: number }
+
+/** 消息里的图片（取最大尺寸）或文件 */
+function fileFromMessage(msg: any): TgFile | null {
+  if (Array.isArray(msg?.photo) && msg.photo.length > 0) {
+    const p = msg.photo.reduce((a: any, b: any) => (Number(b.file_size || 0) >= Number(a.file_size || 0) ? b : a))
+    return { fileId: String(p.file_id), name: `photo_${msg.message_id}.jpg`, mime: 'image/jpeg', size: Number(p.file_size || 0) }
+  }
+  if (msg?.document?.file_id) {
+    const d = msg.document
+    return { fileId: String(d.file_id), name: String(d.file_name || `file_${msg.message_id}`), mime: String(d.mime_type || ''), size: Number(d.file_size || 0) }
+  }
+  return null
 }
 
 function escapeHtml(s: string): string {
@@ -341,10 +420,18 @@ export class Tab5ReportBot {
   private queue: string[] = []
   private working = false
   private saveTimer: NodeJS.Timeout | null = null
+  private qa: RbQa[] = []
+  /** 正在回答的群 */
+  private qaBusyChats = new Set<string>()
+  private qaActive = 0
+  private qaQueue: (() => Promise<void>)[] = []
+  private mediaGroups = new Map<string, { msgs: any[]; timer: ReturnType<typeof setTimeout> }>()
 
   constructor(
     private readonly getAnalyst: (siteId: Tab1SiteId) => Tab5AiAnalyst,
-    private readonly notify: (state: RbState) => void
+    private readonly notify: (state: RbState) => void,
+    /** 各站点的库（Tab5 没启用该站点时为 null） */
+    private readonly getContext: (siteId: Tab1SiteId) => Tab5AiContext | null = () => null
   ) {
     this.load()
     this.ensureDataDir()
@@ -400,7 +487,9 @@ export class Tab5ReportBot {
       const json = JSON.parse(fs.readFileSync(p, 'utf-8'))
       this.reports = Array.isArray(json?.reports) ? json.reports : []
       this.summaries = Array.isArray(json?.summaries) ? json.summaries : []
-    } catch (err) {
+      this.qa = Array.isArray(json?.qa) ? json.qa : []
+      // 上次退出时还在回答的，标成失败
+      for (const q of this.qa) if (q.status === 'running') Object.assign(q, { status: 'error', error: '程序关闭，回答中断' })    } catch (err) {
       console.error('[Tab5ReportBot] 读取表格索引失败:', err)
     }
   }
@@ -408,7 +497,7 @@ export class Tab5ReportBot {
   private saveNow() {
     try {
       fs.mkdirSync(this.root(), { recursive: true })
-      fs.writeFileSync(this.indexPath(), JSON.stringify({ reports: this.reports, summaries: this.summaries }, null, 1), 'utf-8')
+      fs.writeFileSync(this.indexPath(), JSON.stringify({ reports: this.reports, summaries: this.summaries, qa: this.qa }, null, 1), 'utf-8')
     } catch (err) {
       console.error('[Tab5ReportBot] 保存表格索引失败:', err)
     }
@@ -435,6 +524,7 @@ export class Tab5ReportBot {
       autoSend: !!s.autoSend,
       aiSiteId: s.aiSiteId === '106' ? '106' : '201',
       maxChars: Math.min(3000, Math.max(200, Number(s.maxChars) || DEFAULT_MAX_CHARS)),
+      qaEnabled: s.qaEnabled !== false,
     }
   }
 
@@ -492,6 +582,8 @@ export class Tab5ReportBot {
       totalReports: this.reports.length,
       summaries: this.summaries,
       busyIds: [...this.busy],
+      qa: this.qa.slice(0, STATE_QA),
+      qaChatIds: [...this.qaChatIds()],
     }
   }
 
@@ -521,6 +613,7 @@ export class Tab5ReportBot {
     if (patch.autoSend !== undefined) next.autoSend = !!patch.autoSend
     if (patch.aiSiteId !== undefined) next.aiSiteId = patch.aiSiteId === '106' ? '106' : '201'
     if (patch.maxChars !== undefined) next.maxChars = Number(patch.maxChars) || DEFAULT_MAX_CHARS
+    if (patch.qaEnabled !== undefined) next.qaEnabled = !!patch.qaEnabled
     this.writeStored(next)
 
     const shouldRun = !!this.readStored().enabled && !!this.getToken()
@@ -555,22 +648,50 @@ export class Tab5ReportBot {
     return json.result as T
   }
 
-  private async sendText(chatId: string, text: string) {
+  /** replyTo：回复（引用）群里的那条提问 */
+  private replyParams(replyTo?: number) {
+    return replyTo ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {}
+  }
+
+  private async sendText(chatId: string, text: string, replyTo?: number) {
     for (const part of splitMessage(text)) {
-      await this.api('sendMessage', { chat_id: chatId, text: part, link_preview_options: { is_disabled: true } })
+      await this.api('sendMessage', { chat_id: chatId, text: part, link_preview_options: { is_disabled: true }, ...this.replyParams(replyTo) })
     }
   }
 
-  private async sendHtml(chatId: string, blocks: string[]) {
+  private async sendHtml(chatId: string, blocks: string[], replyTo?: number) {
     for (const html of packTelegramMessages(blocks, TG_MESSAGE_LIMIT)) {
       try {
-        await this.api('sendMessage', { chat_id: chatId, text: html, parse_mode: 'HTML', link_preview_options: { is_disabled: true } })
+        await this.api('sendMessage', {
+          chat_id: chatId,
+          text: html,
+          parse_mode: 'HTML',
+          link_preview_options: { is_disabled: true },
+          ...this.replyParams(replyTo),
+        })
       } catch (err: any) {
         // HTML 解析失败改发纯文字；群 ID 不对之类的错误照样抛出
         if (!/parse|entit|tag/i.test(String(err?.message || ''))) throw err
-        await this.sendText(chatId, htmlToPlain(html))
+        await this.sendText(chatId, htmlToPlain(html), replyTo)
       }
     }
+  }
+
+  /** 把 AI 导出的 CSV 作为附件发到群里 */
+  private async sendDocument(chatId: string, file: Tab5AiExportFile, replyTo?: number) {
+    const size = fs.statSync(file.path).size
+    if (size > MAX_UPLOAD_BYTES) {
+      await this.sendText(chatId, `📥 ${file.name} 超过 Telegram 50MB 上限，已保存在管理员电脑上。`, replyTo)
+      return
+    }
+    const form = new FormData()
+    form.append('chat_id', chatId)
+    form.append('document', new Blob([new Uint8Array(fs.readFileSync(file.path))], { type: 'text/csv' }), file.name)
+    form.append('caption', file.written < file.rowCount ? `📥 ${file.name}：共 ${file.rowCount} 行，文件包含前 ${file.written} 行` : `📥 ${file.name}：共 ${file.rowCount} 行`)
+    if (replyTo) form.append('reply_parameters', JSON.stringify({ message_id: replyTo, allow_sending_without_reply: true }))
+    const resp = await fetch(`${API_BASE}/bot${this.getToken()}/sendDocument`, { method: 'POST', body: form, signal: AbortSignal.timeout(120_000) })
+    const json: any = await resp.json().catch(() => null)
+    if (!json?.ok) throw new Error(json?.description || `HTTP ${resp.status}`)
   }
 
   private async sendPhoto(chatId: string, png: Buffer) {
@@ -583,7 +704,7 @@ export class Tab5ReportBot {
   }
 
   /** Markdown 转 Telegram HTML 发送，宽表格转图片 */
-  private async sendMarkdown(chatId: string, markdown: string, footer: string) {
+  private async sendMarkdown(chatId: string, markdown: string, footer: string, replyTo?: number) {
     const blocks = markdownToTelegramBlocks(markdown)
     let pending: string[] = []
     for (const block of blocks) {
@@ -591,7 +712,7 @@ export class Tab5ReportBot {
         pending.push(block.html)
         continue
       }
-      if (pending.length) await this.sendHtml(chatId, pending)
+      if (pending.length) await this.sendHtml(chatId, pending, replyTo)
       pending = []
       try {
         await this.sendPhoto(chatId, await renderTablePng(block.head, block.rows, block.rightAlign))
@@ -600,7 +721,7 @@ export class Tab5ReportBot {
       }
     }
     if (footer) pending.push(`<i>${escapeHtml(footer)}</i>`)
-    if (pending.length) await this.sendHtml(chatId, pending)
+    if (pending.length) await this.sendHtml(chatId, pending, replyTo)
   }
 
   // ---------- 启停 ----------
@@ -634,6 +755,8 @@ export class Tab5ReportBot {
     this.running = false
     this.pollAbort?.abort()
     this.pollAbort = null
+    for (const g of this.mediaGroups.values()) clearTimeout(g.timer)
+    this.mediaGroups.clear()
     this.statusText = '已停止'
     this.emit()
   }
@@ -641,6 +764,7 @@ export class Tab5ReportBot {
   public destroy() {
     this.stop()
     for (const id of this.busy) this.analyst().stop(`rb:${id}`)
+    for (const chatId of this.qaBusyChats) this.analyst().stop(`rbqa:${chatId}`)
     if (this.saveTimer) {
       clearTimeout(this.saveTimer)
       this.saveTimer = null
@@ -714,19 +838,37 @@ export class Tab5ReportBot {
     const text = String(msg.text || msg.caption || '').trim()
     const cmd = /^\/([a-zA-Z_]+)(?:@\w+)?\b/.exec(text)?.[1]?.toLowerCase() || ''
 
-    if (cmd === 'chatid') {
-      await this.sendText(String(msg.chat.id), `本群 ID：${msg.chat.id}${chat ? `\n群名：${chat.title}` : ''}`).catch(() => {})
+    if (cmd === 'chatid' && chat) {
+      await this.sendText(String(msg.chat.id), `本群 ID：${msg.chat.id}\n群名：${chat.title}`).catch(() => {})
       this.emit()
       return
     }
-    if (!chat) {
-      if (msg.chat?.type === 'private') {
-        await this.sendText(String(msg.chat.id), '这是表格分析机器人：把我拉进群，群里发的 Excel / CSV 表格会自动保存并分析。在群里发 /chatid 可以看到群 ID。').catch(() => {})
-      }
-      return
-    }
+    // 私聊不回复（只在配置的群里用）
+    if (!chat) return
     this.emit()
 
+    // 相册：每张图 / 每个文件是一条消息，@机器人 的说明只在其中一条上，收齐后一起处理
+    const groupId = msg.media_group_id
+    if (!groupId) return this.handleMessages(chat, [msg])
+    const key = `${chat.id}:${groupId}`
+    const group = this.mediaGroups.get(key)
+    if (group) clearTimeout(group.timer)
+    const msgs = [...(group?.msgs || []), msg]
+    const timer = setTimeout(() => {
+      this.mediaGroups.delete(key)
+      msgs.sort((a, b) => Number(a.message_id) - Number(b.message_id))
+      void this.handleMessages(chat, msgs).catch((err) => console.error('[Tab5ReportBot] 处理消息失败:', err))
+    }, MEDIA_GROUP_WAIT_MS)
+    this.mediaGroups.set(key, { msgs, timer })
+  }
+
+  /** 一条消息或一个相册：@机器人 的是提问，否则按表格保存 / 分析 */
+  private async handleMessages(chat: RbChat, msgs: any[]) {
+    if (msgs.some((m) => this.mentionsBot(m))) return this.handleQuestion(chat, msgs)
+    for (const msg of msgs) await this.saveTableFromMessage(chat, msg)
+  }
+
+  private async saveTableFromMessage(chat: RbChat, msg: any) {
     const doc = msg.document
     if (!doc?.file_id) return
     const fileName = String(doc.file_name || `file_${msg.message_id}`)
@@ -819,6 +961,227 @@ export class Tab5ReportBot {
     } catch (err) {
       console.error('[Tab5ReportBot] 写 meta.json 失败:', err)
     }
+  }
+
+  // ---------- 群里 @机器人 提问 ----------
+
+  /** 可以提问的群：「只监听这些群」+「发送到群」；都没填就没有（不会对机器人所在的所有群开放） */
+  private qaChatIds(): Set<string> {
+    const cfg = this.getConfig()
+    const ids = cfg.sourceChatIds
+      .split(/[\s,，;；]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+    if (cfg.targetChatId) ids.push(cfg.targetChatId)
+    return new Set(ids)
+  }
+
+  /** 消息里 @了机器人，或者是回复机器人的消息（追问） */
+  private mentionsBot(msg: any): boolean {
+    const name = this.botUsername.toLowerCase()
+    if (!name || msg?.from?.is_bot) return false
+    const text = String(msg?.text ?? msg?.caption ?? '')
+    const ents: any[] = msg?.entities || msg?.caption_entities || []
+    if (ents.some((e) => e?.type === 'mention' && text.substr(Number(e.offset), Number(e.length)).toLowerCase() === `@${name}`)) return true
+    return String(msg?.reply_to_message?.from?.username || '').toLowerCase() === name
+  }
+
+  private async handleQuestion(chat: RbChat, msgs: any[]) {
+    const cfg = this.getConfig()
+    if (!cfg.qaEnabled) return
+    const first = msgs.find((m) => m?.text || m?.caption) || msgs[0]
+    const replyTo = Number(first.message_id)
+    const reply = (text: string) => this.sendText(chat.id, text, replyTo).catch(() => {})
+
+    // 没开通的群不回复
+    if (!this.qaChatIds().has(chat.id)) return
+    const question = String(first.text || first.caption || '')
+      .replace(new RegExp(`@${this.botUsername}\\b`, 'gi'), '')
+      .trim()
+    // 文件：这次一起发的，加上回复的那条消息里的（回复的是机器人自己的回答时不算）
+    const fileMsgs = msgs.filter((m) => fileFromMessage(m))
+    const replied = first.reply_to_message
+    const repliedIsBot = String(replied?.from?.username || '').toLowerCase() === this.botUsername.toLowerCase()
+    if (replied && fileFromMessage(replied)) fileMsgs.push(replied)
+    const quoted = replied && !fileFromMessage(replied) ? String(replied.text || replied.caption || '') : ''
+
+    if (!question && fileMsgs.length === 0) {
+      await reply(QA_HELP.replace(/\{bot\}/g, this.botUsername))
+      return
+    }
+    if (this.qaBusyChats.has(chat.id)) {
+      await reply('⏳ 本群上一个问题还在分析，请等它回复后再问。')
+      return
+    }
+    if (!this.analyst().isReady()) {
+      await reply(`❌ ${cfg.aiSiteId} 的 AI 设置还没填 API Key，暂时不能回答。`)
+      return
+    }
+    const from = first.from || {}
+    const q: RbQa = {
+      id: `${chat.id}_${replyTo}_${Date.now()}`,
+      chatId: chat.id,
+      chatTitle: chat.title,
+      fromName: `${from.first_name || ''} ${from.last_name || ''}`.trim() || (from.username ? `@${from.username}` : '未知'),
+      fromId: Number(from.id || 0),
+      messageId: replyTo,
+      question: question || '请分析这些文件',
+      files: [],
+      status: 'running',
+      at: Date.now(),
+    }
+    this.qa.unshift(q)
+    this.qa.splice(MAX_QA)
+    this.qaBusyChats.add(chat.id)
+    this.emit()
+    const run = () => this.answerQuestion(q, fileMsgs, repliedIsBot ? quoted.slice(0, 3000) : quoted.slice(0, 2000))
+    if (this.qaActive < QA_MAX_CONCURRENT) void this.runQa(run)
+    else {
+      this.qaQueue.push(run)
+      await reply(`⏳ 前面还有 ${this.qaQueue.length} 个问题在排队，请稍候。`)
+    }
+  }
+
+  private async runQa(run: () => Promise<void>) {
+    this.qaActive++
+    try {
+      await run()
+    } finally {
+      this.qaActive--
+      const next = this.qaQueue.shift()
+      if (next) void this.runQa(next)
+    }
+  }
+
+  /** 201 / 106 两个库都给 AI（Tab5 里没启用的站点不给） */
+  private buildQaContext(): Tab5AiContext | null {
+    const list = (['201', '106'] as Tab1SiteId[])
+      .map((id) => ({ id, c: this.getContext(id) }))
+      .filter((x): x is { id: Tab1SiteId; c: Tab5AiContext } => !!x.c)
+    if (!list.length) return null
+    return {
+      ...list[0].c,
+      siteLabel: list.map((x) => x.id).join(' + '),
+      sites: list.map((x) => ({ id: x.id, siteLabel: x.c.siteLabel, currency: x.c.currency, dbPath: x.c.dbPath })),
+    }
+  }
+
+  /** 下载提问带的文件到 qa/<日期>/ */
+  private async downloadQaFile(msg: any, file: TgFile): Promise<{ name: string; path: string; size: number; mime: string }> {
+    if (file.size > MAX_FILE_BYTES) throw new Error(`${file.name} 超过 20MB，机器人无法下载`)
+    const info = await this.api<{ file_path: string }>('getFile', { file_id: file.fileId })
+    const resp = await fetch(`${API_BASE}/file/bot${this.getToken()}/${info.file_path}`, { signal: AbortSignal.timeout(120_000) })
+    if (!resp.ok) throw new Error(`${file.name} 下载失败 HTTP ${resp.status}`)
+    const buf = Buffer.from(await resp.arrayBuffer())
+    const now = Date.now()
+    const dir = path.join(this.root(), 'qa', utc7Date(now))
+    fs.mkdirSync(dir, { recursive: true })
+    const stamp = new Date(now + 7 * 3600_000).toISOString().slice(11, 19).replace(/:/g, '')
+    const filePath = path.join(dir, `${stamp}_${msg.message_id}_${safeFileName(file.name, 80)}`)
+    fs.writeFileSync(filePath, buf)
+    return { name: file.name, path: filePath, size: buf.length, mime: file.mime }
+  }
+
+  /** 表格用这里的读法（每个工作表都读，按日的表带上最新一天对比）；其他交给通用附件转换（图片、PDF、文本） */
+  private toAiAttachment(f: { name: string; path: string; mime: string }): Tab5AiAttachment {
+    const ext = path.extname(f.name).toLowerCase()
+    if (TABLE_EXTS.has(ext)) {
+      const sheets = readReportSheets(f.path, f.name)
+      const daily = buildDailyComparison(sheets)
+      const data = daily
+        ? `# 最新一天（${daily.latestDate}）对比（程序已算好）\n${daily.text}\n\n# 原始表格（按日的表只保留最近 15 天）\n${sheetsToText(daily.recentSheets, 60_000)}`
+        : sheetsToText(sheets, CURRENT_BUDGET_CHARS)
+      return { name: f.name, kind: 'text', mediaType: 'text/plain', data }
+    }
+    return attachmentFromBuffer(f.name, f.mime, fs.readFileSync(f.path))
+  }
+
+  private async answerQuestion(q: RbQa, fileMsgs: any[], quoted: string) {
+    const typing = () => void this.api('sendChatAction', { chat_id: q.chatId, action: 'typing' }).catch(() => {})
+    typing()
+    const timer = setInterval(typing, 4_500)
+    try {
+      const atts: Tab5AiAttachment[] = []
+      let total = 0
+      for (const m of fileMsgs) {
+        const saved = await this.downloadQaFile(m, fileFromMessage(m)!)
+        q.files.push({ name: saved.name, path: saved.path, size: saved.size })
+        total += saved.size
+        if (total > AI_MAX_TOTAL_BYTES) throw new Error('文件合计超过 20MB，AI 一次读不了，请少发几个或压缩后再发')
+        atts.push(this.toAiAttachment(saved))
+      }
+      this.emit()
+      const ctx = this.buildQaContext()
+      if (!ctx) throw new Error('Tab5 里 201 / 106 的数据都没有启用，查不了库')
+
+      // 同群最近几轮问答当上下文，方便追问
+      const history = this.qa
+        .filter((x) => x.chatId === q.chatId && x.id !== q.id && x.status === 'done' && x.answer)
+        .slice(0, QA_CONTEXT_TURNS)
+        .reverse()
+        .flatMap((x) => [
+          { role: 'user' as const, content: `${x.fromName}：${x.question}${x.files.length ? `\n（当时附带：${x.files.map((f) => f.name).join('、')}）` : ''}` },
+          { role: 'assistant' as const, content: x.answer! },
+        ])
+      const content = [
+        `${q.fromName} 在 Telegram 群「${q.chatTitle}」里问：${q.question}`,
+        quoted ? `（TA 回复（引用）了这条消息：${quoted}）` : '',
+      ]
+        .filter(Boolean)
+        .join('\n\n')
+      const res = await this.analyst().chat(
+        {
+          messages: [...history, { role: 'user', content, attachments: atts.length ? atts : undefined }],
+          startDate: utc7DateOffset(-(QA_DEFAULT_RANGE_DAYS - 1)),
+          endDate: utc7DateOffset(0),
+          channel: 'telegram',
+        },
+        ctx,
+        () => {},
+        `rbqa:${q.chatId}`
+      )
+      q.model = res.model
+      q.usage = res.usage
+      const sqlSteps = res.steps.filter((s) => s.sql)
+      q.sqlCount = sqlSteps.length
+      q.sqlSites = [...new Set(sqlSteps.map((s) => /^\[(\w+)\]/.exec(s.purpose)?.[1]).filter((x): x is string => !!x))]
+      q.exports = res.files.map((f) => f.name)
+      if (!res.ok) throw new Error(res.error || '分析失败')
+      q.answer = res.reply.trim() || '（AI 没有给出回答）'
+      q.status = 'done'
+      clearInterval(timer)
+      await this.sendMarkdown(
+        q.chatId,
+        q.answer,
+        `— ${q.sqlSites.length ? `查了 ${q.sqlSites.join(' / ')} 的库` : '没有查库'} · ${res.model}`,
+        q.messageId
+      )
+      for (const f of res.files) {
+        await this.sendDocument(q.chatId, f, q.messageId).catch((err) => this.sendText(q.chatId, `❌ 文件 ${f.name} 发送失败：${err?.message || err}`, q.messageId))
+      }
+    } catch (err: any) {
+      q.status = 'error'
+      q.error = err?.message || String(err)
+      await this.sendText(q.chatId, `❌ ${q.error}`, q.messageId).catch(() => {})
+    } finally {
+      clearInterval(timer)
+      q.answeredAt = Date.now()
+      this.qaBusyChats.delete(q.chatId)
+      this.scheduleSave()
+      this.emit()
+    }
+  }
+
+  /** 页面上停止某个群正在回答的问题 */
+  public stopQa(chatId: string) {
+    this.analyst().stop(`rbqa:${chatId}`)
+  }
+
+  public deleteQa(id: string): RbState {
+    this.qa = this.qa.filter((x) => x.id !== id)
+    this.scheduleSave()
+    this.emit()
+    return this.getState()
   }
 
   // ---------- 分析 ----------

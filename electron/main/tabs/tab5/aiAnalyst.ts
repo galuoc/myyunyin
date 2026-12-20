@@ -81,6 +81,25 @@ export interface Tab5AiContext {
   currency: string
   dbPath: string
   schema: { table: string; columns: { name: string; type: string }[] }[]
+  /**
+   * 多站点（群报表机器人跨 201 / 106 查）：run_sql / export_csv 多一个必填 site 参数，按它选库；
+   * 各站点表结构相同，schema 用上面这份
+   */
+  sites?: { id: string; siteLabel: string; currency: string; dbPath: string }[]
+}
+
+/** 多站点时给工具加上必填的 site 参数（OpenAI strict 模式不允许可选参数，所以单站点时不加） */
+function schemaFor(name: ToolName, siteIds?: string[]) {
+  const schema = TOOL_DEFS[name].schema
+  if (!siteIds?.length || name === PROPOSE_NAME) return schema
+  return {
+    ...schema,
+    properties: {
+      site: { type: 'string', enum: siteIds, description: `查哪个站点的库：${siteIds.join(' / ')}；跨站对比时每个站点分别查` },
+      ...schema.properties,
+    },
+    required: ['site', ...schema.required],
+  }
 }
 
 const DEFAULT_CONFIG: Tab5AiConfig = {
@@ -369,7 +388,11 @@ function buildSystemPrompt(ctx: Tab5AiContext, startDate: string, endDate: strin
   return `你是这个博彩运营后台的数据分析师。你可以调用 run_sql 工具查询本地 SQLite 数据库（只读），根据查询结果回答问题、分析原因并给出建议；需要给用户文件下载时调用 export_csv。
 
 ## 基本信息
-- 站点：${ctx.siteLabel}，货币：${ctx.currency}
+${
+    ctx.sites?.length
+      ? `- 可以查 ${ctx.sites.length} 个站点，各自一个独立的库、表结构相同：${ctx.sites.map((s) => `${s.id}（${s.siteLabel}，货币 ${s.currency}）`).join('、')}。run_sql / export_csv 必须用 site 参数指定查哪个站点；用户没说站点时按问题判断，判断不了就都查并分开列；跨站对比时分别查再合并，不同货币不要直接相加。`
+      : `- 站点：${ctx.siteLabel}，货币：${ctx.currency}`
+  }
 - 所有日期都是 UTC+7，日期字段格式 YYYY-MM-DD；*_ts 字段为毫秒时间戳
 - 用户当前在界面上选择的日期区间：${startDate} ~ ${endDate}（用户没指定时间时默认用这个区间）
 
@@ -416,8 +439,8 @@ function toolNames(opts: Tab5AiChatOptions): ToolName[] {
 }
 
 // Responses API 的函数工具定义（扁平结构，不再嵌套 function 字段）
-const openAiTools = (names: ToolName[]) =>
-  names.map((n) => ({ type: 'function', name: n, description: TOOL_DEFS[n].description, parameters: TOOL_DEFS[n].schema, strict: true }))
+const openAiTools = (names: ToolName[], siteIds?: string[]) =>
+  names.map((n) => ({ type: 'function', name: n, description: TOOL_DEFS[n].description, parameters: schemaFor(n, siteIds), strict: true }))
 
 // 本地 llama-server 用 Chat Completions 的工具格式（嵌套 function 字段）
 const LOCAL_TOOLS = [
@@ -595,7 +618,8 @@ export class Tab5AiAnalyst {
     input: any[],
     toolChoice: 'auto' | 'none' | null,
     signal: AbortSignal,
-    tools: ToolName[] = [RUN_SQL_NAME, EXPORT_NAME]
+    tools: ToolName[] = [RUN_SQL_NAME, EXPORT_NAME],
+    siteIds?: string[]
   ): Promise<any> {
     const cfg = this.getConfig()
     const apiKey = this.getApiKey()
@@ -609,7 +633,7 @@ export class Tab5AiAnalyst {
       }
       if (effort) body.reasoning = { effort }
       if (toolChoice && tools.length) {
-        body.tools = openAiTools(tools)
+        body.tools = openAiTools(tools, siteIds)
         body.tool_choice = toolChoice
       }
       if (withReasoningInclude) body.include = ['reasoning.encrypted_content']
@@ -739,18 +763,27 @@ export class Tab5AiAnalyst {
       return { content: JSON.stringify({ recorded: args.changes.length, note: '已交给用户确认，回复里说明改了什么、预计影响' }), isError: false }
     }
     if (!ctx) return { content: JSON.stringify({ error: '没有本地数据库，不能查询' }), isError: true }
+    // 多站点：按 site 参数选库
+    let dbPath = ctx.dbPath
+    let siteTag = ''
+    if (ctx.sites?.length) {
+      const site = ctx.sites.find((s) => s.id === String(args.site || ''))
+      if (!site) return { content: JSON.stringify({ error: `site 必须是 ${ctx.sites.map((s) => s.id).join(' / ')} 之一` }), isError: true }
+      dbPath = site.dbPath
+      siteTag = `[${site.id}] `
+    }
     const sql = String(args.sql || '')
     let exportFile: Tab5AiExportFile | null = null
     let res: SqlRunResult
     if (name === RUN_SQL_NAME) {
-      res = await runReadOnlySqlInChild(ctx.dbPath, sql)
+      res = await runReadOnlySqlInChild(dbPath, sql)
     } else if (name === EXPORT_NAME) {
       const dir = path.join(exportsRoot(this.siteId), sessionId.replace(/[^\w-]/g, '_'))
       fs.mkdirSync(dir, { recursive: true })
       const stamp = new Date(Date.now() + 7 * 3600_000).toISOString().slice(0, 19).replace(/[-:T]/g, '')
       const base = String(args.filename || '导出').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').replace(/\.csv$/i, '').slice(0, 60) || '导出'
       const filePath = path.join(dir, `${base}_${stamp}.csv`)
-      res = await runReadOnlySqlInChild(ctx.dbPath, sql, filePath)
+      res = await runReadOnlySqlInChild(dbPath, sql, filePath)
       if (res.ok) {
         exportFile = { name: `${base}.csv`, path: filePath, rowCount: res.rowCount, written: Math.min(res.rowCount, EXPORT_MAX_ROWS) }
         files.push(exportFile)
@@ -763,7 +796,7 @@ export class Tab5AiAnalyst {
     const rows = res.rows
     const step: Tab5AiSqlStep = {
       sql,
-      purpose: exportFile ? `📥 导出 ${exportFile.name}：${String(args.purpose || '')}` : String(args.purpose || ''),
+      purpose: siteTag + (exportFile ? `📥 导出 ${exportFile.name}：${String(args.purpose || '')}` : String(args.purpose || '')),
       ok: res.ok,
       rowCount: res.rowCount,
       truncated: res.rowCount > rows.length,
@@ -877,6 +910,7 @@ ${input.forecastContext}`
     }
     if (!ctx && !opts.noSql) opts = { ...opts, noSql: true }
     const tools = toolNames(opts)
+    const siteIds = ctx?.sites?.map((s) => s.id)
     const controller = new AbortController()
     this.sessions.set(sessionId, controller)
     const steps: Tab5AiSqlStep[] = []
@@ -942,7 +976,7 @@ ${input.forecastContext}`
           effort: cfg.effort,
           system: instructions,
           history: input.messages,
-          tools: tools.map((n) => ({ name: n, description: TOOL_DEFS[n].description, inputSchema: TOOL_DEFS[n].schema })),
+          tools: tools.map((n) => ({ name: n, description: TOOL_DEFS[n].description, inputSchema: schemaFor(n, siteIds) })),
           maxRounds: MAX_TOOL_ROUNDS,
           signal: controller.signal,
           validateToolInput: isToolInput,
@@ -959,7 +993,8 @@ ${input.forecastContext}`
           items,
           round < MAX_TOOL_ROUNDS - 1 ? 'auto' : 'none',
           controller.signal,
-          tools
+          tools,
+          siteIds
         )
         usage.inputTokens += Number(json?.usage?.input_tokens || 0)
         usage.outputTokens += Number(json?.usage?.output_tokens || 0)

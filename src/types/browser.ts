@@ -936,8 +936,31 @@ export interface Tab5RbConfig {
   autoSend: boolean
   aiSiteId: '201' | '106'
   maxChars: number
+  /** 允许在配置的群里 @机器人 提问（能查 201 / 106 的库） */
+  qaEnabled: boolean
 }
 
+/** 群里 @机器人 的一次提问 */
+export interface Tab5RbQa {
+  id: string
+  chatId: string
+  chatTitle: string
+  fromName: string
+  fromId: number
+  messageId: number
+  question: string
+  files: { name: string; path: string; size: number }[]
+  status: 'running' | 'done' | 'error'
+  answer?: string
+  error?: string
+  model?: string
+  usage?: { inputTokens: number; outputTokens: number; cacheReadTokens?: number; cacheWriteTokens?: number }
+  sqlCount?: number
+  sqlSites?: string[]
+  exports?: string[]
+  at: number
+  answeredAt?: number
+}
 export interface Tab5RbState {
   config: Tab5RbConfig
   running: boolean
@@ -953,6 +976,10 @@ export interface Tab5RbState {
   totalReports: number
   summaries: Tab5RbSummary[]
   busyIds: string[]
+  /** 最近的群提问（新的在前） */
+  qa: Tab5RbQa[]
+  /** 可以 @机器人 提问的群 ID */
+  qaChatIds: string[]
 }
 
 export interface Tab5ChannelStatsStatus {

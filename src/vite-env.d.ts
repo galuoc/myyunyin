@@ -499,6 +499,9 @@ export interface BrowserAPI {
     rbGetState: () => Promise<Tab5RbState | null>
     /** token 传空字符串保持原值，传 null 清除 */
     rbSaveConfig: (patch: Partial<Omit<Tab5RbConfig, 'hasToken' | 'tokenMasked'>> & { token?: string | null }) => Promise<Tab5RbState | null>
+    /** 停止某个群正在回答的提问 */
+    rbStopQa: (chatId: string) => Promise<void>
+    rbDeleteQa: (id: string) => Promise<Tab5RbState | null>
     /** 读分析规则；typeKey 空 = 通用规则 */
     rbGetRules: (typeKey?: string) => Promise<{ typeKey: string; path: string; text: string } | null>
     /** 保存分析规则；专属规则清空会删掉文件 */

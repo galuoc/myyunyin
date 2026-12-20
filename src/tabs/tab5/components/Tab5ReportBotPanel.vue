@@ -25,8 +25,9 @@ const form = reactive({
   autoSend: false,
   aiSiteId: '201' as '201' | '106',
   maxChars: 600,
+  qaEnabled: true,
 })
-const FORM_KEYS = ['targetChatId', 'sourceChatIds', 'autoAnalyze', 'autoSend', 'aiSiteId', 'maxChars'] as const
+const FORM_KEYS = ['targetChatId', 'sourceChatIds', 'autoAnalyze', 'autoSend', 'aiSiteId', 'maxChars', 'qaEnabled'] as const
 /** 表单和已保存的设置不一样 = 有改动未保存 */
 function isDirtyAgainst(s: Tab5RbState | null) {
   if (!s) return false
@@ -80,6 +81,7 @@ function applyState(next: Tab5RbState | null) {
       autoSend: c.autoSend,
       aiSiteId: c.aiSiteId,
       maxChars: c.maxChars,
+      qaEnabled: c.qaEnabled,
     })
   }
   if (!selectedId.value || !next.reports.some((r) => r.id === selectedId.value)) selectedId.value = next.reports[0]?.id || ''
@@ -175,6 +177,14 @@ watch(
   },
   { immediate: true }
 )
+
+/** 群提问记录：展开看回答 */
+const openQaId = ref('')
+const qaList = computed(() => state.value?.qa || [])
+const qaChatSet = computed(() => new Set(state.value?.qaChatIds || []))
+async function deleteQa(id: string) {
+  applyState(await api().rbDeleteQa(id))
+}
 
 async function removeChat(chatId: string) {
   if (!confirm('从列表里移除这个群？（不会退群，群里再有消息会重新出现）')) return
@@ -310,6 +320,12 @@ onUnmounted(() => off?.())
             <span class="hint">字</span>
           </div>
 
+          <label>群里提问</label>
+          <div class="set-row">
+            <label class="chk"><input v-model="form.qaEnabled" type="checkbox" /> 允许在配置的群里 @机器人 提问（能查 201 / 106 两个站点的库）</label>
+            <span class="hint">只有「发送到群」和「只监听这些群」里填了的群能用，其他群和私聊都不回复</span>
+          </div>
+
           <label>本机数据</label>
           <div class="set-row">
             <span class="hint mono">{{ state?.dataDir }}</span>
@@ -339,6 +355,42 @@ onUnmounted(() => off?.())
         <div class="empty-small">每行一条；# 开头是注释不发给 AI。某一类表格的专属规则在下面选中表格后填写。</div>
       </section>
 
+      <!-- 群里提问 -->
+      <section class="rb-section">
+        <div class="sec-title">
+          💬 群里 @机器人 的提问（{{ qaList.length }}）
+          <span class="hint">可提问的群：{{ state?.qaChatIds.length ? state.qaChatIds.join('、') : '还没有（在上面填「发送到群」或「只监听这些群」）' }}</span>
+        </div>
+        <div v-if="!qaList.length" class="empty-small">
+          还没有提问。在可提问的群里 @{{ state?.botUsername || '机器人' }} + 问题即可，可以一起发多张图片 / 多个文件，或回复某条文件消息再 @机器人。
+        </div>
+        <div v-for="q in qaList" :key="q.id" class="qa-item" :class="`qa-${q.status}`">
+          <div class="qa-head" @click="openQaId = openQaId === q.id ? '' : q.id">
+            <span class="st" :class="q.status === 'running' ? 'st-analyzing' : q.status === 'done' ? 'st-done' : 'st-error'">
+              {{ q.status === 'running' ? '回答中' : q.status === 'done' ? '已回答' : '失败' }}
+            </span>
+            <b>{{ q.fromName }}</b>
+            <span class="qa-q">{{ q.question }}</span>
+            <span v-if="q.files.length" class="hint">📎 {{ q.files.length }} 个文件</span>
+            <span class="flex-1"></span>
+            <span class="hint">{{ q.chatTitle }} · {{ fmtTime(q.at) }}</span>
+            <button v-if="q.status === 'running'" class="btn-mini btn-danger" @click.stop="api().rbStopQa(q.chatId)">停止</button>
+            <button v-else class="btn-mini" @click.stop="deleteQa(q.id)">删除</button>
+          </div>
+          <div v-if="openQaId === q.id" class="qa-body">
+            <div v-if="q.files.length" class="hint">文件：{{ q.files.map((f) => `${f.name}（${fmtSize(f.size)}）`).join('、') }}</div>
+            <div v-if="q.error" class="text-red err-text">❌ {{ q.error }}</div>
+            <div v-if="q.answer" class="md" v-html="renderSimpleMarkdown(q.answer)"></div>
+            <div class="hint">
+              <template v-if="q.sqlCount">查库 {{ q.sqlCount }} 次（{{ q.sqlSites?.join(' / ') || '-' }}）· </template>
+              <template v-if="q.exports?.length">导出 {{ q.exports.join('、') }} · </template>
+              {{ q.model || '' }}
+              <template v-if="q.usage"> · 输入 {{ q.usage.inputTokens.toLocaleString() }} / 输出 {{ q.usage.outputTokens.toLocaleString() }} tokens</template>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <!-- 群 -->
       <section class="rb-section">
         <div class="sec-title">👥 机器人所在的群（{{ state?.chats.length || 0 }}）</div>
@@ -358,6 +410,7 @@ onUnmounted(() => off?.())
               <td>
                 {{ c.title }}
                 <span v-if="c.id === state.config.targetChatId" class="badge target">接收结果</span>
+                <span v-if="qaChatSet.has(c.id) && state.config.qaEnabled" class="badge qa-badge">可提问</span>
               </td>
               <td class="mono">{{ c.id }}</td>
               <td>
@@ -837,6 +890,35 @@ onUnmounted(() => off?.())
   border: 1px solid #e2e8f0;
   border-radius: 8px;
   background: #fff;
+}
+.qa-item {
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  margin-top: 6px;
+  background: #fff;
+}
+.qa-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  cursor: pointer;
+  font-size: 12.5px;
+}
+.qa-q {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 520px;
+  color: #334155;
+}
+.qa-body {
+  padding: 6px 12px 10px;
+  border-top: 1px dashed #e2e8f0;
+}
+.qa-badge {
+  background: #ecfdf5;
+  color: #047857;
 }
 .rules-box {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;

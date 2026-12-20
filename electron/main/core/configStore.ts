@@ -148,6 +148,8 @@ export interface Tab5StoredReportBotConfig {
   autoSend?: boolean
   aiSiteId?: string
   maxChars?: number
+  /** 允许在配置的群里 @机器人 提问（默认开） */
+  qaEnabled?: boolean
   chats?: Record<string, import('../tabs/tab5/reportBot').RbChat>
 }
 
