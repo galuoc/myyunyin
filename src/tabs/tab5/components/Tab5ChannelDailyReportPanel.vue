@@ -7,6 +7,8 @@ import {
   triggerMultiSheetXlsxDownload,
   type ExcelCellItem,
 } from '../../tab3/utils/excelExport'
+import ChannelGroupPicker from './ChannelGroupPicker.vue'
+import { matchGroupName } from '../utils/channelGroups'
 
 /** 渠道每日报表：选一个注册渠道（或全部），按天看注册 → 首充 → 二充 / 复充 → n 日留存 */
 
@@ -51,8 +53,6 @@ const CURRENCY_NAMES: Record<string, string> = { VND: '越南盾', IDR: '印尼�
 
 /** 选中的注册渠道；空 = 全部渠道 */
 const selectedChannels = ref<string[]>([])
-const pickerOpen = ref(false)
-const channelKeyword = ref('')
 
 watch(
   () => props.report,
@@ -63,11 +63,14 @@ watch(
 
 const retentionDays = computed(() => props.report?.retentionDays || [])
 
-const filteredChannelOptions = computed(() => {
-  const kw = channelKeyword.value.trim().toLowerCase()
-  const list = props.report?.channels || []
-  return kw ? list.filter((c) => c.name.toLowerCase().includes(kw)) : list
-})
+const channelOptions = computed(() =>
+  (props.report?.channels || []).map((c) => ({ name: c.name, count: c.registerCount }))
+)
+
+/** 当前所选正好是某个分组时显示分组名（用于导出标题与文件名） */
+const activeGroupName = computed(() =>
+  matchGroupName(selectedChannels.value, (c) => Boolean(props.report?.rowsByChannel[c]))
+)
 
 /** 导出当前所选渠道的报表（与页面表格一致，含平均值行） */
 function exportExcel() {
@@ -149,81 +152,6 @@ function exportExcel() {
   const channelTag = selectedChannels.value.length === 0 ? '全部渠道' : activeGroupName.value || selectedChannels.value.join('+')
   const safeTag = channelTag.replace(/[\\/:*?"<>|]/g, '-').slice(0, 60)
   triggerMultiSheetXlsxDownload([{ name: '渠道每日报表', xml }], `渠道每日报表_${safeTag}_${range}.xlsx`)
-}
-
-const pickerText = computed(() => {
-  const sel = selectedChannels.value
-  if (sel.length === 0) return '全部渠道'
-  if (sel.length <= 2) return sel.join('、')
-  return `${sel.slice(0, 2).join('、')} 等 ${sel.length} 个`
-})
-
-function toggleChannel(name: string) {
-  const sel = selectedChannels.value
-  selectedChannels.value = sel.includes(name) ? sel.filter((c) => c !== name) : [...sel, name]
-}
-
-function selectAllFiltered() {
-  selectedChannels.value = Array.from(new Set([...selectedChannels.value, ...filteredChannelOptions.value.map((c) => c.name)]))
-}
-
-// ===== 渠道分组：只存本机 localStorage（Tab5 / Tab6 共用），套用时忽略当前站点没有的渠道 =====
-interface ChannelGroup {
-  name: string
-  channels: string[]
-}
-const GROUP_STORAGE_KEY = 'tab5ChannelDailyGroups'
-
-function loadGroups(): ChannelGroup[] {
-  try {
-    const list = JSON.parse(localStorage.getItem(GROUP_STORAGE_KEY) || '[]')
-    return Array.isArray(list) ? list.filter((g) => g && typeof g.name === 'string' && Array.isArray(g.channels)) : []
-  } catch {
-    return []
-  }
-}
-
-const groups = ref<ChannelGroup[]>(loadGroups())
-const newGroupName = ref('')
-const groupError = ref('')
-
-function saveGroups() {
-  try {
-    localStorage.setItem(GROUP_STORAGE_KEY, JSON.stringify(groups.value))
-  } catch {
-    // 存不了就只在本次打开期间有效
-  }
-}
-
-const availableOf = (g: ChannelGroup) => g.channels.filter((c) => props.report?.rowsByChannel[c])
-
-const sameSet = (a: string[], b: string[]) => a.length === b.length && a.every((x) => b.includes(x))
-
-/** 当前所选正好是某个分组时显示分组名 */
-const activeGroupName = computed(() => {
-  if (selectedChannels.value.length === 0) return ''
-  return groups.value.find((g) => sameSet(availableOf(g), selectedChannels.value))?.name || ''
-})
-
-function applyGroup(g: ChannelGroup) {
-  selectedChannels.value = availableOf(g)
-}
-
-function saveCurrentAsGroup() {
-  const name = newGroupName.value.trim()
-  groupError.value = ''
-  if (!name) return (groupError.value = '请填分组名')
-  if (selectedChannels.value.length === 0) return (groupError.value = '先在「注册渠道」里勾选渠道')
-  const existing = groups.value.find((g) => g.name === name)
-  if (existing) existing.channels = [...selectedChannels.value]
-  else groups.value.push({ name, channels: [...selectedChannels.value] })
-  saveGroups()
-  newGroupName.value = ''
-}
-
-function deleteGroup(name: string) {
-  groups.value = groups.value.filter((g) => g.name !== name)
-  saveGroups()
 }
 
 const safeRate = (a: number, b: number) => (b > 0 ? a / b : null)
@@ -322,56 +250,7 @@ const average = computed(() => {
       <div class="header-tools">
         <button class="btn-mini" :disabled="rows.length === 0" @click="exportExcel">📥 导出报表</button>
         <span class="tool-label">注册渠道</span>
-        <div class="channel-picker">
-          <button class="channel-select" :title="selectedChannels.join('、')" @click="pickerOpen = !pickerOpen; groupError = ''">
-            <span class="picker-text">{{ activeGroupName ? `分组：${activeGroupName}` : pickerText }}</span>
-            <span class="picker-arrow">▾</span>
-          </button>
-          <div v-if="pickerOpen" class="picker-mask" @click="pickerOpen = false"></div>
-          <div v-if="pickerOpen" class="picker-pop">
-            <div class="group-box">
-              <div class="group-title">渠道分组（只存在这台电脑）</div>
-              <div class="group-chips">
-                <span
-                  v-for="g in groups"
-                  :key="g.name"
-                  class="group-chip"
-                  :class="{ 'group-active': g.name === activeGroupName }"
-                  :title="g.channels.join('、')"
-                  @click="applyGroup(g)"
-                >
-                  {{ g.name }}
-                  <span class="picker-count">{{ availableOf(g).length }}/{{ g.channels.length }}</span>
-                  <button class="group-del" title="删除分组" @click.stop="deleteGroup(g.name)">✕</button>
-                </span>
-                <span v-if="groups.length === 0" class="picker-empty">还没有分组：勾选下面的渠道后起名保存</span>
-              </div>
-              <div class="group-save">
-                <input
-                  v-model="newGroupName"
-                  class="picker-search"
-                  placeholder="分组名（同名会覆盖）"
-                  @keyup.enter="saveCurrentAsGroup"
-                />
-                <button class="btn-mini" @click="saveCurrentAsGroup">保存所选（{{ selectedChannels.length }}）</button>
-              </div>
-              <div v-if="groupError" class="group-error">{{ groupError }}</div>
-            </div>
-            <input v-model="channelKeyword" class="picker-search" placeholder="搜索渠道" />
-            <div class="picker-actions">
-              <button class="btn-mini" @click="selectAllFiltered">全选{{ channelKeyword ? '搜索结果' : '' }}</button>
-              <button class="btn-mini" @click="selectedChannels = []">清空（看全部渠道）</button>
-            </div>
-            <div class="picker-list">
-              <label v-for="c in filteredChannelOptions" :key="c.name" class="picker-item">
-                <input type="checkbox" :checked="selectedChannels.includes(c.name)" @change="toggleChannel(c.name)" />
-                <span class="picker-name">{{ c.name }}</span>
-                <span class="picker-count">注册 {{ formatNumberWithCommas(c.registerCount) }}</span>
-              </label>
-              <div v-if="filteredChannelOptions.length === 0" class="picker-empty">没有匹配的渠道</div>
-            </div>
-          </div>
-        </div>
+        <ChannelGroupPicker v-model="selectedChannels" :options="channelOptions" count-label="注册" />
       </div>
     </div>
     <div class="table-wrap report-wrap">
@@ -476,146 +355,6 @@ const average = computed(() => {
   color: #64748b;
   font-size: 12px;
   font-weight: 500;
-}
-.channel-picker {
-  position: relative;
-}
-.channel-select {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 5px 8px;
-  border: 1px solid #cbd5e1;
-  border-radius: 6px;
-  background: #ffffff;
-  font-size: 12px;
-  width: 240px;
-  cursor: pointer;
-}
-.picker-text {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.picker-arrow {
-  color: #64748b;
-}
-.picker-mask {
-  position: fixed;
-  inset: 0;
-  z-index: 20;
-}
-.picker-pop {
-  position: absolute;
-  right: 0;
-  top: calc(100% + 4px);
-  z-index: 21;
-  width: 300px;
-  background: #ffffff;
-  border: 1px solid #cbd5e1;
-  border-radius: 8px;
-  box-shadow: 0 10px 30px rgba(15, 23, 42, 0.12);
-  padding: 8px;
-  font-weight: 400;
-}
-.picker-search {
-  width: 100%;
-  box-sizing: border-box;
-  padding: 5px 8px;
-  border: 1px solid #cbd5e1;
-  border-radius: 6px;
-  font-size: 12px;
-}
-.picker-actions {
-  display: flex;
-  gap: 6px;
-  margin: 6px 0;
-}
-.picker-list {
-  max-height: 320px;
-  overflow-y: auto;
-}
-.picker-item {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 4px;
-  border-radius: 4px;
-  font-size: 12px;
-  cursor: pointer;
-}
-.picker-item:hover {
-  background: #f1f5f9;
-}
-.picker-name {
-  flex: 1;
-  color: #0f172a;
-}
-.picker-count {
-  color: #94a3b8;
-}
-.group-box {
-  margin-bottom: 8px;
-  padding-bottom: 8px;
-  border-bottom: 1px solid #e2e8f0;
-}
-.group-title {
-  font-size: 11.5px;
-  color: #64748b;
-  margin-bottom: 6px;
-}
-.group-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.group-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 3px 4px 3px 8px;
-  border: 1px solid #cbd5e1;
-  border-radius: 12px;
-  font-size: 12px;
-  color: #0f172a;
-  cursor: pointer;
-}
-.group-chip:hover {
-  background: #f1f5f9;
-}
-.group-chip.group-active {
-  background: rgba(37, 99, 235, 0.12);
-  border-color: rgba(59, 130, 246, 0.55);
-}
-.group-del {
-  border: none;
-  background: transparent;
-  color: #94a3b8;
-  cursor: pointer;
-  font-size: 12px;
-  padding: 0 2px;
-}
-.group-del:hover {
-  color: #dc2626;
-}
-.group-save {
-  display: flex;
-  gap: 6px;
-  margin-top: 8px;
-}
-.group-save .btn-mini {
-  white-space: nowrap;
-}
-.group-error {
-  margin-top: 4px;
-  color: #dc2626;
-  font-size: 11.5px;
-}
-.picker-empty {
-  padding: 8px;
-  color: #94a3b8;
-  font-size: 12px;
 }
 .report-wrap {
   max-height: 620px;

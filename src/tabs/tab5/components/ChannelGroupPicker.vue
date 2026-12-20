@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import { formatNumberWithCommas } from '../../tab3/utils/formatters'
 import {
   channelGroups,
@@ -33,6 +33,67 @@ const open = ref(false)
 const keyword = ref('')
 const newGroupName = ref('')
 const groupError = ref('')
+const btnRef = ref<HTMLElement | null>(null)
+const popRef = ref<HTMLElement | null>(null)
+const popStyle = ref<Record<string, string>>({})
+
+const POP_WIDTH = 300
+
+function updatePopPosition() {
+  const btn = btnRef.value
+  if (!btn) return
+  const rect = btn.getBoundingClientRect()
+  const vw = window.innerWidth
+  const vh = window.innerHeight
+  const rawLeft = props.align === 'left' ? rect.left : rect.right - POP_WIDTH
+  const left = Math.max(8, Math.min(rawLeft, vw - POP_WIDTH - 8))
+  const spaceBelow = vh - rect.bottom - 12
+  const spaceAbove = rect.top - 12
+
+  if (spaceBelow < 240 && spaceAbove > spaceBelow) {
+    popStyle.value = {
+      left: `${left}px`,
+      bottom: `${vh - rect.top + 4}px`,
+      maxHeight: `${Math.max(180, Math.min(540, spaceAbove))}px`,
+    }
+  } else {
+    popStyle.value = {
+      left: `${left}px`,
+      top: `${rect.bottom + 4}px`,
+      maxHeight: `${Math.max(180, Math.min(540, spaceBelow))}px`,
+    }
+  }
+}
+
+function toggleOpen() {
+  groupError.value = ''
+  if (!open.value) {
+    updatePopPosition()
+    open.value = true
+  } else {
+    open.value = false
+  }
+}
+
+function onWindowScroll(e: Event) {
+  if (popRef.value && e.target instanceof Node && popRef.value.contains(e.target)) return
+  updatePopPosition()
+}
+
+watch(open, (isOpen) => {
+  if (isOpen) {
+    window.addEventListener('resize', updatePopPosition)
+    window.addEventListener('scroll', onWindowScroll, true)
+  } else {
+    window.removeEventListener('resize', updatePopPosition)
+    window.removeEventListener('scroll', onWindowScroll, true)
+  }
+})
+
+onUnmounted(() => {
+  window.removeEventListener('resize', updatePopPosition)
+  window.removeEventListener('scroll', onWindowScroll, true)
+})
 
 const optionSet = computed(() => new Set(props.options.map((o) => o.name)))
 const has = (ch: string) => optionSet.value.has(ch)
@@ -78,49 +139,51 @@ function saveCurrent() {
 
 <template>
   <div class="channel-picker">
-    <button class="channel-select" :title="selected.join('、')" @click="open = !open; groupError = ''">
+    <button ref="btnRef" class="channel-select" :title="selected.join('、')" @click="toggleOpen">
       <span class="picker-text">{{ pickerText }}</span>
       <span class="picker-arrow">▾</span>
     </button>
-    <div v-if="open" class="picker-mask" @click="open = false"></div>
-    <div v-if="open" class="picker-pop" :class="align === 'left' ? 'pop-left' : 'pop-right'">
-      <div class="group-box">
-        <div class="group-title">渠道分组（只存在这台电脑，各报表共用）</div>
-        <div class="group-chips">
-          <span
-            v-for="g in channelGroups"
-            :key="g.name"
-            class="group-chip"
-            :class="{ 'group-active': g.name === activeGroupName }"
-            :title="g.channels.join('、')"
-            @click="applyGroup(g)"
-          >
-            {{ g.name }}
-            <span class="picker-count">{{ groupAvailable(g, has).length }}/{{ g.channels.length }}</span>
-            <button class="group-del" title="删除分组" @click.stop="deleteChannelGroup(g.name)">✕</button>
-          </span>
-          <span v-if="channelGroups.length === 0" class="picker-empty">还没有分组：勾选下面的渠道后起名保存</span>
+    <Teleport to="body">
+      <div v-if="open" class="picker-mask" @click="open = false"></div>
+      <div v-if="open" ref="popRef" class="picker-pop" :style="popStyle">
+        <div class="group-box">
+          <div class="group-title">渠道分组（只存在这台电脑，各报表共用）</div>
+          <div class="group-chips">
+            <span
+              v-for="g in channelGroups"
+              :key="g.name"
+              class="group-chip"
+              :class="{ 'group-active': g.name === activeGroupName }"
+              :title="g.channels.join('、')"
+              @click="applyGroup(g)"
+            >
+              {{ g.name }}
+              <span class="picker-count">{{ groupAvailable(g, has).length }}/{{ g.channels.length }}</span>
+              <button class="group-del" title="删除分组" @click.stop="deleteChannelGroup(g.name)">✕</button>
+            </span>
+            <span v-if="channelGroups.length === 0" class="picker-empty">还没有分组：勾选下面的渠道后起名保存</span>
+          </div>
+          <div class="group-save">
+            <input v-model="newGroupName" class="picker-search" placeholder="分组名（同名会覆盖）" @keyup.enter="saveCurrent" />
+            <button class="btn-mini" @click="saveCurrent">保存所选（{{ selected.length }}）</button>
+          </div>
+          <div v-if="groupError" class="group-error">{{ groupError }}</div>
         </div>
-        <div class="group-save">
-          <input v-model="newGroupName" class="picker-search" placeholder="分组名（同名会覆盖）" @keyup.enter="saveCurrent" />
-          <button class="btn-mini" @click="saveCurrent">保存所选（{{ selected.length }}）</button>
+        <input v-model="keyword" class="picker-search" placeholder="搜索渠道" />
+        <div class="picker-actions">
+          <button class="btn-mini" @click="selectAllFiltered">全选{{ keyword ? '搜索结果' : '' }}</button>
+          <button class="btn-mini" @click="set([])">清空（看全部渠道）</button>
         </div>
-        <div v-if="groupError" class="group-error">{{ groupError }}</div>
+        <div class="picker-list">
+          <label v-for="c in filtered" :key="c.name" class="picker-item">
+            <input type="checkbox" :checked="selected.includes(c.name)" @change="toggle(c.name)" />
+            <span class="picker-name">{{ c.name }}</span>
+            <span v-if="c.count !== undefined" class="picker-count">{{ countLabel }} {{ formatNumberWithCommas(c.count) }}</span>
+          </label>
+          <div v-if="filtered.length === 0" class="picker-empty">没有匹配的渠道</div>
+        </div>
       </div>
-      <input v-model="keyword" class="picker-search" placeholder="搜索渠道" />
-      <div class="picker-actions">
-        <button class="btn-mini" @click="selectAllFiltered">全选{{ keyword ? '搜索结果' : '' }}</button>
-        <button class="btn-mini" @click="set([])">清空（看全部渠道）</button>
-      </div>
-      <div class="picker-list">
-        <label v-for="c in filtered" :key="c.name" class="picker-item">
-          <input type="checkbox" :checked="selected.includes(c.name)" @change="toggle(c.name)" />
-          <span class="picker-name">{{ c.name }}</span>
-          <span v-if="c.count !== undefined" class="picker-count">{{ countLabel }} {{ formatNumberWithCommas(c.count) }}</span>
-        </label>
-        <div v-if="filtered.length === 0" class="picker-empty">没有匹配的渠道</div>
-      </div>
-    </div>
+    </Teleport>
   </div>
 </template>
 
@@ -152,25 +215,22 @@ function saveCurrent() {
 .picker-mask {
   position: fixed;
   inset: 0;
-  z-index: 20;
+  z-index: 2000;
 }
 .picker-pop {
-  position: absolute;
-  top: calc(100% + 4px);
-  z-index: 21;
+  position: fixed;
+  z-index: 2001;
   width: 300px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   background: #ffffff;
   border: 1px solid #cbd5e1;
   border-radius: 8px;
-  box-shadow: 0 10px 30px rgba(15, 23, 42, 0.12);
+  box-shadow: 0 10px 30px rgba(15, 23, 42, 0.16);
   padding: 8px;
   font-weight: 400;
-}
-.pop-right {
-  right: 0;
-}
-.pop-left {
-  left: 0;
+  box-sizing: border-box;
 }
 .picker-search {
   width: 100%;
@@ -179,13 +239,17 @@ function saveCurrent() {
   border: 1px solid #cbd5e1;
   border-radius: 6px;
   font-size: 12px;
+  flex-shrink: 0;
 }
 .picker-actions {
   display: flex;
   gap: 6px;
   margin: 6px 0;
+  flex-shrink: 0;
 }
 .picker-list {
+  flex: 1;
+  min-height: 80px;
   max-height: 320px;
   overflow-y: auto;
 }
