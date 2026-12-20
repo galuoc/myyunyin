@@ -230,24 +230,28 @@ export class ChannelAnalytics {
    * - 第几存按会员全部时间的成功充值先后排；本机订单没同步全的老会员，用会员表的累计充值次数补上前面缺的笔数
    * - 同一天充了第 2、3 笔的会员，2存、3存各算一次
    * - 另带每天各渠道的充值人数 / 金额
+   * - same = 1：这个会员的首充也在同一天（页面勾「只看当天首充的人」时 2存起只算这些）
    */
   public getDepositCount(startDate: string, endDate: string) {
     const CH = `COALESCE(NULLIF(TRIM(u.register_channel), ''), '自然/未知')`
     const SEQ = `MAX(0, u.recharge_count - s.n) + s.rn`
+    // 本机订单齐全（累计充值次数没超过本机笔数）且第 1 笔的日期 = 这一笔的日期
+    const SAME = `CASE WHEN u.recharge_count <= s.n AND s.fd = s.d THEN 1 ELSE 0 END`
     const seqRows = this.db
       .prepare(
         `WITH s AS (
            SELECT r.user_id, r.event_date AS d, r.actual_money AS amt,
                   ROW_NUMBER() OVER (PARTITION BY r.user_id ORDER BY r.event_ts, r.order_key) AS rn,
-                  COUNT(*) OVER (PARTITION BY r.user_id) AS n
+                  COUNT(*) OVER (PARTITION BY r.user_id) AS n,
+                  FIRST_VALUE(r.event_date) OVER (PARTITION BY r.user_id ORDER BY r.event_ts, r.order_key) AS fd
            FROM recharges r
            WHERE r.is_success = 1 AND r.user_id <> ''
              AND r.user_id IN (SELECT user_id FROM recharges WHERE is_success = 1 AND event_date >= ? AND event_date <= ?)
          )
-         SELECT s.d AS d, ${CH} AS ch, ${SEQ} AS seq, COUNT(*) AS users, COALESCE(SUM(s.amt), 0) AS amount
+         SELECT s.d AS d, ${CH} AS ch, ${SEQ} AS seq, ${SAME} AS same, COUNT(*) AS users, COALESCE(SUM(s.amt), 0) AS amount
          FROM s JOIN users u ON u.user_id = s.user_id
          WHERE u.is_test = 0 AND s.d >= ? AND s.d <= ? AND ${SEQ} <= 10
-         GROUP BY 1, 2, 3`
+         GROUP BY 1, 2, 3, 4`
       )
       .all(startDate, endDate, startDate, endDate) as any[]
     const payerRows = this.db
@@ -265,6 +269,7 @@ export class ChannelAnalytics {
         d: String(r.d),
         ch: String(r.ch),
         seq: Number(r.seq),
+        same: Number(r.same) === 1 ? 1 : 0,
         users: Number(r.users) || 0,
         amount: Number(Number(r.amount ?? 0).toFixed(2)),
       })),

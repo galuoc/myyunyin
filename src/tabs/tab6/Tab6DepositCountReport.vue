@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { formatNumberWithCommas } from '../tab3/utils/formatters'
 import { buildWorksheetXml, triggerMultiSheetXlsxDownload, type ExcelCellItem } from '../tab3/utils/excelExport'
 
@@ -11,6 +11,8 @@ interface SeqRow {
   d: string
   ch: string
   seq: number
+  /** 1 = 这个会员的首充也在同一天；老数据端没有这个字段 */
+  same?: number
   users: number
   amount: number
 }
@@ -36,11 +38,31 @@ const report = computed<{ startDate: string; endDate: string; rows: SeqRow[]; pa
   Array.isArray(props.data?.rows) && Array.isArray(props.data?.payers) ? props.data : null
 )
 
-const channel = ref('')
+/** 选中的渠道，空 = 全部 */
+const channels = ref<string[]>([])
 const metric = ref<'users' | 'amount'>('users')
+/** 勾上：2存起只算首充也在同一天的会员 */
+const sameDayOnly = ref(false)
+/** 数据端是否带了 same 字段（老版本没有，勾选不可用） */
+const hasSameField = computed(() => !!report.value?.rows.some((r) => r.same !== undefined))
+const sameOn = computed(() => sameDayOnly.value && hasSameField.value)
+const chSet = computed(() => new Set(channels.value))
+const chOk = (ch: string) => !channels.value.length || chSet.value.has(ch)
+/** 这条记录要不要算：勾了只看当天首充时，2存起只算 same = 1 的 */
+const rowOk = (s: SeqRow) => s.seq === 1 || !sameOn.value || s.same === 1
+const channelLabel = computed(() => (channels.value.length ? channels.value.join('、') : '全部'))
 watch(report, () => {
-  if (channel.value && !channelSummary.value.some((c) => c.ch === channel.value)) channel.value = ''
+  const has = new Set(channelSummary.value.map((c) => c.ch))
+  channels.value = channels.value.filter((ch) => has.has(ch))
 })
+
+const chOpen = ref(false)
+const chBox = ref<HTMLElement | null>(null)
+function onDocClick(e: MouseEvent) {
+  if (chOpen.value && chBox.value && !chBox.value.contains(e.target as Node)) chOpen.value = false
+}
+onMounted(() => document.addEventListener('mousedown', onDocClick))
+onUnmounted(() => document.removeEventListener('mousedown', onDocClick))
 
 /** 范围内每一天（没人充值的日子也列出来） */
 const dates = computed(() => {
@@ -66,14 +88,14 @@ const dayRows = computed(() => {
   const map = new Map<string, { payers: Cell; seq: Cell[] }>()
   for (const d of dates.value) map.set(d, { payers: { users: 0, amount: 0 }, seq: emptyCells() })
   for (const p of r.payers) {
-    if (channel.value && p.ch !== channel.value) continue
+    if (!chOk(p.ch)) continue
     const row = map.get(p.d)
     if (!row) continue
     row.payers.users += p.users
     row.payers.amount += p.amount
   }
   for (const s of r.rows) {
-    if (channel.value && s.ch !== channel.value) continue
+    if (!chOk(s.ch) || !rowOk(s)) continue
     const cell = map.get(s.d)?.seq[s.seq - 1]
     if (!cell) continue
     cell.users += s.users
@@ -101,6 +123,7 @@ const channelSummary = computed(() => {
   if (!r) return []
   const map = new Map<string, Cell[]>()
   for (const s of r.rows) {
+    if (!rowOk(s)) continue
     const cells = map.get(s.ch) ?? emptyCells()
     cells[s.seq - 1].users += s.users
     cells[s.seq - 1].amount += s.amount
@@ -121,7 +144,16 @@ const channelSummary = computed(() => {
 const money = (v: number) => formatNumberWithCommas(Number(v.toFixed(2)))
 const show = (c: Cell) => (metric.value === 'users' ? formatNumberWithCommas(c.users) : money(c.amount))
 const cellTitle = (c: Cell, label: string) => `${label}：${formatNumberWithCommas(c.users)} 人，${money(c.amount)}`
-const pick = (ch: string) => (channel.value = channel.value === ch ? '' : ch)
+/** 2存起每格后面的小括号：占这一行首充的百分比（人数模式按人数，金额模式按金额） */
+const ofFirst = (c: Cell, first: Cell) => {
+  const base = metric.value === 'users' ? first.users : first.amount
+  const v = metric.value === 'users' ? c.users : c.amount
+  return base > 0 && v > 0 ? `(${((v / base) * 100).toFixed(1)}%)` : ''
+}
+/** 点汇总表一行：加入 / 移出选中的渠道 */
+const pick = (ch: string) => {
+  channels.value = chSet.value.has(ch) ? channels.value.filter((x) => x !== ch) : [...channels.value, ch]
+}
 
 function exportExcel() {
   if (!report.value) return
@@ -131,13 +163,13 @@ function exportExcel() {
   const heads = ['充值人数', '充值金额', ...SEQS.map(seqLabel)]
   const lastCol = String.fromCharCode(65 + heads.length)
   const toRow = (first: string, payers: Cell, seq: Cell[]) => [first, payers.users, payers.amount, ...seq.map((c) => c.users)]
-  const dayTitle = `存款统计（人数）${site}　｜　${range}　｜　渠道：${channel.value || '全部'}`
+  const dayTitle = `存款统计（人数）${site}　｜　${range}　｜　渠道：${channelLabel.value}${sameOn.value ? '　｜　2存起只算当天首充的人' : ''}`
   const head: ExcelCellItem[] = ['日期', ...heads].map((v) => ({ value: v, isHeader: true }))
   const dayBody = [
     ...dayRows.value.map((r) => toRow(r.d, r.payers, r.seq)),
     [{ value: '合计', isHeader: true }, ...toRow('', total.value.payers, total.value.seq).slice(1)],
   ]
-  const amtTitle = `存款统计（金额）${site}　｜　${range}　｜　渠道：${channel.value || '全部'}`
+  const amtTitle = `存款统计（金额）${site}　｜　${range}　｜　渠道：${channelLabel.value}${sameOn.value ? '　｜　2存起只算当天首充的人' : ''}`
   const amtBody = [
     ...dayRows.value.map((r) => [r.d, r.payers.users, r.payers.amount, ...r.seq.map((c) => c.amount)]),
     [{ value: '合计', isHeader: true }, total.value.payers.users, total.value.payers.amount, ...total.value.seq.map((c) => c.amount)],
@@ -164,10 +196,26 @@ function exportExcel() {
         <span>🧮 存款统计 · 每天第几笔存款各多少人（第几存按会员全部时间的成功充值先后）</span>
         <div class="dc-tools">
           <span class="dc-label">渠道</span>
-          <select v-model="channel" class="select-input">
-            <option value="">全部渠道</option>
-            <option v-for="c in channelSummary" :key="c.ch" :value="c.ch">{{ c.ch }}（首充 {{ c.seq[0].users }}）</option>
-          </select>
+          <div ref="chBox" class="dc-ch">
+            <button class="select-input dc-ch-btn" :title="channelLabel" @click="chOpen = !chOpen">
+              {{ channels.length ? (channels.length === 1 ? channels[0] : `已选 ${channels.length} 个渠道`) : '全部渠道' }} ▾
+            </button>
+            <div v-if="chOpen" class="dc-ch-pop">
+              <label class="dc-ch-item dc-ch-all">
+                <input type="checkbox" :checked="!channels.length" @change="channels = []" />
+                全部渠道
+              </label>
+              <label v-for="c in channelSummary" :key="c.ch" class="dc-ch-item">
+                <input type="checkbox" :checked="chSet.has(c.ch)" @change="pick(c.ch)" />
+                <span class="dc-ch-name">{{ c.ch }}</span>
+                <span class="dc-ch-n">首充 {{ c.seq[0].users }}</span>
+              </label>
+            </div>
+          </div>
+          <label class="dc-same" :title="hasSameField ? '勾上：2存、3存…只算首充也在这一天的会员（当天首充后又复充）；不勾：所有会员' : '数据端版本太旧，没有这个数据，需先升级数据端'">
+            <input v-model="sameDayOnly" type="checkbox" :disabled="!hasSameField" />
+            2存起只看当天首充的人
+          </label>
           <button class="btn-mini" :class="{ 'dc-on': metric === 'users' }" @click="metric = 'users'">人数</button>
           <button class="btn-mini" :class="{ 'dc-on': metric === 'amount' }" @click="metric = 'amount'">金额</button>
           <button class="btn-mini" :disabled="!report" @click="exportExcel">📥 导出</button>
@@ -189,7 +237,9 @@ function exportExcel() {
               <td class="mono">{{ r.d }}</td>
               <td class="text-right mono">{{ formatNumberWithCommas(r.payers.users) }}</td>
               <td class="text-right mono">{{ money(r.payers.amount) }}</td>
-              <td v-for="(c, i) in r.seq" :key="i" class="text-right mono" :class="{ 'dc-first': i === 0, 'dc-zero': !c.users }" :title="cellTitle(c, seqLabel(i + 1))">{{ show(c) }}</td>
+              <template v-for="(c, i) in r.seq" :key="i">
+                <td class="text-right mono" :class="{ 'dc-first': i === 0, 'dc-zero': !c.users }" :title="cellTitle(c, seqLabel(i + 1))">{{ show(c) }}<span v-if="i > 0" class="dc-pct">{{ ofFirst(c, r.seq[0]) }}</span></td>
+              </template>
             </tr>
           </tbody>
           <tfoot>
@@ -197,19 +247,21 @@ function exportExcel() {
               <td>合计</td>
               <td class="text-right mono" title="每天充值人数相加（同一个人不同天会重复算）">{{ formatNumberWithCommas(total.payers.users) }}</td>
               <td class="text-right mono">{{ money(total.payers.amount) }}</td>
-              <td v-for="(c, i) in total.seq" :key="i" class="text-right mono" :class="{ 'dc-first': i === 0 }" :title="cellTitle(c, seqLabel(i + 1))">{{ show(c) }}</td>
+              <template v-for="(c, i) in total.seq" :key="i">
+                <td class="text-right mono" :class="{ 'dc-first': i === 0 }" :title="cellTitle(c, seqLabel(i + 1))">{{ show(c) }}<span v-if="i > 0" class="dc-pct">{{ ofFirst(c, total.seq[0]) }}</span></td>
+              </template>
             </tr>
           </tfoot>
         </table>
       </div>
       <div class="panel-note">
-        首充 = 当天充了这辈子第 1 笔，2存 = 第 2 笔…；同一天连续充了第 2、3 笔的会员，2存、3存各算一次。本机订单没同步全的老会员，用会员表的累计充值次数补上前面缺的笔数。渠道 = 注册渠道，已排除测试会员。
+        首充 = 当天充了这辈子第 1 笔，2存 = 第 2 笔…；2存起括号里是占同一行首充的百分比（切到金额时按金额算）；勾「2存起只看当天首充的人」= 2存、3存…只算这一天首充、当天又复充的会员；同一天连续充了第 2、3 笔的会员，2存、3存各算一次。本机订单没同步全的老会员，用会员表的累计充值次数补上前面缺的笔数。渠道 = 注册渠道，已排除测试会员。
       </div>
     </div>
 
     <div v-if="report" class="panel-card">
       <div class="panel-header">
-        <span>📊 按渠道汇总 · 点一行只看这个渠道（再点取消）</span>
+        <span>📊 按渠道汇总 · 点一行加入 / 移出上面的渠道筛选（可多选）</span>
       </div>
       <div class="table-wrap dc-list">
         <table class="data-table dc-table">
@@ -222,11 +274,13 @@ function exportExcel() {
             </tr>
           </thead>
           <tbody>
-            <tr v-for="c in channelSummary" :key="c.ch" class="dc-click" :class="{ picked: channel === c.ch }" @click="pick(c.ch)">
+            <tr v-for="c in channelSummary" :key="c.ch" class="dc-click" :class="{ picked: chSet.has(c.ch) }" @click="pick(c.ch)">
               <td class="font-bold">{{ c.ch }}</td>
               <td class="text-right mono">{{ formatNumberWithCommas(c.payers.users) }}</td>
               <td class="text-right mono">{{ money(c.payers.amount) }}</td>
-              <td v-for="(s, i) in c.seq" :key="i" class="text-right mono" :class="{ 'dc-first': i === 0, 'dc-zero': !s.users }" :title="cellTitle(s, seqLabel(i + 1))">{{ show(s) }}</td>
+              <template v-for="(s, i) in c.seq" :key="i">
+                <td class="text-right mono" :class="{ 'dc-first': i === 0, 'dc-zero': !s.users }" :title="cellTitle(s, seqLabel(i + 1))">{{ show(s) }}<span v-if="i > 0" class="dc-pct">{{ ofFirst(s, c.seq[0]) }}</span></td>
+              </template>
             </tr>
           </tbody>
         </table>
@@ -255,6 +309,65 @@ function exportExcel() {
   align-items: center;
   gap: 6px;
 }
+.dc-ch {
+  position: relative;
+}
+.dc-ch-btn {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+  text-align: left;
+}
+.dc-ch-pop {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  z-index: 30;
+  min-width: 240px;
+  max-height: 360px;
+  overflow: auto;
+  padding: 6px;
+  background: #fff;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.15);
+}
+.dc-ch-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 4px;
+  font-size: 12.5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.dc-ch-item:hover {
+  background: #f1f5f9;
+}
+.dc-ch-all {
+  border-bottom: 1px solid #e2e8f0;
+  margin-bottom: 4px;
+  font-weight: 600;
+}
+.dc-ch-name {
+  flex: 1;
+}
+.dc-ch-n {
+  color: #94a3b8;
+  font-size: 11.5px;
+}
+.dc-same {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12.5px;
+  color: #334155;
+  cursor: pointer;
+  white-space: nowrap;
+}
 .dc-label {
   font-size: 12.5px;
   color: #64748b;
@@ -280,6 +393,12 @@ function exportExcel() {
 .dc-first {
   background: #eff6ff;
   font-weight: 600;
+}
+.dc-pct {
+  margin-left: 3px;
+  font-size: 11px;
+  font-weight: 400;
+  color: #94a3b8;
 }
 .dc-zero {
   color: #cbd5e1;
