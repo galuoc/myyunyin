@@ -226,6 +226,58 @@ export class ChannelAnalytics {
   }
 
   /**
+   * 存款统计：范围内每天、每个注册渠道，第 1 ~ 10 笔成功充值（首充、2存…10存）各有多少人
+   * - 第几存按会员全部时间的成功充值先后排；本机订单没同步全的老会员，用会员表的累计充值次数补上前面缺的笔数
+   * - 同一天充了第 2、3 笔的会员，2存、3存各算一次
+   * - 另带每天各渠道的充值人数 / 金额
+   */
+  public getDepositCount(startDate: string, endDate: string) {
+    const CH = `COALESCE(NULLIF(TRIM(u.register_channel), ''), '自然/未知')`
+    const SEQ = `MAX(0, u.recharge_count - s.n) + s.rn`
+    const seqRows = this.db
+      .prepare(
+        `WITH s AS (
+           SELECT r.user_id, r.event_date AS d, r.actual_money AS amt,
+                  ROW_NUMBER() OVER (PARTITION BY r.user_id ORDER BY r.event_ts, r.order_key) AS rn,
+                  COUNT(*) OVER (PARTITION BY r.user_id) AS n
+           FROM recharges r
+           WHERE r.is_success = 1 AND r.user_id <> ''
+             AND r.user_id IN (SELECT user_id FROM recharges WHERE is_success = 1 AND event_date >= ? AND event_date <= ?)
+         )
+         SELECT s.d AS d, ${CH} AS ch, ${SEQ} AS seq, COUNT(*) AS users, COALESCE(SUM(s.amt), 0) AS amount
+         FROM s JOIN users u ON u.user_id = s.user_id
+         WHERE u.is_test = 0 AND s.d >= ? AND s.d <= ? AND ${SEQ} <= 10
+         GROUP BY 1, 2, 3`
+      )
+      .all(startDate, endDate, startDate, endDate) as any[]
+    const payerRows = this.db
+      .prepare(
+        `SELECT r.event_date AS d, ${CH} AS ch, COUNT(DISTINCT r.user_id) AS users, COALESCE(SUM(r.actual_money), 0) AS amount
+         FROM recharges r JOIN users u ON u.user_id = r.user_id
+         WHERE r.is_success = 1 AND u.is_test = 0 AND r.event_date >= ? AND r.event_date <= ?
+         GROUP BY 1, 2`
+      )
+      .all(startDate, endDate) as any[]
+    return {
+      startDate,
+      endDate,
+      rows: seqRows.map((r) => ({
+        d: String(r.d),
+        ch: String(r.ch),
+        seq: Number(r.seq),
+        users: Number(r.users) || 0,
+        amount: Number(Number(r.amount ?? 0).toFixed(2)),
+      })),
+      payers: payerRows.map((r) => ({
+        d: String(r.d),
+        ch: String(r.ch),
+        users: Number(r.users) || 0,
+        amount: Number(Number(r.amount ?? 0).toFixed(2)),
+      })),
+    }
+  }
+
+  /**
    * 首存复存转化（2存 / 3存）：首充日期在范围内的会员（按首充那天算一批），每人带注册渠道、注册来源、成功充值笔数
    * - 当天笔数 = 首充那天的成功充值笔数；累计笔数 = 首充那天起到现在的
    * - 另带范围内每天各渠道 + 来源的注册人数（算首充率用）

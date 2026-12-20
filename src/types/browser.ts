@@ -686,6 +686,7 @@ export type Tab5AnalyticsMenu =
   | 'rechargeTier'
   | 'sourceMembers'
   | 'depositSeq'
+  | 'depositCount'
   | 'withdrawChannels'
   | 'betRatio'
   | 'forecast'
