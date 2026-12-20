@@ -10,6 +10,7 @@ import {
   TAB5_DEFAULT_SYNC_WINDOW_DAYS,
   TAB5_PAGE_DELAY_MS,
   TAB5_PATRON_DEFAULT_AGENT_ID,
+  TAB5_PATRON_SERVER_PAGE_SIZE,
   TAB5_RETENTION_DAYS,
   TAB5_SOURCE_CONCURRENCY,
   TAB5_SYNC_INTERVAL_MS,
@@ -179,6 +180,45 @@ function getUtc7DateString(offsetDays = 0): string {
   const mm = String(d.getUTCMonth() + 1).padStart(2, '0')
   const dd = String(d.getUTCDate()).padStart(2, '0')
   return `${yyyy}-${mm}-${dd}`
+}
+
+/**
+ * 窗口 2 养客接口节流（全局共享：多站点、多个同步任务同时拉也排队）。
+ * 后端限流会返回 code 10043「请求太频繁」（实测 1.5 秒 1 个仍会触发，限额按账号算，窗口 2/3 也占用）：
+ * 触发后间隔 ×1.5（最多 15 秒）；连续成功 30 次才缩短 10%，最低 PATRON_MIN_INTERVAL_MS，避免很快又撞上限流。
+ */
+const PATRON_MIN_INTERVAL_MS = 2000
+const PATRON_MAX_INTERVAL_MS = 15000
+const PATRON_SPEEDUP_AFTER = 30
+const patronThrottle = {
+  intervalMs: PATRON_MIN_INTERVAL_MS,
+  nextAt: 0,
+  okStreak: 0,
+  chain: Promise.resolve() as Promise<void>,
+}
+
+function patronThrottleWait(): Promise<void> {
+  const turn = patronThrottle.chain.then(async () => {
+    const wait = patronThrottle.nextAt - Date.now()
+    if (wait > 0) await new Promise((r) => setTimeout(r, wait))
+    patronThrottle.nextAt = Date.now() + patronThrottle.intervalMs
+  })
+  patronThrottle.chain = turn.catch(() => undefined)
+  return turn
+}
+
+function patronThrottleOnSuccess(): void {
+  patronThrottle.okStreak++
+  if (patronThrottle.okStreak >= PATRON_SPEEDUP_AFTER) {
+    patronThrottle.okStreak = 0
+    patronThrottle.intervalMs = Math.max(PATRON_MIN_INTERVAL_MS, Math.round(patronThrottle.intervalMs * 0.9))
+  }
+}
+
+function patronThrottleOnLimited(): void {
+  patronThrottle.okStreak = 0
+  patronThrottle.intervalMs = Math.min(PATRON_MAX_INTERVAL_MS, Math.round(patronThrottle.intervalMs * 1.5))
+  patronThrottle.nextAt = Math.max(patronThrottle.nextAt, Date.now() + patronThrottle.intervalMs)
 }
 
 function addDaysToDate(dateStr: string, deltaDays: number): string {
@@ -2475,12 +2515,14 @@ export class Tab5Controller {
     }
     // 接口异常（请求失败或返回 code 不对）重试，最多 TAB1_RETRY_TIMES 次，每次隔 1 秒
     let body: any = null
-    // 后端网关超时 (502/503/504) 多给几次机会并逐步拉长等待；其它异常按原来的 TAB1_RETRY_TIMES 重试
-    const GATEWAY_RETRY_TIMES = 6
+    // 后端网关超时 (502/503/504)、限流 (10043 请求太频繁) 多给几次机会并逐步拉长等待；其它异常按原来的 TAB1_RETRY_TIMES 重试
+    const SLOW_RETRY_TIMES = 6
     for (let attempt = 0; ; attempt++) {
       let reason = ''
       let gateway = false
+      let limited = false
       try {
+        await patronThrottleWait()
         const res = await executeTab2EncryptedRequest({
           url: '/v2/user/getUserPatronControlLogList',
           method: 'GET',
@@ -2488,26 +2530,36 @@ export class Tab5Controller {
           token,
         })
         if (res.ok && res.decryptedData && [0, 1, 200].includes(res.decryptedData.code)) {
+          patronThrottleOnSuccess()
           body = res.decryptedData
           break
         }
         gateway = [502, 503, 504, 520, 522, 524].includes(res.status)
+        limited = res.decryptedData?.code === 10043 || /频繁/.test(String(res.decryptedData?.msg ?? ''))
+        if (limited) patronThrottleOnLimited()
         reason = gateway
           ? `后端超时 HTTP ${res.status}（${day} 第 ${page} 页）`
-          : res.error ||
-            (res.decryptedData?.msg ? `${res.decryptedData.msg} (code ${res.decryptedData.code})` : '') ||
-            `/v2/user/getUserPatronControlLogList ${day} 第 ${page} 页 HTTP ${res.status} 失败`
+          : limited
+            ? `请求太频繁，已自动降速到每 ${(patronThrottle.intervalMs / 1000).toFixed(1)} 秒 1 个请求`
+            : res.error ||
+              (res.decryptedData?.msg ? `${res.decryptedData.msg} (code ${res.decryptedData.code})` : '') ||
+              `/v2/user/getUserPatronControlLogList ${day} 第 ${page} 页 HTTP ${res.status} 失败`
       } catch (err: any) {
         reason = err?.message || String(err)
         // fetch failed 等网络层错误也按网关超时处理（连接被断开）
         gateway = true
       }
-      const maxTimes = gateway ? GATEWAY_RETRY_TIMES : TAB1_RETRY_TIMES
+      const slow = gateway || limited
+      const maxTimes = slow ? SLOW_RETRY_TIMES : TAB1_RETRY_TIMES
       if (attempt >= maxTimes) throw new Error(reason)
-      const delayMs = gateway ? Math.min(30000, 3000 * (attempt + 1)) : TAB1_RETRY_DELAY_MS
+      const delayMs = limited
+        ? Math.min(30000, 5000 * (attempt + 1))
+        : gateway
+          ? Math.min(30000, 3000 * (attempt + 1))
+          : TAB1_RETRY_DELAY_MS
       this.pushLog(
         false,
-        `[接口异常] 养客记录：${reason}，${Math.round(delayMs / 1000)} 秒后第 ${attempt + 1}/${maxTimes} 次重试`
+        `${limited ? '[限流]' : '[接口异常]'} 养客记录：${reason}，${Math.round(delayMs / 1000)} 秒后第 ${attempt + 1}/${maxTimes} 次重试`
       )
       await new Promise((r) => setTimeout(r, delayMs))
     }
@@ -2540,10 +2592,14 @@ export class Tab5Controller {
     startDate: string,
     endDate: string
   ): Promise<{ total: number; rows: any[] }> {
+    // 实际发给后端的每页条数最多 20 行（大页容易 504 超时）；调用方要 100 条就拆成 5 个 20 条请求拼起来
+    const chunk = Math.max(1, Math.min(pageSize, TAB5_PATRON_SERVER_PAGE_SIZE))
+    const wantFrom = (pageNumber - 1) * pageSize
+    const wantTo = wantFrom + pageSize
     const today = getUtc7DateString(0)
     const end = endDate > today ? today : endDate
     if (startDate >= end) {
-      return await this.fetchPatronDayPage(startDate > end ? startDate : end, pageNumber, pageSize)
+      return await this.fetchPatronDaySlice(startDate > end ? startDate : end, wantFrom, wantTo, chunk)
     }
     const days: string[] = []
     for (let d = end; d >= startDate && days.length < 3660; d = addDaysToDate(d, -1)) days.push(d)
@@ -2554,8 +2610,6 @@ export class Tab5Controller {
     }
     const total = totals.reduce((a, b) => a + b, 0)
 
-    const wantFrom = (pageNumber - 1) * pageSize
-    const wantTo = wantFrom + pageSize
     const rows: any[] = []
     let base = 0
     for (let i = 0; i < days.length && base < wantTo; i++) {
@@ -2564,17 +2618,30 @@ export class Tab5Controller {
       const hi = Math.min(wantTo, base + dayTotal) - base
       base += dayTotal
       if (hi <= lo) continue
-      // 当天需要 [lo, hi) 这段，按 pageSize 对齐取覆盖它的页再截取
-      const firstPage = Math.floor(lo / pageSize) + 1
-      const lastPage = Math.floor((hi - 1) / pageSize) + 1
-      for (let p = firstPage; p <= lastPage; p++) {
-        const res = await this.fetchPatronDayPage(days[i], p, pageSize)
-        const pageStart = (p - 1) * pageSize
-        const from = Math.max(lo, pageStart) - pageStart
-        const to = Math.min(hi, pageStart + pageSize) - pageStart
-        rows.push(...res.rows.slice(from, to))
-        if (TAB5_PAGE_DELAY_MS > 0) await new Promise((r) => setTimeout(r, TAB5_PAGE_DELAY_MS))
-      }
+      rows.push(...(await this.fetchPatronDaySlice(days[i], lo, hi, chunk)).rows)
+    }
+    return { total, rows }
+  }
+
+  /** 取某天养客列表中 [lo, hi) 这段：按 chunk 对齐请求覆盖它的后端页，再截取 */
+  private async fetchPatronDaySlice(
+    day: string,
+    lo: number,
+    hi: number,
+    chunk: number
+  ): Promise<{ total: number; rows: any[] }> {
+    const rows: any[] = []
+    let total = 0
+    const firstPage = Math.floor(lo / chunk) + 1
+    const lastPage = Math.floor((hi - 1) / chunk) + 1
+    for (let p = firstPage; p <= lastPage; p++) {
+      const res = await this.fetchPatronDayPage(day, p, chunk)
+      total = res.total
+      const pageStart = (p - 1) * chunk
+      const from = Math.max(lo, pageStart) - pageStart
+      const to = Math.min(hi, pageStart + chunk) - pageStart
+      rows.push(...res.rows.slice(from, to))
+      if (res.rows.length < chunk) break
     }
     return { total, rows }
   }

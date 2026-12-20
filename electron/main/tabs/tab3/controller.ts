@@ -1084,7 +1084,7 @@ export class Tab3Controller {
       const sleepMs = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
       const allPatronLogs: any[] = []
-      const pSize = 100
+      const pSize = 20 // 养客接口每页 20 行，大页容易 504 超时
       const fetchPatronLogPage = async (pageNum: number) => {
         const queryParams: Record<string, any> = {
           page: pageNum,
@@ -1136,7 +1136,7 @@ export class Tab3Controller {
 
       const firstPatronLogBody = await fetchPatronLogPage(1)
       const patronLogTotal = Number(firstPatronLogBody?.data?.total ?? 0)
-      const pTotalPages = Math.min(200, Math.max(1, Math.ceil(patronLogTotal / pSize)))
+      const pTotalPages = Math.min(500, Math.max(1, Math.ceil(patronLogTotal / pSize)))
       const firstPatronLogList: any[] = Array.isArray(firstPatronLogBody?.data?.list)
         ? firstPatronLogBody.data.list
         : []
@@ -1643,7 +1643,7 @@ export class Tab3Controller {
     }
 
     const { startDate, endDate, agentId, pageSize, statusFilter } = this.state.queryConfig
-    const safePageSize = Math.min(100, Math.max(10, Number(pageSize) || 50))
+    const safePageSize = Math.min(20, Math.max(10, Number(pageSize) || 20))
     this.state.queryConfig.pageSize = safePageSize
     this.saveState()
 
@@ -1909,7 +1909,7 @@ export class Tab3Controller {
     const agentId = String(
       this.state.queryConfig.agentId || this.siteProfileGetter().agentIdText
     ).trim()
-    const pSize = 100
+    const pSize = 20 // 养客接口每页 20 行，大页容易 504 超时
     // 窗口 2 养客接口走加密会话，多页并发时后几页容易被网关拒掉（返回非加密的错误页），与 Tab5 同步一样逐页拉取
     const MAX_CONCURRENT_PAGES = 1
     const sleepMs = (ms: number) => new Promise((r) => setTimeout(r, ms))
@@ -1966,7 +1966,7 @@ export class Tab3Controller {
 
     const firstBody = await fetchPage(1)
     const total = Number(firstBody?.data?.total ?? 0)
-    const totalPages = Math.min(200, Math.max(1, Math.ceil(total / pSize)))
+    const totalPages = Math.min(500, Math.max(1, Math.ceil(total / pSize)))
     const firstList: any[] = Array.isArray(firstBody?.data?.list) ? firstBody.data.list : []
     consumeList(firstList)
 

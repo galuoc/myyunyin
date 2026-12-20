@@ -16,7 +16,7 @@ const isExpanded = ref(false)
 const startDate = ref(getUtc7DateByOffset(-1))
 const endDate = ref(getUtc7DateByOffset(-1))
 const agentId = ref('106001')
-const pageSize = ref(50)
+const pageSize = ref(20)
 const statusFilter = ref<PatronStatusFilter>('both')
 const keyword = ref('')
 const showSeconds = ref(false)
@@ -26,7 +26,7 @@ watch(
   (cfg) => {
     if (cfg) {
       agentId.value = cfg.agentId ?? '106001'
-      pageSize.value = cfg.pageSize || 50
+      pageSize.value = Math.min(20, cfg.pageSize || 20)
       statusFilter.value = cfg.statusFilter || 'both'
     }
   },
@@ -66,7 +66,7 @@ async function handleFetchPatronLogs() {
     startDate: startDate.value,
     endDate: endDate.value,
     agentId: agentId.value.trim(),
-    pageSize: Number(pageSize.value) || 50,
+    pageSize: Number(pageSize.value) || 20,
     statusFilter: statusFilter.value,
   })
   emit('update:state', updated)
@@ -173,9 +173,8 @@ function downloadPatronCsv() {
         <div class="form-item">
           <label>单页条数</label>
           <select v-model.number="pageSize" class="form-select">
-            <option :value="50">50 / 页</option>
-            <option :value="100">100 / 页</option>
             <option :value="20">20 / 页</option>
+            <option :value="10">10 / 页</option>
           </select>
         </div>
 

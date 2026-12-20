@@ -27,6 +27,8 @@ export const TAB5_SYNC_SOURCES: {
   ]
 
 export const TAB5_PATRON_DEFAULT_AGENT_ID = 106001
+/** 养客接口实际请求每页最多 20 行（后端每行现算统计，大页容易超过 60 秒网关超时 504） */
+export const TAB5_PATRON_SERVER_PAGE_SIZE = 20
 
 export const TAB5_RETENTION_DAYS = 0
 export const TAB5_DEFAULT_SYNC_WINDOW_DAYS = 90

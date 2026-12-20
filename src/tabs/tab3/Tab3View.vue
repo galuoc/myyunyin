@@ -13,7 +13,7 @@ const state = ref<Tab3CustomState>({
     startDate: getUtc7DateByOffset(-1),
     endDate: getUtc7DateByOffset(-1),
     agentId: '106001',
-    pageSize: 50,
+    pageSize: 20,
     statusFilter: 'both',
   },
   isFetching: false,
