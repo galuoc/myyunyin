@@ -261,7 +261,22 @@ export class ViewManager {
       this.tab5ReportBot = new Tab5ReportBot(
         (siteId) => this.tab5AiAnalysts[siteId],
         (state) => notifyRenderer('tab5:rb-state', state),
-        (siteId) => this.tab5Controllers?.[siteId]?.getAiContext() ?? null
+        (siteId) => this.tab5Controllers?.[siteId]?.getAiContext() ?? null,
+        // 每日 AI 日报前：重拉该站点前一天起的日运营报表，并等会员当日投注拉完
+        async (siteId, date) => {
+          const ctl = this.tab5Controllers?.[siteId]
+          if (!ctl) return
+          const shift = (d: string, n: number) => new Date(Date.parse(`${d}T00:00:00Z`) + n * 86400_000).toISOString().slice(0, 10)
+          const today = new Date(Date.now() + 7 * 3600_000).toISOString().slice(0, 10)
+          for (let i = 0; ; i++) {
+            const r = await ctl.syncDailyOpReports({ startDate: shift(date, -1), endDate: today, triggerLabel: 'AI日报' })
+            if (r.ok) break
+            // 定时同步正好在跑：等一会再试
+            if (!/正在同步/.test(r.error || '') || i >= 8) throw new Error(r.error || '同步日运营报表失败')
+            await new Promise((res) => setTimeout(res, 15_000))
+          }
+          await ctl.syncUserDailyBets(date, date, 'AI日报')
+        }
       )
       this.offLocalState = localLlama.onState((state) => notifyRenderer('tab5:local-state', state))
       // 数据共享服务：别的电脑的 Tab6 通过它只读查询本机两个站点的库
@@ -1622,6 +1637,11 @@ export class ViewManager {
     // 群报表 AI 分析机器人
     ipcMain.handle('tab5:rb-get-state', () => this.tab5ReportBot?.getState() ?? null)
     ipcMain.handle('tab5:rb-save-config', (_, patch: any) => this.tab5ReportBot?.saveConfig(patch || {}) ?? null)
+    ipcMain.handle('tab5:rb-run-digest', (_, input?: { siteId?: Tab1SiteId; date?: string }) =>
+      this.tab5ReportBot?.runDigestNow(input?.siteId, input?.date) ?? null
+    )
+    ipcMain.handle('tab5:rb-send-digest', (_, id: string) => this.tab5ReportBot?.sendDigest(String(id || '')) ?? null)
+    ipcMain.handle('tab5:rb-delete-digest', (_, id: string) => this.tab5ReportBot?.deleteDigest(String(id || '')) ?? null)
     ipcMain.handle('tab5:rb-stop-qa', (_, chatId: string) => this.tab5ReportBot?.stopQa(String(chatId || '')))
     ipcMain.handle('tab5:rb-delete-qa', (_, id: string) => this.tab5ReportBot?.deleteQa(String(id || '')) ?? null)
     ipcMain.handle('tab5:rb-get-rules', (_, typeKey?: string) => this.tab5ReportBot?.getRules(String(typeKey || '')) ?? null)

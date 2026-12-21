@@ -938,8 +938,34 @@ export interface Tab5RbConfig {
   maxChars: number
   /** 允许在配置的群里 @机器人 提问（能查 201 / 106 的库） */
   qaEnabled: boolean
+  /** 每日 AI 日报 */
+  digestEnabled: boolean
+  digestTime: string
+  digestSites: Tab1SiteId[]
+  digestLastRun: string
 }
 
+/** 每日 AI 日报（一个站点一天一条） */
+export interface Tab5RbDigest {
+  id: string
+  siteId: Tab1SiteId
+  date: string
+  trigger: 'schedule' | 'manual'
+  status: 'running' | 'done' | 'error'
+  stage?: string
+  text?: string
+  error?: string
+  model?: string
+  usage?: { inputTokens: number; outputTokens: number; cacheReadTokens?: number; cacheWriteTokens?: number }
+  sqlCount?: number
+  dataUpdateTime?: string
+  at: number
+  finishedAt?: number
+  sentAt?: number
+  sendError?: string
+  sentChatId?: string
+  sentMessageIds?: number[]
+}
 /** 群里 @机器人 的一次提问 */
 export interface Tab5RbQa {
   id: string
@@ -958,6 +984,8 @@ export interface Tab5RbQa {
   sqlCount?: number
   sqlSites?: string[]
   exports?: string[]
+  /** 这次提问用到的群里报表 */
+  reportFile?: string
   at: number
   answeredAt?: number
 }
@@ -980,6 +1008,8 @@ export interface Tab5RbState {
   qa: Tab5RbQa[]
   /** 可以 @机器人 提问的群 ID */
   qaChatIds: string[]
+  /** 最近的每日 AI 日报（新的在前） */
+  digests: Tab5RbDigest[]
 }
 
 export interface Tab5ChannelStatsStatus {

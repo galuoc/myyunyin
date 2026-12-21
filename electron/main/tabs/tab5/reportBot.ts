@@ -18,6 +18,7 @@ import { AI_MAX_TOTAL_BYTES, attachmentFromBuffer } from './aiAttachments'
 import { htmlToPlain, markdownToTelegramBlocks, packTelegramMessages } from './telegramFormat'
 import { renderTablePng } from './tableImage'
 import { buildDailyComparison } from './reportDaily'
+import { buildSiteDigest, weekdayOf } from './dailyDigest'
 
 /**
  * Tab5「群报表 AI 分析」：一个独立的 Telegram 机器人（Token 不能和 201 / 106 的问答机器人共用），专门分析表格
@@ -86,6 +87,13 @@ export interface RbReport {
   compareWithName?: string
   sentAt?: number
   sendError?: string
+  /** 文件名里的项目编号（如 201 / 106 / 202） */
+  project?: string
+  /** 表格里最新的日期（按日的表才有） */
+  dataDate?: string
+  /** 分析结果发到哪个群、发出的消息 ID：群里回复这些消息提问时能找回这份表格 */
+  sentChatId?: string
+  sentMessageIds?: number[]
 }
 
 /** 某天全部表格的汇总 */
@@ -117,6 +125,38 @@ export interface RbPublicConfig {
   maxChars: number
   /** 允许在配置的群里 @机器人 提问（能查 201 / 106 的库） */
   qaEnabled: boolean
+  /** 每日 AI 日报：每天定时分析各站点前一天的数据，发到「发送到群」 */
+  digestEnabled: boolean
+  /** HH:MM（UTC+7） */
+  digestTime: string
+  digestSites: Tab1SiteId[]
+  /** 最近一次定时日报跑的是哪天（UTC+7 的执行日期） */
+  digestLastRun: string
+}
+
+/** 每日 AI 日报（一个站点一天一条） */
+export interface RbDigest {
+  id: string
+  siteId: Tab1SiteId
+  /** 分析的是哪天的数据 */
+  date: string
+  trigger: 'schedule' | 'manual'
+  status: 'running' | 'done' | 'error'
+  /** 进行到哪一步 */
+  stage?: string
+  text?: string
+  error?: string
+  model?: string
+  usage?: Tab5AiUsage
+  sqlCount?: number
+  /** 后台日运营报表的更新时间 */
+  dataUpdateTime?: string
+  at: number
+  finishedAt?: number
+  sentAt?: number
+  sendError?: string
+  sentChatId?: string
+  sentMessageIds?: number[]
 }
 
 /** 群里 @机器人 的一次提问 */
@@ -139,6 +179,8 @@ export interface RbQa {
   sqlCount?: number
   sqlSites?: string[]
   exports?: string[]
+  /** 这次提问用到的群里报表 */
+  reportFile?: string
   at: number
   answeredAt?: number
 }
@@ -164,6 +206,8 @@ export interface RbState {
   qa: RbQa[]
   /** 可以 @机器人 提问的群 ID（「只监听这些群」+「发送到群」） */
   qaChatIds: string[]
+  /** 最近的每日 AI 日报（新的在前） */
+  digests: RbDigest[]
 }
 
 const API_BASE = 'https://api.telegram.org'
@@ -191,6 +235,25 @@ const QA_DEFAULT_RANGE_DAYS = 30
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 /** 相册（多图 / 多文件）在 Telegram 里是多条消息，等这么久收齐 */
 const MEDIA_GROUP_WAIT_MS = 1_500
+/** 问题里有这些词、又没发文件时，当成在问本群最近一份报表 */
+const MAX_DIGESTS = 120
+const DEFAULT_DIGEST_TIME = '00:32'
+/** 错过定时（程序没开 / 机器人没启动）时，这么久之内补跑；再晚就不补了，免得白天突然发 */
+const DIGEST_CATCHUP_MS = 6 * 3600_000
+const DIGEST_RULES_NAME = '_每日日报'
+const DEFAULT_DIGEST_RULES = `# 每日 AI 日报的分析规则（201 / 106 前一天的数据）
+# 每行一条，AI 每次写日报都会读这里最新的内容。以 # 开头的行是注释。
+# 数据由程序按固定口径算好：总盘（后台日运营报表）、充值渠道、提现、会员输赢、彩金按活动、首充按渠道。
+
+- 只写值得管理层注意的变化：金额 / 人数较前 7 天均值或上周同日变化超过 20%，比例类（杀率、提现/充值、首充率、彩金/充值）变化超过 2 个百分点。
+- 风险优先：充提差为负、提现/充值 > 90%、杀率 < 2% 或为负、单个会员当天提现或赢钱占比高（> 15%）、注册当天或近几天就大额提现的新会员。
+- 杀率低或平台输赢差时，看是不是被少数会员赢走（会员输赢前 5 的占比），点名账号。
+- 注册 / 首充大跌时，看首充按渠道是哪个渠道跌的，点名渠道。
+- 充值渠道：成功率比前 7 天跌超过 10 个百分点、渠道停用或换渠道，要说。
+- 彩金：单个活动领取比前 7 天日均涨超过 50% 且金额不小，要点名活动；彩金/充值超过 20% 要说。
+- 好的变化也写（📈），比如杀率、充提差、首充明显好于均值。
+`
+const REPORT_WORDS = /报表|表格|这个表|这份|这张|上面|上一份|刚才|刚刚|刚发|重新分析|再分析|文件/
 const QA_HELP = [
   '🤖 表格分析机器人：@我 + 问题即可，例如：',
   '@{bot} 201 昨天的充值、提现和首充人数？',
@@ -242,11 +305,56 @@ function utc7Date(ts: number): string {
   return new Date(ts + 7 * 3600_000).toISOString().slice(0, 10)
 }
 
+function utc7HHMM(ts: number): string {
+  return new Date(ts + 7 * 3600_000).toISOString().slice(11, 16)
+}
+
 function utc7DateOffset(days: number): string {
   return new Date(Date.now() + 7 * 3600_000 + days * 86400_000).toISOString().slice(0, 10)
 }
 
 type TgFile = { fileId: string; name: string; mime: string; size: number }
+
+function utc7DateShift(date: string, days: number): string {
+  return new Date(Date.parse(`${date}T00:00:00Z`) + days * 86400_000).toISOString().slice(0, 10)
+}
+
+/** 每日日报给 AI 的说明 */
+function digestInstructions(siteId: string, date: string, maxChars: number, rules: string, complete: boolean): string {
+  return `
+# 现在的任务：给运营群写 ${siteId} 站 ${date}（${weekdayOf(date)}）的每日日报
+用户消息里的数据是程序按固定口径从本地库算好的（总盘来自后台日运营报表），数字以它为准，不要改写、不要自己重算总数。
+${complete ? '' : '⚠️ 这天的后台报表更新时间早于次日 0 点，数据可能还没跑完：第一句先说明。\n'}
+## 输出格式（Telegram 手机阅读：不用表格、不用 # 标题、不用代码块）
+📊 ${siteId} 日报 · ${date.slice(5)} ${weekdayOf(date)}
+一句话结论：这天整体好还是差，最关键的一两个原因。
+
+⚠️ 重点
+- 2~5 条，按对盈利影响大小排序
+
+📈 亮点
+- 0~2 条，没有就整段不写
+
+💡 建议
+- 1~3 条，具体到渠道 / 活动 / 会员账号 / 要核对的东西
+
+## 写法
+- 每条一行：先说结论，再给关键数字和对比，如「充值 1.84 亿，较 7 天均值 -17.7%、较上周同日 -17.1%」。大数字用万 / 亿，比例保留 1~2 位小数。
+- 只写真正值得注意的，正常波动不写；同一件事不要在几条里重复。
+- 把数据互相印证找原因：注册 / 首充跌 → 看是哪个渠道跌的；杀率低或平台输赢差 → 看是不是被少数会员赢走；提现多 → 看是不是集中在几个会员、是不是新注册就大额提现。点名渠道、活动、会员账号。
+- 程序给的数据不够判断原因时，可以用 run_sql 查本地库补充（最多 3 次，只查 ${date} 及之前的数据）；还是判断不了就写「待核实」，不要猜。
+- 全文不超过 ${maxChars} 字。
+
+## 用户定的日报规则
+${rules || '（无）'}
+`
+}
+
+/** 文件名里的项目编号：「后台日运营综合报表202_2026-11-01_2026-12-18」→ 202（日期里的数字不算） */
+function projectOf(fileName: string): string {
+  const base = path.basename(fileName, path.extname(fileName)).replace(/\d{4}[-_.]?\d{1,2}[-_.]?\d{1,2}/g, ' ')
+  return /(?:^|[^\d])(\d{3})(?!\d)/.exec(base)?.[1] || ''
+}
 
 /** 消息里的图片（取最大尺寸）或文件 */
 function fileFromMessage(msg: any): TgFile | null {
@@ -426,18 +534,24 @@ export class Tab5ReportBot {
   private qaActive = 0
   private qaQueue: (() => Promise<void>)[] = []
   private mediaGroups = new Map<string, { msgs: any[]; timer: ReturnType<typeof setTimeout> }>()
+  private digests: RbDigest[] = []
+  private digestTimer: NodeJS.Timeout | null = null
+  private digestRunning = false
 
   constructor(
     private readonly getAnalyst: (siteId: Tab1SiteId) => Tab5AiAnalyst,
     private readonly notify: (state: RbState) => void,
     /** 各站点的库（Tab5 没启用该站点时为 null） */
-    private readonly getContext: (siteId: Tab1SiteId) => Tab5AiContext | null = () => null
+    private readonly getContext: (siteId: Tab1SiteId) => Tab5AiContext | null = () => null,
+    /** 写日报前让 Tab5 把该站点的日运营报表 / 会员投注再同步一次，保证是最新的 */
+    private readonly refreshSite: (siteId: Tab1SiteId, date: string) => Promise<void> = async () => {}
   ) {
     this.load()
     this.ensureDataDir()
     // 上次退出时还在分析 / 排队的，改回「未分析」，需要的话手动再分析
     for (const r of this.reports) if (r.status === 'analyzing' || r.status === 'queued') r.status = 'received'
     if (this.readStored().enabled && this.getToken()) void this.start()
+    this.digestTimer = setInterval(() => void this.checkDigestSchedule(), 30_000)
   }
 
   // ---------- 持久化 ----------
@@ -475,6 +589,8 @@ export class Tab5ReportBot {
       fs.writeFileSync(path.join(this.root(), 'README.md'), README, 'utf-8')
       const general = this.rulePath(GENERAL_RULES_NAME)
       if (!fs.existsSync(general)) fs.writeFileSync(general, DEFAULT_GENERAL_RULES, 'utf-8')
+      const digestRules = this.rulePath(DIGEST_RULES_NAME)
+      if (!fs.existsSync(digestRules)) fs.writeFileSync(digestRules, DEFAULT_DIGEST_RULES, 'utf-8')
     } catch (err) {
       console.error('[Tab5ReportBot] 建数据目录失败:', err)
     }
@@ -486,10 +602,14 @@ export class Tab5ReportBot {
       if (!fs.existsSync(p)) return
       const json = JSON.parse(fs.readFileSync(p, 'utf-8'))
       this.reports = Array.isArray(json?.reports) ? json.reports : []
+      for (const r of this.reports) if (!r.project) r.project = projectOf(r.fileName)
       this.summaries = Array.isArray(json?.summaries) ? json.summaries : []
       this.qa = Array.isArray(json?.qa) ? json.qa : []
       // 上次退出时还在回答的，标成失败
-      for (const q of this.qa) if (q.status === 'running') Object.assign(q, { status: 'error', error: '程序关闭，回答中断' })    } catch (err) {
+      for (const q of this.qa) if (q.status === 'running') Object.assign(q, { status: 'error', error: '程序关闭，回答中断' })
+      this.digests = Array.isArray(json?.digests) ? json.digests : []
+      for (const d of this.digests) if (d.status === 'running') Object.assign(d, { status: 'error', error: '程序关闭，日报中断' })
+    } catch (err) {
       console.error('[Tab5ReportBot] 读取表格索引失败:', err)
     }
   }
@@ -497,7 +617,7 @@ export class Tab5ReportBot {
   private saveNow() {
     try {
       fs.mkdirSync(this.root(), { recursive: true })
-      fs.writeFileSync(this.indexPath(), JSON.stringify({ reports: this.reports, summaries: this.summaries, qa: this.qa }, null, 1), 'utf-8')
+      fs.writeFileSync(this.indexPath(), JSON.stringify({ reports: this.reports, summaries: this.summaries, qa: this.qa, digests: this.digests }, null, 1), 'utf-8')
     } catch (err) {
       console.error('[Tab5ReportBot] 保存表格索引失败:', err)
     }
@@ -525,6 +645,10 @@ export class Tab5ReportBot {
       aiSiteId: s.aiSiteId === '106' ? '106' : '201',
       maxChars: Math.min(3000, Math.max(200, Number(s.maxChars) || DEFAULT_MAX_CHARS)),
       qaEnabled: s.qaEnabled !== false,
+      digestEnabled: s.digestEnabled !== false,
+      digestTime: /^([01]\d|2[0-3]):[0-5]\d$/.test(String(s.digestTime || '')) ? String(s.digestTime) : DEFAULT_DIGEST_TIME,
+      digestSites: Array.isArray(s.digestSites) ? s.digestSites.filter((x): x is Tab1SiteId => x === '201' || x === '106') : ['201', '106'],
+      digestLastRun: String(s.digestLastRun || ''),
     }
   }
 
@@ -584,6 +708,7 @@ export class Tab5ReportBot {
       busyIds: [...this.busy],
       qa: this.qa.slice(0, STATE_QA),
       qaChatIds: [...this.qaChatIds()],
+      digests: this.digests.slice(0, 40),
     }
   }
 
@@ -614,6 +739,15 @@ export class Tab5ReportBot {
     if (patch.aiSiteId !== undefined) next.aiSiteId = patch.aiSiteId === '106' ? '106' : '201'
     if (patch.maxChars !== undefined) next.maxChars = Number(patch.maxChars) || DEFAULT_MAX_CHARS
     if (patch.qaEnabled !== undefined) next.qaEnabled = !!patch.qaEnabled
+    if (patch.digestEnabled !== undefined) next.digestEnabled = !!patch.digestEnabled
+    if (patch.digestTime !== undefined) {
+      const t = String(patch.digestTime).trim()
+      if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(t)) throw new Error('日报时间格式要是 HH:MM，比如 00:32')
+      // 改了时间：今天如果还没到新时间，允许今天再跑一次
+      if (t !== this.getConfig().digestTime && utc7HHMM(Date.now()) < t) next.digestLastRun = ''
+      next.digestTime = t
+    }
+    if (patch.digestSites !== undefined) next.digestSites = (patch.digestSites || []).filter((x) => x === '201' || x === '106')
     this.writeStored(next)
 
     const shouldRun = !!this.readStored().enabled && !!this.getToken()
@@ -653,28 +787,35 @@ export class Tab5ReportBot {
     return replyTo ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {}
   }
 
-  private async sendText(chatId: string, text: string, replyTo?: number) {
+  /** 返回发出的消息 ID（回复这些消息提问时能找回对应的报表） */
+  private async sendText(chatId: string, text: string, replyTo?: number): Promise<number[]> {
+    const ids: number[] = []
     for (const part of splitMessage(text)) {
-      await this.api('sendMessage', { chat_id: chatId, text: part, link_preview_options: { is_disabled: true }, ...this.replyParams(replyTo) })
+      const m = await this.api<{ message_id: number }>('sendMessage', { chat_id: chatId, text: part, link_preview_options: { is_disabled: true }, ...this.replyParams(replyTo) })
+      ids.push(Number(m?.message_id))
     }
+    return ids
   }
 
-  private async sendHtml(chatId: string, blocks: string[], replyTo?: number) {
+  private async sendHtml(chatId: string, blocks: string[], replyTo?: number): Promise<number[]> {
+    const ids: number[] = []
     for (const html of packTelegramMessages(blocks, TG_MESSAGE_LIMIT)) {
       try {
-        await this.api('sendMessage', {
+        const m = await this.api<{ message_id: number }>('sendMessage', {
           chat_id: chatId,
           text: html,
           parse_mode: 'HTML',
           link_preview_options: { is_disabled: true },
           ...this.replyParams(replyTo),
         })
+        ids.push(Number(m?.message_id))
       } catch (err: any) {
         // HTML 解析失败改发纯文字；群 ID 不对之类的错误照样抛出
         if (!/parse|entit|tag/i.test(String(err?.message || ''))) throw err
-        await this.sendText(chatId, htmlToPlain(html), replyTo)
+        ids.push(...(await this.sendText(chatId, htmlToPlain(html), replyTo)))
       }
     }
+    return ids
   }
 
   /** 把 AI 导出的 CSV 作为附件发到群里 */
@@ -694,17 +835,19 @@ export class Tab5ReportBot {
     if (!json?.ok) throw new Error(json?.description || `HTTP ${resp.status}`)
   }
 
-  private async sendPhoto(chatId: string, png: Buffer) {
+  private async sendPhoto(chatId: string, png: Buffer): Promise<number> {
     const form = new FormData()
     form.append('chat_id', chatId)
     form.append('photo', new Blob([new Uint8Array(png)], { type: 'image/png' }), 'table.png')
     const resp = await fetch(`${API_BASE}/bot${this.getToken()}/sendPhoto`, { method: 'POST', body: form, signal: AbortSignal.timeout(60_000) })
     const json: any = await resp.json().catch(() => null)
     if (!json?.ok) throw new Error(json?.description || `HTTP ${resp.status}`)
+    return Number(json.result?.message_id)
   }
 
-  /** Markdown 转 Telegram HTML 发送，宽表格转图片 */
-  private async sendMarkdown(chatId: string, markdown: string, footer: string, replyTo?: number) {
+  /** Markdown 转 Telegram HTML 发送，宽表格转图片；返回发出的全部消息 ID */
+  private async sendMarkdown(chatId: string, markdown: string, footer: string, replyTo?: number): Promise<number[]> {
+    const ids: number[] = []
     const blocks = markdownToTelegramBlocks(markdown)
     let pending: string[] = []
     for (const block of blocks) {
@@ -712,16 +855,17 @@ export class Tab5ReportBot {
         pending.push(block.html)
         continue
       }
-      if (pending.length) await this.sendHtml(chatId, pending, replyTo)
+      if (pending.length) ids.push(...(await this.sendHtml(chatId, pending, replyTo)))
       pending = []
       try {
-        await this.sendPhoto(chatId, await renderTablePng(block.head, block.rows, block.rightAlign))
+        ids.push(await this.sendPhoto(chatId, await renderTablePng(block.head, block.rows, block.rightAlign)))
       } catch {
         pending.push(block.preHtml)
       }
     }
     if (footer) pending.push(`<i>${escapeHtml(footer)}</i>`)
-    if (pending.length) await this.sendHtml(chatId, pending, replyTo)
+    if (pending.length) ids.push(...(await this.sendHtml(chatId, pending, replyTo)))
+    return ids
   }
 
   // ---------- 启停 ----------
@@ -765,6 +909,11 @@ export class Tab5ReportBot {
     this.stop()
     for (const id of this.busy) this.analyst().stop(`rb:${id}`)
     for (const chatId of this.qaBusyChats) this.analyst().stop(`rbqa:${chatId}`)
+    if (this.digestTimer) {
+      clearInterval(this.digestTimer)
+      this.digestTimer = null
+    }
+    for (const d of this.digests) if (d.status === 'running') this.getAnalyst(d.siteId).stop(`rbdigest:${d.siteId}`)
     if (this.saveTimer) {
       clearTimeout(this.saveTimer)
       this.saveTimer = null
@@ -910,6 +1059,7 @@ export class Tab5ReportBot {
       fromName: `${from.first_name || ''} ${from.last_name || ''}`.trim() || (from.username ? `@${from.username}` : String(msg.sender_chat?.title || '')),
       fileName,
       typeKey: tableTypeKey(fileName),
+      project: projectOf(fileName),
       dir,
       path: filePath,
       size: buf.length,
@@ -922,6 +1072,7 @@ export class Tab5ReportBot {
     try {
       const sheets = readReportSheets(filePath, fileName)
       report.typeKey = tableTypeKey(fileName, sheets.map((s) => s.name))
+      report.dataDate = buildDailyComparison(sheets)?.latestDate
       report.sheets = sheets.map((s, i) => {
         const csvPath = path.join(dir, 'sheets', `${String(i + 1).padStart(2, '0')}_${safeFileName(s.name, 50)}.csv`)
         fs.writeFileSync(csvPath, toCsv(s.rows), 'utf-8')
@@ -1002,8 +1153,12 @@ export class Tab5ReportBot {
     const fileMsgs = msgs.filter((m) => fileFromMessage(m))
     const replied = first.reply_to_message
     const repliedIsBot = String(replied?.from?.username || '').toLowerCase() === this.botUsername.toLowerCase()
-    if (replied && fileFromMessage(replied)) fileMsgs.push(replied)
+    // 回复的是机器人收过的报表文件，或机器人发的分析消息：直接用本机存的那份报表
+    let linked = replied ? this.findReportByMessage(chat.id, Number(replied.message_id)) : null
+    if (replied && !linked && fileFromMessage(replied)) fileMsgs.push(replied)
     const quoted = replied && !fileFromMessage(replied) ? String(replied.text || replied.caption || '') : ''
+    // 没发文件、问的又像是「这个报表 / 上面 / 重新分析」：用本群最近一份报表
+    if (!linked && fileMsgs.length === 0 && REPORT_WORDS.test(question)) linked = this.latestReportFor(chat.id)
 
     if (!question && fileMsgs.length === 0) {
       await reply(QA_HELP.replace(/\{bot\}/g, this.botUsername))
@@ -1027,6 +1182,7 @@ export class Tab5ReportBot {
       messageId: replyTo,
       question: question || '请分析这些文件',
       files: [],
+      reportFile: linked?.fileName,
       status: 'running',
       at: Date.now(),
     }
@@ -1034,7 +1190,7 @@ export class Tab5ReportBot {
     this.qa.splice(MAX_QA)
     this.qaBusyChats.add(chat.id)
     this.emit()
-    const run = () => this.answerQuestion(q, fileMsgs, repliedIsBot ? quoted.slice(0, 3000) : quoted.slice(0, 2000))
+    const run = () => this.answerQuestion(q, fileMsgs, repliedIsBot ? quoted.slice(0, 3000) : quoted.slice(0, 2000), linked)
     if (this.qaActive < QA_MAX_CONCURRENT) void this.runQa(run)
     else {
       this.qaQueue.push(run)
@@ -1096,7 +1252,7 @@ export class Tab5ReportBot {
     return attachmentFromBuffer(f.name, f.mime, fs.readFileSync(f.path))
   }
 
-  private async answerQuestion(q: RbQa, fileMsgs: any[], quoted: string) {
+  private async answerQuestion(q: RbQa, fileMsgs: any[], quoted: string, linked: RbReport | null) {
     const typing = () => void this.api('sendChatAction', { chat_id: q.chatId, action: 'typing' }).catch(() => {})
     typing()
     const timer = setInterval(typing, 4_500)
@@ -1113,6 +1269,20 @@ export class Tab5ReportBot {
       this.emit()
       const ctx = this.buildQaContext()
       if (!ctx) throw new Error('Tab5 里 201 / 106 的数据都没有启用，查不了库')
+      const now = Date.now()
+      let reportPart = ''
+      if (linked && fs.existsSync(linked.path)) {
+        if (!linked.dataDate) linked.dataDate = this.reportDataDate(linked)
+        atts.unshift(this.toAiAttachment({ name: linked.fileName, path: linked.path, mime: '' }))
+        reportPart = [
+          `# 这次提问对应的报表：${linked.fileName}`,
+          `项目 ${linked.project || '未知'}，${utc7Text(linked.receivedAt)} 收到，表里最新的一天是 ${linked.dataDate || '未知'}；报表数据在附件里（程序已算好最新一天对比）。`,
+          linked.analysis ? `机器人之前对它的分析结论：\n${linked.analysis}` : '',
+          `这类报表的分析规则（用户定的）：\n${rulesForAi(this.getRules().text) || '（无）'}\n${rulesForAi(this.getRules(linked.typeKey).text) || ''}`,
+        ]
+          .filter(Boolean)
+          .join('\n')
+      }
 
       // 同群最近几轮问答当上下文，方便追问
       const history = this.qa
@@ -1124,8 +1294,11 @@ export class Tab5ReportBot {
           { role: 'assistant' as const, content: x.answer! },
         ])
       const content = [
+        `现在时间：${utc7Text(now)}（UTC+7）`,
         `${q.fromName} 在 Telegram 群「${q.chatTitle}」里问：${q.question}`,
         quoted ? `（TA 回复（引用）了这条消息：${quoted}）` : '',
+        reportPart,
+        this.recentReportsText(q.chatId),
       ]
         .filter(Boolean)
         .join('\n\n')
@@ -1138,7 +1311,8 @@ export class Tab5ReportBot {
         },
         ctx,
         () => {},
-        `rbqa:${q.chatId}`
+        `rbqa:${q.chatId}`,
+        { extraInstructions: this.qaInstructions(now, ctx) }
       )
       q.model = res.model
       q.usage = res.usage
@@ -1170,6 +1344,226 @@ export class Tab5ReportBot {
       this.scheduleSave()
       this.emit()
     }
+  }
+
+  /** 回复的消息对应的报表：群里发的报表文件本身，或机器人发出的分析消息 */
+  private findReportByMessage(chatId: string, messageId: number): RbReport | null {
+    if (!messageId) return null
+    return (
+      this.reports.find(
+        (r) => (r.chatId === chatId && r.messageId === messageId) || (r.sentChatId === chatId && r.sentMessageIds?.includes(messageId))
+      ) || null
+    )
+  }
+
+  /** 本群最近一份能读的报表（本群收到的，或分析结果发到本群的） */
+  private latestReportFor(chatId: string): RbReport | null {
+    return this.reports.find((r) => (r.chatId === chatId || r.sentChatId === chatId) && r.sheets.length > 0 && fs.existsSync(r.path)) || null
+  }
+
+  private reportDataDate(r: RbReport): string | undefined {
+    try {
+      return buildDailyComparison(readReportSheets(r.path, r.fileName))?.latestDate
+    } catch {
+      return undefined
+    }
+  }
+
+  /** 本群最近收到的报表清单，让 AI 知道「这个报表 / 今天的报表」指哪份 */
+  private recentReportsText(chatId: string): string {
+    const list = this.reports.filter((r) => r.chatId === chatId || r.sentChatId === chatId).slice(0, 5)
+    if (!list.length) return ''
+    // 旧记录没存最新日期：补算一次存下来
+    for (const r of list) {
+      if (!r.dataDate && r.sheets.length && fs.existsSync(r.path)) {
+        r.dataDate = this.reportDataDate(r)
+        this.scheduleSave()
+      }
+    }
+    return [
+      '# 本群最近收到的报表（新的在前）',
+      ...list.map(
+        (r) =>
+          `- ${r.fileName}｜项目 ${r.project || projectOf(r.fileName) || '未知'}｜${utc7Text(r.receivedAt)} 收到｜表里最新一天 ${r.dataDate || '未知'}｜${r.status === 'done' ? '已分析' : '未分析'}`
+      ),
+    ].join('\n')
+  }
+
+  /** 群提问专用说明：时间口径、报表和库的关系、项目对应哪个库 */
+  private qaInstructions(now: number, ctx: Tab5AiContext): string {
+    const today = utc7Date(now)
+    const siteIds = (ctx.sites || []).map((s) => s.id)
+    return `
+# 你现在在 Telegram 群里回答提问（群报表机器人）
+## 先弄清楚用户问的是什么，再决定查什么
+- 现在是 ${utc7Text(now)}（UTC+7）。数据库里今天（${today}）的数据只到现在，是不完整的一天。
+- 群里发的日运营报表每天发一份、从月初累计到前一天（或前两天）。「今天的报表 / 这个报表 / 上面的报表 / 刚发的」指的是今天在群里收到的那份报表文件（见「本群最近收到的报表」或附件），要分析的是它表里最新的一天，不是今天的日期，也不是数据库里今天的数据。
+- 只有用户明确说「今天实时 / 到现在 / 截至目前」时才查今天的库，并写明数据截至几点、不是全天。
+- 用户只说「今天 / 昨天 / 最近」又和报表无关时：「昨天」= ${utc7Date(now - 86400_000)}；问「今天」先说明今天还没结束、数据截至现在。
+- 问题和某份报表有关时：先基于报表数据回答；需要找原因、核对、补充明细时再查数据库，查的日期要和报表最新一天一致，回答里说明查的是哪天、哪个站点。
+- 报表文件名里的三位数字（201 / 106 / 202…）是项目编号。数据库只有 ${siteIds.join('、')} 这几个站点：报表属于这些项目时查对应站点的库；属于其他项目（如 202）时不要拿 ${siteIds.join(' / ')} 的库来回答，直接基于报表分析，并说明没有该项目的数据库。
+- 「重新分析 / 再分析一下」= 按报表分析规则（只看表里最新一天，对比前一天 / 前 7 天均值 / 上周同日，近 3 天对比之前）重新给出 ⚠️ 异常 / 📈 提升 / 💡 建议，格式同报表分析，每条一行、带关键数字。
+- 引用的是机器人发的「📊 201 日报 · MM-DD」这类每日日报时，追问针对的是那个站点那一天：查库就查那个站点、那一天（及之前做对比）。
+- 实在判断不了指哪份报表、哪一天时，按最合理的理解回答，第一句写「按 X 理解」，不要反问。
+`
+  }
+
+  // ---------- 每日 AI 日报 ----------
+
+  /** 每 30 秒看一次：到点（UTC+7）且今天还没跑过就跑；错过的话 6 小时内补跑 */
+  private async checkDigestSchedule() {
+    const cfg = this.getConfig()
+    if (!cfg.digestEnabled || !cfg.digestSites.length || this.digestRunning) return
+    if (!this.running || !cfg.targetChatId) return
+    const now = Date.now()
+    const today = utc7Date(now)
+    if (cfg.digestLastRun === today) return
+    const [h, m] = cfg.digestTime.split(':').map(Number)
+    const due = Date.parse(`${today}T00:00:00+07:00`) + (h * 60 + m) * 60_000
+    if (now < due) return
+    this.writeStored({ digestLastRun: today })
+    if (now - due > DIGEST_CATCHUP_MS) return
+    await this.runDigests(cfg.digestSites, utc7Date(now - 86400_000), 'schedule')
+  }
+
+  /** 页面上手动生成：默认昨天、默认配置的站点 */
+  public async runDigestNow(siteId?: Tab1SiteId, date?: string): Promise<RbState> {
+    if (this.digestRunning) throw new Error('日报正在生成，请稍候')
+    const cfg = this.getConfig()
+    const sites = siteId ? [siteId] : cfg.digestSites.length ? cfg.digestSites : (['201', '106'] as Tab1SiteId[])
+    const d = date && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : utc7DateOffset(-1)
+    void this.runDigests(sites, d, 'manual')
+    return this.getState()
+  }
+
+  private async runDigests(sites: Tab1SiteId[], date: string, trigger: RbDigest['trigger']) {
+    this.digestRunning = true
+    try {
+      // 一个站点一条，按顺序发，群里不会交错
+      for (const siteId of sites) await this.runDigest(siteId, date, trigger)
+    } finally {
+      this.digestRunning = false
+      this.emit()
+    }
+  }
+
+  private async runDigest(siteId: Tab1SiteId, date: string, trigger: RbDigest['trigger']) {
+    const d: RbDigest = { id: `${siteId}-${date}-${Date.now().toString(36)}`, siteId, date, trigger, status: 'running', stage: '同步数据', at: Date.now() }
+    this.digests.unshift(d)
+    if (this.digests.length > MAX_DIGESTS) this.digests.length = MAX_DIGESTS
+    this.emit()
+    const target = this.getConfig().targetChatId
+    try {
+      const ctx = this.getContext(siteId)
+      if (!ctx) throw new Error(`Tab5 没有启用 ${siteId} 的数据`)
+      // 先同步一次，保证昨天的日运营报表 / 会员投注是后台最新的；同步失败也继续用本地已有数据
+      let syncNote = ''
+      // 最多等 5 分钟，超时就用本地已有数据
+      let syncTimer: NodeJS.Timeout | undefined
+      try {
+        await Promise.race([
+          this.refreshSite(siteId, date),
+          new Promise((_, rej) => (syncTimer = setTimeout(() => rej(new Error('同步超过 5 分钟')), 5 * 60_000))),
+        ])
+      } catch (err: any) {
+        syncNote = `（写日报前同步失败：${err?.message || err}，用的是本地已有数据）`
+      } finally {
+        clearTimeout(syncTimer)
+      }
+      d.stage = '计算指标'
+      this.emit()
+      const data = buildSiteDigest(ctx.dbPath, siteId, ctx.currency, date)
+      if (!data) throw new Error(`本地库还没有 ${date} 的日运营报表${syncNote}`)
+      d.dataUpdateTime = data.updateTime
+      const analyst = this.getAnalyst(siteId).isReady() ? this.getAnalyst(siteId) : this.analyst()
+      if (!analyst.isReady()) throw new Error(`${siteId} 和 ${this.getConfig().aiSiteId} 的 AI 设置都还没填 API Key`)
+      d.stage = 'AI 分析'
+      this.emit()
+      const maxChars = this.getConfig().maxChars
+      const rules = rulesForAi(this.getRules(DIGEST_RULES_NAME).text)
+      const content = [
+        `请写 ${siteId} 站 ${date}（${weekdayOf(date)}）的运营日报。`,
+        syncNote,
+        `# 程序已算好的数据（${ctx.currency}；数字以这里为准）`,
+        data.text,
+      ]
+        .filter(Boolean)
+        .join('\n\n')
+      const res = await analyst.chat(
+        { messages: [{ role: 'user', content }], startDate: utc7DateShift(date, -14), endDate: date, channel: 'telegram' },
+        { ...ctx, sites: undefined },
+        () => {},
+        `rbdigest:${siteId}`,
+        { extraInstructions: digestInstructions(siteId, date, maxChars, rules, data.complete) }
+      )
+      d.model = res.model
+      d.usage = res.usage
+      d.sqlCount = res.steps.filter((s) => s.sql).length
+      if (!res.ok) throw new Error(res.error || 'AI 分析失败')
+      d.text = res.reply.trim()
+      if (!d.text) throw new Error('AI 没有给出内容')
+      d.status = 'done'
+      d.stage = undefined
+      d.finishedAt = Date.now()
+      this.emit()
+      if (target && this.running) {
+        try {
+          d.sentMessageIds = await this.sendMarkdown(target, d.text, `— ${siteId} · ${date} · 数据更新于 ${data.updateTime || '未知'} · ${res.model}`)
+          d.sentChatId = target
+          d.sentAt = Date.now()
+          d.sendError = undefined
+        } catch (err: any) {
+          d.sendError = err?.message || String(err)
+        }
+      }
+    } catch (err: any) {
+      d.status = 'error'
+      d.stage = undefined
+      d.error = err?.message || String(err)
+      d.finishedAt = Date.now()
+      // 定时任务失败也在群里说一声，免得以为没发
+      if (trigger === 'schedule' && target && this.running) {
+        await this.sendText(target, `❌ ${siteId} ${date} 日报生成失败：${d.error}`).catch(() => {})
+      }
+    } finally {
+      this.scheduleSave()
+      this.emit()
+    }
+  }
+
+  /** 把某条日报（重新）发到群里 */
+  public async sendDigest(id: string): Promise<RbState> {
+    const d = this.digests.find((x) => x.id === id)
+    const target = this.getConfig().targetChatId
+    if (!d?.text) throw new Error('这条日报还没有内容')
+    if (!target) throw new Error('还没填「发送到群 ID」')
+    if (!this.running) throw new Error('机器人没有启动')
+    try {
+      d.sentMessageIds = await this.sendMarkdown(target, d.text, `— ${d.siteId} · ${d.date} · 数据更新于 ${d.dataUpdateTime || '未知'} · ${d.model || ''}`)
+      d.sentChatId = target
+      d.sentAt = Date.now()
+      d.sendError = undefined
+    } catch (err: any) {
+      d.sendError = err?.message || String(err)
+    }
+    this.scheduleSave()
+    this.emit()
+    return this.getState()
+  }
+
+  public deleteDigest(id: string): RbState {
+    const d = this.digests.find((x) => x.id === id)
+    if (d?.status === 'running') this.getAnalyst(d.siteId).stop(`rbdigest:${d.siteId}`)
+    this.digests = this.digests.filter((x) => x.id !== id)
+    this.scheduleSave()
+    this.emit()
+    return this.getState()
+  }
+
+  /** 群里回复某条日报提问时，找回那条日报 */
+  private findDigestByMessage(chatId: string, messageId: number): RbDigest | null {
+    if (!messageId) return null
+    return this.digests.find((d) => d.sentChatId === chatId && d.sentMessageIds?.includes(messageId)) || null
   }
 
   /** 页面上停止某个群正在回答的问题 */
@@ -1268,6 +1662,7 @@ ${typeRules || '（无）'}`
       const sheets = readReportSheets(r.path, r.fileName)
       // 按日报表：程序先算好最新一天的对比；表里已有历史，不再拿上一份文件对比
       const daily = buildDailyComparison(sheets)
+      if (daily) r.dataDate = daily.latestDate
       const prev = daily ? null : this.findPrevious(r)
       let prevText = ''
       if (prev) {
@@ -1349,7 +1744,8 @@ ${typeRules || '（无）'}`
     try {
       if (!target) throw new Error('还没填发送的群 ID')
       if (!this.getToken()) throw new Error('还没填 Bot Token')
-      await this.sendMarkdown(target, r.analysis, `📎 ${r.fileName} · ${r.chatTitle}`)
+      r.sentMessageIds = await this.sendMarkdown(target, r.analysis, `📎 ${r.fileName} · ${r.chatTitle}`)
+      r.sentChatId = target
       r.sentAt = Date.now()
       r.sendError = undefined
     } catch (err: any) {

@@ -209,6 +209,8 @@ function isToolInput(name: string, input: unknown): input is Record<string, unkn
 /** chat 的可选项：活动预测等页面换掉系统提示词、加上 propose_changes 工具，没有本地库时不给查 SQL */
 export interface Tab5AiChatOptions {
   instructions?: string
+  /** 接在系统提示词（默认的或 instructions）后面的补充说明，如群报表机器人的提问场景 */
+  extraInstructions?: string
   propose?: boolean
   noSql?: boolean
 }
@@ -918,6 +920,7 @@ ${input.forecastContext}`
       this.runTool(ctx, sessionId, name, args, steps, files, onStep, TOOL_RESULT_MAX_CHARS, proposals)
     const instructions =
       (opts.instructions ?? (ctx ? buildSystemPrompt(ctx, input.startDate, input.endDate, cfg.extraNotes) : '')) +
+      (opts.extraInstructions ? `\n${opts.extraInstructions}\n` : '') +
       (input.channel === 'telegram' ? TELEGRAM_REPLY_HINT : '') +
       (isLocal ? LOCAL_MODEL_HINT : '')
     try {

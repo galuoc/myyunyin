@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
-import type { Tab5RbReport, Tab5RbState, Tab5RbStatus } from '../../../types/browser'
+import type { Tab1SiteId, Tab5RbDigest, Tab5RbReport, Tab5RbState, Tab5RbStatus } from '../../../types/browser'
 import { renderSimpleMarkdown } from '../utils/simpleMarkdown'
 
 /**
@@ -26,8 +26,11 @@ const form = reactive({
   aiSiteId: '201' as '201' | '106',
   maxChars: 600,
   qaEnabled: true,
+  digestEnabled: true,
+  digestTime: '00:32',
+  digestSites: ['201', '106'] as Tab1SiteId[],
 })
-const FORM_KEYS = ['targetChatId', 'sourceChatIds', 'autoAnalyze', 'autoSend', 'aiSiteId', 'maxChars', 'qaEnabled'] as const
+const FORM_KEYS = ['targetChatId', 'sourceChatIds', 'autoAnalyze', 'autoSend', 'aiSiteId', 'maxChars', 'qaEnabled', 'digestEnabled', 'digestTime', 'digestSites'] as const
 /** 表单和已保存的设置不一样 = 有改动未保存 */
 function isDirtyAgainst(s: Tab5RbState | null) {
   if (!s) return false
@@ -46,7 +49,7 @@ const STATUS_TEXT: Record<Tab5RbStatus, string> = {
 const reports = computed(() => state.value?.reports || [])
 const filteredReports = computed(() => {
   const k = keyword.value.trim().toLowerCase()
-  return k ? reports.value.filter((r) => `  `.toLowerCase().includes(k)) : reports.value
+  return k ? reports.value.filter((r) => `${r.fileName} ${r.chatTitle} ${r.typeKey}`.toLowerCase().includes(k)) : reports.value
 })
 const selected = computed<Tab5RbReport | null>(() => reports.value.find((r) => r.id === selectedId.value) || null)
 const summaryBusy = computed(() => !!state.value?.busyIds.includes(`summary:${summaryDate.value}`))
@@ -82,6 +85,9 @@ function applyState(next: Tab5RbState | null) {
       aiSiteId: c.aiSiteId,
       maxChars: c.maxChars,
       qaEnabled: c.qaEnabled,
+      digestEnabled: c.digestEnabled,
+      digestTime: c.digestTime,
+      digestSites: [...c.digestSites],
     })
   }
   if (!selectedId.value || !next.reports.some((r) => r.id === selectedId.value)) selectedId.value = next.reports[0]?.id || ''
@@ -116,7 +122,13 @@ async function clearToken() {
 
 async function saveSettings() {
   await run(async () => {
-    const next = await api().rbSaveConfig({ ...form, maxChars: Number(form.maxChars) || 600 })
+    let next
+    try {
+      next = await api().rbSaveConfig({ ...form, digestSites: [...form.digestSites], maxChars: Number(form.maxChars) || 600 })
+    } catch (err: any) {
+      alert(String(err?.message || err).replace(/^Error invoking remote method '[^']+': (Error: )?/, ''))
+      return
+    }
     // 保存成功：用后台返回的设置覆盖表单
     state.value = null
     applyState(next)
@@ -178,6 +190,45 @@ watch(
   { immediate: true }
 )
 
+/** 每日 AI 日报 */
+const digestList = computed(() => state.value?.digests || [])
+const digestRunning = computed(() => digestList.value.some((d) => d.status === 'running'))
+const openDigestId = ref('')
+const digestDate = ref(new Date(Date.now() + 7 * 3600_000 - 86400_000).toISOString().slice(0, 10))
+const digestRules = reactive({ text: '', saved: '', path: '', msg: '' })
+const DIGEST_RULES = '_每日日报'
+
+function toggleDigestSite(id: Tab1SiteId) {
+  form.digestSites = form.digestSites.includes(id) ? form.digestSites.filter((x) => x !== id) : ([...form.digestSites, id].sort() as Tab1SiteId[])
+}
+
+async function runDigest(siteId?: Tab1SiteId) {
+  try {
+    applyState(await api().rbRunDigest({ siteId, date: digestDate.value }))
+  } catch (err: any) {
+    alert(err?.message || String(err))
+  }
+}
+
+async function sendDigest(d: Tab5RbDigest) {
+  await run(async () => applyState(await api().rbSendDigest(d.id)))
+}
+
+async function deleteDigest(d: Tab5RbDigest) {
+  if (!confirm(`删除 ${d.siteId} ${d.date} 的日报？`)) return
+  applyState(await api().rbDeleteDigest(d.id))
+}
+
+async function loadDigestRules() {
+  const r = await api().rbGetRules(DIGEST_RULES)
+  if (r) Object.assign(digestRules, { text: r.text, saved: r.text, path: r.path, msg: '' })
+}
+
+async function saveDigestRules() {
+  const r = await api().rbSaveRules(DIGEST_RULES, digestRules.text)
+  if (r) Object.assign(digestRules, { text: r.text, saved: r.text, path: r.path, msg: '✅ 已保存，下次日报生效' })
+}
+
 /** 群提问记录：展开看回答 */
 const openQaId = ref('')
 const qaList = computed(() => state.value?.qa || [])
@@ -226,6 +277,7 @@ onMounted(async () => {
   off = window.browserAPI?.tab5?.onRbState?.((s) => applyState(s)) || null
   applyState((await window.browserAPI?.tab5?.rbGetState?.()) ?? null)
   await loadGeneralRules()
+  await loadDigestRules()
 })
 onUnmounted(() => off?.())
 </script>
@@ -326,6 +378,16 @@ onUnmounted(() => off?.())
             <span class="hint">只有「发送到群」和「只监听这些群」里填了的群能用，其他群和私聊都不回复</span>
           </div>
 
+          <label>每日 AI 日报</label>
+          <div class="set-row">
+            <label class="chk"><input v-model="form.digestEnabled" type="checkbox" /> 每天</label>
+            <input v-model="form.digestTime" class="field-input mono w-80" placeholder="00:32" />
+            <span class="hint">（UTC+7）分析前一天的</span>
+            <label class="chk"><input type="checkbox" :checked="form.digestSites.includes('201')" @change="toggleDigestSite('201')" /> 201</label>
+            <label class="chk"><input type="checkbox" :checked="form.digestSites.includes('106')" @change="toggleDigestSite('106')" /> 106</label>
+            <span class="hint">每个站点单独一条发到「发送到群」</span>
+          </div>
+
           <label>本机数据</label>
           <div class="set-row">
             <span class="hint mono">{{ state?.dataDir }}</span>
@@ -336,6 +398,62 @@ onUnmounted(() => off?.())
         <div class="set-actions">
           <button class="btn-mini btn-primary" :disabled="busy || !formDirty" @click="saveSettings">保存设置</button>
           <span v-if="formDirty" class="hint">有改动未保存</span>
+        </div>
+      </section>
+
+      <!-- 每日 AI 日报 -->
+      <section class="rb-section">
+        <div class="sec-title">
+          ⏰ 每日 AI 日报
+          <span class="hint">
+            {{ state?.config.digestEnabled ? `每天 ${state.config.digestTime}（UTC+7）分析 ${state.config.digestSites.join(' / ') || '-'} 前一天的数据` : '已关闭' }}
+            <template v-if="state?.config.digestLastRun"> · 最近定时：{{ state.config.digestLastRun }}</template>
+          </span>
+        </div>
+        <div class="set-row">
+          <span class="hint">手动生成</span>
+          <input v-model="digestDate" type="date" class="field-input" />
+          <button class="btn-mini btn-primary" :disabled="digestRunning || !state?.running" @click="runDigest()">生成并发到群（{{ (state?.config.digestSites.length ? state.config.digestSites : ['201', '106']).join(' + ') }}）</button>
+          <button class="btn-mini" :disabled="digestRunning || !state?.running" @click="runDigest('201')">只 201</button>
+          <button class="btn-mini" :disabled="digestRunning || !state?.running" @click="runDigest('106')">只 106</button>
+          <span v-if="!state?.config.targetChatId" class="hint text-red">还没填「发送到群 ID」，生成了也发不出去</span>
+        </div>
+        <div class="empty-small">
+          流程：先让 Tab5 重新同步该站点的日运营报表和会员当日投注 → 程序按固定口径算好指标（总盘对比前一天 / 前 7 天均值 / 上周同日、充值渠道、提现、会员输赢、彩金按活动、首充按渠道）→ AI 挑重点写结论（不超过「每条结论」字数）→ 发到群。群里回复日报再 @机器人 可以追问。
+        </div>
+        <div v-for="d in digestList" :key="d.id" class="qa-item">
+          <div class="qa-head" @click="openDigestId = openDigestId === d.id ? '' : d.id">
+            <span class="st" :class="d.status === 'running' ? 'st-analyzing' : d.status === 'done' ? 'st-done' : 'st-error'">
+              {{ d.status === 'running' ? d.stage || '生成中' : d.status === 'done' ? '已生成' : '失败' }}
+            </span>
+            <b>{{ d.siteId }}</b>
+            <span>{{ d.date }}</span>
+            <span class="hint">{{ d.trigger === 'schedule' ? '定时' : '手动' }}</span>
+            <span v-if="d.sentAt" class="hint">✅ 已发 {{ fmtTime(d.sentAt) }}</span>
+            <span v-else-if="d.sendError" class="hint text-red">发送失败：{{ d.sendError }}</span>
+            <span v-if="d.error" class="qa-q text-red">{{ d.error }}</span>
+            <span class="flex-1"></span>
+            <span class="hint">{{ fmtTime(d.at) }}</span>
+            <button v-if="d.text" class="btn-mini" :disabled="busy || !state?.running" @click.stop="sendDigest(d)">{{ d.sentAt ? '再发一次' : '发到群' }}</button>
+            <button class="btn-mini" @click.stop="deleteDigest(d)">删除</button>
+          </div>
+          <div v-if="openDigestId === d.id" class="qa-body">
+            <div v-if="d.text" class="md" v-html="renderSimpleMarkdown(d.text)"></div>
+            <div class="hint">
+              后台数据更新于 {{ d.dataUpdateTime || '-' }}
+              <template v-if="d.sqlCount"> · AI 补查 {{ d.sqlCount }} 次</template>
+              <template v-if="d.model"> · {{ d.model }}</template>
+              <template v-if="d.usage"> · 输入 {{ d.usage.inputTokens.toLocaleString() }} / 输出 {{ d.usage.outputTokens.toLocaleString() }} tokens</template>
+            </div>
+          </div>
+        </div>
+        <div class="sec-sub">日报规则（AI 写日报时按这里挑重点）</div>
+        <textarea v-model="digestRules.text" class="field-input w-full rules-box" rows="7"></textarea>
+        <div class="set-row rules-foot">
+          <button class="btn-mini btn-primary" :disabled="digestRules.text === digestRules.saved" @click="saveDigestRules">保存日报规则</button>
+          <span v-if="digestRules.text !== digestRules.saved" class="hint">有改动未保存</span>
+          <span class="hint">{{ digestRules.msg }}</span>
+          <span class="hint mono">{{ digestRules.path }}</span>
         </div>
       </section>
 
@@ -372,12 +490,14 @@ onUnmounted(() => off?.())
             <b>{{ q.fromName }}</b>
             <span class="qa-q">{{ q.question }}</span>
             <span v-if="q.files.length" class="hint">📎 {{ q.files.length }} 个文件</span>
+            <span v-if="q.reportFile" class="hint" :title="q.reportFile">📑 用了报表</span>
             <span class="flex-1"></span>
             <span class="hint">{{ q.chatTitle }} · {{ fmtTime(q.at) }}</span>
             <button v-if="q.status === 'running'" class="btn-mini btn-danger" @click.stop="api().rbStopQa(q.chatId)">停止</button>
             <button v-else class="btn-mini" @click.stop="deleteQa(q.id)">删除</button>
           </div>
           <div v-if="openQaId === q.id" class="qa-body">
+            <div v-if="q.reportFile" class="hint">用到的报表：{{ q.reportFile }}</div>
             <div v-if="q.files.length" class="hint">文件：{{ q.files.map((f) => `${f.name}（${fmtSize(f.size)}）`).join('、') }}</div>
             <div v-if="q.error" class="text-red err-text">❌ {{ q.error }}</div>
             <div v-if="q.answer" class="md" v-html="renderSimpleMarkdown(q.answer)"></div>
@@ -915,6 +1035,12 @@ onUnmounted(() => off?.())
 .qa-body {
   padding: 6px 12px 10px;
   border-top: 1px dashed #e2e8f0;
+}
+.sec-sub {
+  margin: 10px 0 4px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #334155;
 }
 .qa-badge {
   background: #ecfdf5;

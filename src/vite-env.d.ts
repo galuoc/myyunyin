@@ -499,6 +499,10 @@ export interface BrowserAPI {
     rbGetState: () => Promise<Tab5RbState | null>
     /** token 传空字符串保持原值，传 null 清除 */
     rbSaveConfig: (patch: Partial<Omit<Tab5RbConfig, 'hasToken' | 'tokenMasked'>> & { token?: string | null }) => Promise<Tab5RbState | null>
+    /** 每日 AI 日报：立即生成（默认昨天、配置的站点）/ 重新发到群 / 删除 */
+    rbRunDigest: (input?: { siteId?: Tab1SiteId; date?: string }) => Promise<Tab5RbState | null>
+    rbSendDigest: (id: string) => Promise<Tab5RbState | null>
+    rbDeleteDigest: (id: string) => Promise<Tab5RbState | null>
     /** 停止某个群正在回答的提问 */
     rbStopQa: (chatId: string) => Promise<void>
     rbDeleteQa: (id: string) => Promise<Tab5RbState | null>

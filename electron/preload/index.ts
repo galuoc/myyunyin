@@ -272,6 +272,9 @@ contextBridge.exposeInMainWorld('browserAPI', {
     // 群报表 AI 分析机器人
     rbGetState: () => ipcRenderer.invoke('tab5:rb-get-state'),
     rbSaveConfig: (patch: any) => ipcRenderer.invoke('tab5:rb-save-config', patch),
+    rbRunDigest: (input?: { siteId?: string; date?: string }) => ipcRenderer.invoke('tab5:rb-run-digest', input),
+    rbSendDigest: (id: string) => ipcRenderer.invoke('tab5:rb-send-digest', id),
+    rbDeleteDigest: (id: string) => ipcRenderer.invoke('tab5:rb-delete-digest', id),
     rbStopQa: (chatId: string) => ipcRenderer.invoke('tab5:rb-stop-qa', chatId),
     rbDeleteQa: (id: string) => ipcRenderer.invoke('tab5:rb-delete-qa', id),
     rbGetRules: (typeKey?: string) => ipcRenderer.invoke('tab5:rb-get-rules', typeKey),

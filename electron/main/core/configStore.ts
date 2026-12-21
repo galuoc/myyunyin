@@ -150,6 +150,11 @@ export interface Tab5StoredReportBotConfig {
   maxChars?: number
   /** 允许在配置的群里 @机器人 提问（默认开） */
   qaEnabled?: boolean
+  /** 每日 AI 日报（默认开）、时间 HH:MM（UTC+7，默认 00:32）、站点、最近一次定时跑的日期 */
+  digestEnabled?: boolean
+  digestTime?: string
+  digestSites?: string[]
+  digestLastRun?: string
   chats?: Record<string, import('../tabs/tab5/reportBot').RbChat>
 }
 
