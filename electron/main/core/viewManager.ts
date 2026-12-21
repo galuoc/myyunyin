@@ -212,7 +212,7 @@ export class ViewManager {
     this.tab3Controller = new Tab3Controller(
       notifyRenderer,
       () => this.tab2Controller.resolveActiveToken(),
-      () => this.tabViews.tab1,
+      () => this.tab1SiteViews[this.activeSiteId] ?? null,
       () => getTab1SiteProfile(this.activeSiteId)
     )
     this.tab4Controller = new Tab4Controller(() => this.tabViews.tab4, notifyRenderer)
@@ -224,10 +224,11 @@ export class ViewManager {
           notifyRenderer('tab5:state-updated', this.tab5Controller.getPayload())
         }
       }
+      // 201 / 106 同域名不同账号、各自独立分区：每个站点的 Tab5 只取本站的 Tab1 页面，绝不回退到另一个站点的页面
       this.tab5Controllers = {
         '201': new Tab5Controller(
           notifyRenderer,
-          () => this.tab1SiteViews['201'] ?? this.tabViews.tab1,
+          () => this.tab1SiteViews['201'] ?? null,
           () => this.tab2Controller.resolveActiveToken(),
           {
             siteProfile: TAB1_SITE_PROFILES['201'],
@@ -237,7 +238,7 @@ export class ViewManager {
         ),
         '106': new Tab5Controller(
           notifyRenderer,
-          () => this.tab1SiteViews['106'] ?? this.tabViews.tab1,
+          () => this.tab1SiteViews['106'] ?? null,
           () => this.tab2Controller.resolveActiveToken(),
           {
             siteProfile: TAB1_SITE_PROFILES['106'],
@@ -325,16 +326,16 @@ export class ViewManager {
   }
 
   private initTabViews(): void {
-    const ses = session.fromPartition(PARTITION_NAME)
-
     const createRemoteTabView = (
       tabId: RemoteTabId,
       initialUrl: string,
-      onLoaded?: () => void
+      onLoaded?: () => void,
+      partitionName: string = PARTITION_NAME
     ): WebContentsView => {
+      const ses = session.fromPartition(partitionName)
       const view = new WebContentsView({
         webPreferences: {
-          partition: PARTITION_NAME,
+          partition: partitionName,
           contextIsolation: true,
           nodeIntegration: false,
           sandbox: true,
@@ -427,9 +428,15 @@ export class ViewManager {
 
     if (!HIDDEN_TABS_SET.has('tab1')) {
       this.createTab1SiteView = (siteId) => {
-        const view = createRemoteTabView('tab1', getTab1SiteProfile(siteId).url, () => {
-          this.tab1Controller.onDidFinishLoad()
-        })
+        const profile = getTab1SiteProfile(siteId)
+        const view = createRemoteTabView(
+          'tab1',
+          profile.url,
+          () => {
+            this.tab1Controller.onDidFinishLoad()
+          },
+          profile.partition
+        )
         this.tab1SiteViews[siteId] = view
         return view
       }
@@ -1797,11 +1804,11 @@ export class ViewManager {
     const tab6SuperDoubleController = () => {
       const siteId = this.tab6Controller.getConfig().siteId
       if (this.tab5Controllers) return this.tab5Controllers[siteId] ?? null
-      // 没有 Tab5（打包给别人的版本）：后台请求一样走窗口 1 的登录态
+      // 没有 Tab5（打包给别人的版本）：后台请求一样走对应站点独立分区的登录态
       if (!this.tab6BackendControllers[siteId]) {
         this.tab6BackendControllers[siteId] = new Tab5Controller(
           this.notifyRendererFn,
-          () => this.tab1SiteViews[siteId] ?? this.tabViews.tab1,
+          () => this.tab1SiteViews[siteId] ?? null,
           () => this.tab2Controller.resolveActiveToken(),
           { siteProfile: TAB1_SITE_PROFILES[siteId], backendOnly: true }
         )

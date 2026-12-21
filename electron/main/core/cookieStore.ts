@@ -4,21 +4,48 @@ import fs from 'node:fs'
 
 export const PARTITION_NAME = 'persist:browser'
 
-let cookieSaveTimer: NodeJS.Timeout | null = null
-let isRestoringCookies = false
+const cookieSaveTimers = new Map<string, NodeJS.Timeout>()
+const restoringPartitions = new Set<string>()
+const initializedPartitions = new Set<string>()
+const sessionToPartition = new WeakMap<Session, string>()
 
-function getCookiesCachePath(): string {
-  return path.join(app.getPath('userData'), 'cookies-cache.json')
+function getCookiesCachePath(partition: string = PARTITION_NAME): string {
+  if (!partition || partition === PARTITION_NAME) {
+    return path.join(app.getPath('userData'), 'cookies-cache.json')
+  }
+  const suffix = partition
+    .replace(/^persist:browser-?/, '')
+    .replace(/^persist:/, '')
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+  return path.join(app.getPath('userData'), `cookies-cache-${suffix}.json`)
+}
+
+function resolvePartitionAndSession(sesOrPartition?: Session | string): {
+  partition: string
+  ses: Session
+} {
+  if (typeof sesOrPartition === 'string' && sesOrPartition) {
+    const ses = session.fromPartition(sesOrPartition)
+    sessionToPartition.set(ses, sesOrPartition)
+    return { partition: sesOrPartition, ses }
+  }
+  if (sesOrPartition && typeof sesOrPartition === 'object') {
+    const partition = sessionToPartition.get(sesOrPartition) || PARTITION_NAME
+    return { partition, ses: sesOrPartition }
+  }
+  const ses = session.fromPartition(PARTITION_NAME)
+  sessionToPartition.set(ses, PARTITION_NAME)
+  return { partition: PARTITION_NAME, ses }
 }
 
 function getCookieUniqueKey(c: Partial<Cookie>): string {
   return `${c.domain || ''}|${c.hostOnly ? '1' : '0'}|${c.path || '/'}|${c.name || ''}`
 }
 
-function readCachedCookiesMap(): Map<string, Cookie> {
+function readCachedCookiesMap(partition: string = PARTITION_NAME): Map<string, Cookie> {
   const map = new Map<string, Cookie>()
   try {
-    const filePath = getCookiesCachePath()
+    const filePath = getCookiesCachePath(partition)
     if (fs.existsSync(filePath)) {
       const list = JSON.parse(fs.readFileSync(filePath, 'utf-8'))
       if (Array.isArray(list)) {
@@ -30,18 +57,18 @@ function readCachedCookiesMap(): Map<string, Cookie> {
       }
     }
   } catch (err) {
-    console.error('[CookieStore] Failed to read cookies cache:', err)
+    console.error(`[CookieStore:${partition}] Failed to read cookies cache:`, err)
   }
   return map
 }
 
-function writeCachedCookiesMap(map: Map<string, Cookie>): void {
+function writeCachedCookiesMap(map: Map<string, Cookie>, partition: string = PARTITION_NAME): void {
   try {
-    const filePath = getCookiesCachePath()
+    const filePath = getCookiesCachePath(partition)
     fs.mkdirSync(path.dirname(filePath), { recursive: true })
     fs.writeFileSync(filePath, JSON.stringify(Array.from(map.values()), null, 2), 'utf-8')
   } catch (err) {
-    console.error('[CookieStore] Failed to write cookies cache:', err)
+    console.error(`[CookieStore:${partition}] Failed to write cookies cache:`, err)
   }
 }
 
@@ -82,10 +109,14 @@ function buildCookieSetDetails(cookie: Cookie): CookiesSetDetails {
   return details
 }
 
-export async function restoreCookiesToSession(ses: Session): Promise<void> {
-  isRestoringCookies = true
+export async function restoreCookiesToSession(
+  ses: Session,
+  partition: string = PARTITION_NAME
+): Promise<void> {
+  sessionToPartition.set(ses, partition)
+  restoringPartitions.add(partition)
   try {
-    const cachedMap = readCachedCookiesMap()
+    const cachedMap = readCachedCookiesMap(partition)
     if (cachedMap.size === 0) return
 
     const nowSec = Math.floor(Date.now() / 1000)
@@ -101,17 +132,17 @@ export async function restoreCookiesToSession(ses: Session): Promise<void> {
     }
     await ses.cookies.flushStore()
   } catch (err) {
-    console.error('[CookieStore] Failed to restore cookies:', err)
+    console.error(`[CookieStore:${partition}] Failed to restore cookies:`, err)
   } finally {
-    isRestoringCookies = false
+    restoringPartitions.delete(partition)
   }
 }
 
-export async function snapshotSessionCookies(ses?: Session): Promise<void> {
+export async function snapshotSessionCookies(sesOrPartition?: Session | string): Promise<void> {
+  const { partition, ses } = resolvePartitionAndSession(sesOrPartition)
   try {
-    const targetSession = ses || session.fromPartition(PARTITION_NAME)
-    const liveCookies = await targetSession.cookies.get({})
-    const cachedMap = readCachedCookiesMap()
+    const liveCookies = await ses.cookies.get({})
+    const cachedMap = readCachedCookiesMap(partition)
     const nowSec = Math.floor(Date.now() / 1000)
     const thirtyDaysLater = nowSec + 30 * 24 * 3600
 
@@ -125,32 +156,46 @@ export async function snapshotSessionCookies(ses?: Session): Promise<void> {
       cachedMap.set(getCookieUniqueKey(c), savedItem)
     }
 
-    writeCachedCookiesMap(cachedMap)
-    await targetSession.cookies.flushStore()
+    writeCachedCookiesMap(cachedMap, partition)
+    await ses.cookies.flushStore()
   } catch (err) {
-    console.error('[CookieStore] Failed to snapshot cookies:', err)
+    console.error(`[CookieStore:${partition}] Failed to snapshot cookies:`, err)
   }
 }
 
-export function scheduleCookieSnapshot(ses?: Session): void {
-  if (isRestoringCookies) return
-  if (cookieSaveTimer) clearTimeout(cookieSaveTimer)
-  cookieSaveTimer = setTimeout(() => {
-    snapshotSessionCookies(ses)
-  }, 300)
+export function scheduleCookieSnapshot(sesOrPartition?: Session | string): void {
+  const { partition, ses } = resolvePartitionAndSession(sesOrPartition)
+  if (restoringPartitions.has(partition)) return
+  const prevTimer = cookieSaveTimers.get(partition)
+  if (prevTimer) clearTimeout(prevTimer)
+  cookieSaveTimers.set(
+    partition,
+    setTimeout(() => {
+      cookieSaveTimers.delete(partition)
+      void snapshotSessionCookies(ses)
+    }, 300)
+  )
 }
 
-export async function setupPersistentAuthSession(): Promise<Session> {
-  const ses = session.fromPartition(PARTITION_NAME)
-  await restoreCookiesToSession(ses)
+export async function setupPersistentAuthSession(
+  partition: string = PARTITION_NAME
+): Promise<Session> {
+  const ses = session.fromPartition(partition)
+  sessionToPartition.set(ses, partition)
+  if (initializedPartitions.has(partition)) {
+    return ses
+  }
+  initializedPartitions.add(partition)
+
+  await restoreCookiesToSession(ses, partition)
 
   ses.cookies.on('changed', (_, cookie, cause, removed) => {
-    if (isRestoringCookies) return
+    if (restoringPartitions.has(partition)) return
     if (removed) {
       if (cause === 'explicit') {
-        const cachedMap = readCachedCookiesMap()
+        const cachedMap = readCachedCookiesMap(partition)
         cachedMap.delete(getCookieUniqueKey(cookie))
-        writeCachedCookiesMap(cachedMap)
+        writeCachedCookiesMap(cachedMap, partition)
       }
       return
     }
@@ -160,3 +205,22 @@ export async function setupPersistentAuthSession(): Promise<Session> {
   return ses
 }
 
+export async function setupAllPersistentAuthSessions(partitions: string[]): Promise<void> {
+  const unique = [...new Set([PARTITION_NAME, ...partitions.filter(Boolean)])]
+  for (const p of unique) {
+    await setupPersistentAuthSession(p)
+  }
+}
+
+export async function snapshotAllPersistentSessions(): Promise<void> {
+  const partitions =
+    initializedPartitions.size > 0 ? Array.from(initializedPartitions) : [PARTITION_NAME]
+  for (const p of partitions) {
+    try {
+      const ses = session.fromPartition(p)
+      sessionToPartition.set(ses, p)
+      await snapshotSessionCookies(ses)
+      ses.flushStorageData()
+    } catch {}
+  }
+}

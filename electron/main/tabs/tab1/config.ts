@@ -10,6 +10,8 @@ export interface Tab1SiteProfile {
   apiBase: string
   /** 每个接口都要带的请求头（新系统要 x-site-id；201、106 同一个域名，只靠它区分站点） */
   apiHeaders: Record<string, string>
+  /** 独立浏览器分区：201、106 同域名不同账号，各自隔离 Cookie / localStorage / 登录态 */
+  partition: string
   agentId: number
   agentIdText: string
   dbFileName: string
@@ -25,6 +27,7 @@ export const TAB1_SITE_PROFILES: Record<Tab1SiteId, Tab1SiteProfile> = {
     allowedOrigin: 'https://bswxqf6c.5apu2kwc.com',
     apiBase: 'https://bswxqf6c.5apu2kwc.com/sys-admin/site',
     apiHeaders: { 'x-site-id': '201' },
+    partition: 'persist:browser-site-201',
     agentId: 106001,
     agentIdText: '106001',
     dbFileName: 'tab5-analytics.db',
@@ -38,6 +41,7 @@ export const TAB1_SITE_PROFILES: Record<Tab1SiteId, Tab1SiteProfile> = {
     allowedOrigin: 'https://bswxqf6c.5apu2kwc.com',
     apiBase: 'https://bswxqf6c.5apu2kwc.com/sys-admin/site',
     apiHeaders: { 'x-site-id': '202' },
+    partition: 'persist:browser-site-106',
     agentId: 106124,
     agentIdText: '106124',
     dbFileName: 'tab5-analytics-106.db',

@@ -7,6 +7,7 @@ export interface Tab1SiteProfile {
   shortLabel: string
   url: string
   allowedOrigin: string
+  partition?: string
   agentId: number
   agentIdText: string
   dbFileName: string

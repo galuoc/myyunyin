@@ -1,12 +1,13 @@
-import { app, BrowserWindow, Menu, session } from 'electron'
+import { app, BrowserWindow, Menu } from 'electron'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
 import os from 'node:os'
 import {
   PARTITION_NAME,
-  setupPersistentAuthSession,
-  snapshotSessionCookies,
+  setupAllPersistentAuthSessions,
+  snapshotAllPersistentSessions,
 } from './core/cookieStore'
+import { ALLOWED_SITE_IDS, TAB1_SITE_PROFILES } from './tabs/tab1/config'
 import { ViewManager } from './core/viewManager'
 import { setupAppUpdater } from './core/appUpdater'
 
@@ -44,7 +45,10 @@ async function createWindow() {
   // 移除 Electron 默认顶部菜单栏 (View 放大/缩小/全屏、Window、Help 等默认菜单)
   Menu.setApplicationMenu(null)
 
-  await setupPersistentAuthSession()
+  await setupAllPersistentAuthSessions([
+    PARTITION_NAME,
+    ...ALLOWED_SITE_IDS.map((id) => TAB1_SITE_PROFILES[id].partition),
+  ])
 
   const appIconPath = path.join(process.env.VITE_PUBLIC, 'icon.png')
   if (process.platform === 'darwin' && app.dock) {
@@ -90,22 +94,14 @@ async function createWindow() {
 app.whenReady().then(createWindow)
 
 app.on('before-quit', async () => {
-  try {
-    const ses = session.fromPartition(PARTITION_NAME)
-    await snapshotSessionCookies(ses)
-    ses.flushStorageData()
-  } catch {}
+  await snapshotAllPersistentSessions()
 })
 
 app.on('window-all-closed', async () => {
   viewManager?.destroy()
   viewManager = null
   win = null
-  try {
-    const ses = session.fromPartition(PARTITION_NAME)
-    await snapshotSessionCookies(ses)
-    ses.flushStorageData()
-  } catch {}
+  await snapshotAllPersistentSessions()
   if (process.platform !== 'darwin') app.quit()
 })
 

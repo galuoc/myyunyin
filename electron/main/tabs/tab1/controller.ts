@@ -537,7 +537,7 @@ export class Tab1Controller {
           true
         )
         this.state.lastAutoRefreshTime = `${formatNowTimeText()} (${pingStatus || '成功'})`
-        scheduleCookieSnapshot()
+        scheduleCookieSnapshot(getTab1SiteProfile(this.siteIdGetter()).partition)
       } catch {
         this.state.lastAutoRefreshTime = `${formatNowTimeText()} (失败)`
       }

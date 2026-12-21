@@ -2,7 +2,6 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { app, dialog, session, type WebContentsView } from 'electron'
 import { readConfig, writeConfig, type Tab5SitePersistedConfig } from '../../core/configStore'
-import { PARTITION_NAME } from '../../core/cookieStore'
 import { getTab1SiteProfile, isSiteAllowed, type Tab1SiteId, type Tab1SiteProfile } from '../tab1/config'
 import { executeTab2EncryptedRequest } from '../tab2/transportCrypto'
 import {
@@ -2455,7 +2454,7 @@ export class Tab5Controller {
       throw new Error(`请先把窗口 1 切到 ${this.siteProfile.id} 后台页面并登录（没有发出请求）`)
     }
 
-    const ses = session.fromPartition(PARTITION_NAME)
+    const ses = session.fromPartition(this.siteProfile.partition)
     const cookies = await ses.cookies.get({ url: allowedOrigin })
     const cookieHeader = cookies.map((c) => `${c.name}=${c.value}`).join('; ')
     if (!cookieHeader) {

@@ -5,7 +5,6 @@ import {
   writeConfig,
   type Tab3SitePersistedCache,
 } from '../../core/configStore'
-import { PARTITION_NAME } from '../../core/cookieStore'
 import { getTab1SiteProfile, type Tab1SiteId, type Tab1SiteProfile } from '../tab1/config'
 import { executeTab2EncryptedRequest, TAB2_SAMPLE_TOKEN } from '../tab2/transportCrypto'
 
@@ -825,10 +824,10 @@ export class Tab3Controller {
       } catch { }
     }
 
-    // 备用：从 Electron 持久化分区读取 Cookie 或使用默认 Cookie
+    // 备用：从该站点独立的 Electron 持久化分区读取 Cookie 或使用默认 Cookie
     let cookieHeader = TAB1_FALLBACK_COOKIE
     try {
-      const ses = session.fromPartition(PARTITION_NAME)
+      const ses = session.fromPartition(profile.partition)
       const cookies = await ses.cookies.get({ url: allowedOrigin })
       if (cookies && cookies.length > 0) {
         const hasSession = cookies.some(
