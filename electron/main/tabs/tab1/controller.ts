@@ -4,7 +4,7 @@ import { scheduleCookieSnapshot } from '../../core/cookieStore'
 
 /** 周四任务：apply 全部修改；restore 全部恢复（手动）；restoreOrder 周四 23:59 恢复活动 / 轮播图；restoreRate 周五 00:00 恢复通道赠送比例 */
 export type Tab1ThursdayMode = 'apply' | 'restore' | 'restoreOrder' | 'restoreRate'
-import { TAB1_ALL_ALLOWED_ORIGINS, type Tab1SiteId } from './config'
+import { TAB1_ALL_ALLOWED_ORIGINS, getTab1SiteProfile, type Tab1SiteId } from './config'
 import { TAB1_INJECTED_SCRIPT } from './injectedScript'
 import {
   buildVipDiffRows,
@@ -418,7 +418,13 @@ export class Tab1Controller {
       return false
     }
     try {
-      await wc.executeJavaScript(TAB1_INJECTED_SCRIPT, true)
+      // 先写好当前站点的接口前缀和请求头（201、106 同一个域名，脚本自己分不出来）
+      const profile = getTab1SiteProfile(this.siteIdGetter())
+      const siteApi = {
+        prefix: new URL(profile.apiBase).pathname.replace(/\/+$/, ''),
+        headers: profile.apiHeaders,
+      }
+      await wc.executeJavaScript(`window.__TAB1_SITE_API__ = ${JSON.stringify(siteApi)};\n${TAB1_INJECTED_SCRIPT}`, true)
       this.lastInjectError = ''
       return true
     } catch (err: any) {

@@ -23,7 +23,7 @@ const navState = ref<NavState>({
     tab6: '远程数据',
     tab7: '限红配置',
   },
-  url: 'https://201-prod-sys-5ffg2bphnb3i0wm8.xm7hejrqef.com/sys/toIndex#',
+  url: 'https://bswxqf6c.5apu2kwc.com/',
   canGoBack: false,
   canGoForward: false,
   isLoading: false,

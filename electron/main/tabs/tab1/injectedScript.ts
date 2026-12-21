@@ -6,10 +6,7 @@ export const TAB1_INJECTED_SCRIPT = `
 (function () {
   'use strict';
 
-  const ALLOWED_ORIGINS = [
-    'https://201-prod-sys-5ffg2bphnb3i0wm8.xm7hejrqef.com',
-    'https://bswxqf6c.5apu2kwc.com',
-  ];
+  const ALLOWED_ORIGINS = ['https://bswxqf6c.5apu2kwc.com'];
   if (!ALLOWED_ORIGINS.some((origin) => window.location.href.startsWith(origin))) {
     return;
   }
@@ -45,10 +42,9 @@ export const TAB1_INJECTED_SCRIPT = `
   // ==========================================
   // 2. 通用请求与工具函数
   // ==========================================
-  // 106 换了新系统：接口在 /sys-admin/site 下，每个请求都要带 x-site-id（和 tab1/config.ts 的 apiBase / apiHeaders 一致）
-  const SITE_API = {
-    'https://bswxqf6c.5apu2kwc.com': { prefix: '/sys-admin/site', headers: { 'x-site-id': '202' } },
-  }[location.origin] || { prefix: '', headers: {} };
+  // 新系统：接口在 /sys-admin/site 下，每个请求都要带 x-site-id。201、106 同一个域名，看不出是哪个站点，
+  // 由主进程注入前按当前站点写好 window.__TAB1_SITE_API__（来自 tab1/config.ts 的 apiBase / apiHeaders）
+  const SITE_API = window.__TAB1_SITE_API__ || { prefix: '', headers: {} };
 
   // 本脚本里的 fetch 都自动带上站点请求头
   const nativeFetch = window.fetch.bind(window);
