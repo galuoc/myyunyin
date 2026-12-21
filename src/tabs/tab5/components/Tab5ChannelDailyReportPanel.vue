@@ -63,8 +63,14 @@ watch(
 
 const retentionDays = computed(() => props.report?.retentionDays || [])
 
-/** 下拉框选项：渠道 + 注册人数 */
-const channelOptions = computed(() => (props.report?.channels || []).map((c) => ({ name: c.name, count: c.registerCount })))
+const channelOptions = computed(() =>
+  (props.report?.channels || []).map((c) => ({ name: c.name, count: c.registerCount }))
+)
+
+/** 当前所选正好是某个分组时显示分组名（用于导出标题与文件名） */
+const activeGroupName = computed(() =>
+  matchGroupName(selectedChannels.value, (c) => Boolean(props.report?.rowsByChannel[c]))
+)
 
 /** 导出当前所选渠道的报表（与页面表格一致，含平均值行） */
 function exportExcel() {
@@ -147,9 +153,6 @@ function exportExcel() {
   const safeTag = channelTag.replace(/[\\/:*?"<>|]/g, '-').slice(0, 60)
   triggerMultiSheetXlsxDownload([{ name: '渠道每日报表', xml }], `渠道每日报表_${safeTag}_${range}.xlsx`)
 }
-
-/** 当前所选正好是某个渠道分组（各报表共用）时显示分组名 */
-const activeGroupName = computed(() => matchGroupName(selectedChannels.value, (c) => !!props.report?.rowsByChannel[c]))
 
 const safeRate = (a: number, b: number) => (b > 0 ? a / b : null)
 

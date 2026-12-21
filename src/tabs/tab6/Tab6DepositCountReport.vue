@@ -52,15 +52,14 @@ const chSet = computed(() => new Set(channels.value))
 const chOk = (ch: string) => !channels.value.length || chSet.value.has(ch)
 /** 这条记录要不要算：勾了只看当天首充时，2存起只算 same = 1 的 */
 const rowOk = (s: SeqRow) => s.seq === 1 || !sameOn.value || s.same === 1
-const channelLabel = computed(() => {
-  if (!channels.value.length) return '全部'
-  const g = matchGroupName(channels.value, (ch) => channelSummary.value.some((c) => c.ch === ch))
-  return g ? `分组 ${g}（${channels.value.join('、')}）` : channels.value.join('、')
-})
-/** 下拉框选项：渠道 + 首充人数（首充多的在前） */
 const channelOptions = computed(() => channelSummary.value.map((c) => ({ name: c.ch, count: c.seq[0].users })))
+const channelOptionSet = computed(() => new Set(channelSummary.value.map((c) => c.ch)))
+const activeGroupName = computed(() => matchGroupName(channels.value, (ch) => channelOptionSet.value.has(ch)))
+const channelLabel = computed(() =>
+  activeGroupName.value ? `分组：${activeGroupName.value}` : channels.value.length ? channels.value.join('、') : '全部'
+)
 watch(report, () => {
-  const has = new Set(channelSummary.value.map((c) => c.ch))
+  const has = channelOptionSet.value
   channels.value = channels.value.filter((ch) => has.has(ch))
 })
 
@@ -195,8 +194,8 @@ function exportExcel() {
       <div class="panel-header">
         <span>🧮 存款统计 · 每天第几笔存款各多少人（第几存按会员全部时间的成功充值先后）</span>
         <div class="dc-tools">
-          <span class="dc-label">渠道</span>
-          <ChannelGroupPicker v-model="channels" :options="channelOptions" count-label="首充" />
+          <span class="dc-label">注册渠道</span>
+          <ChannelGroupPicker v-model="channels" :options="channelOptions" count-label="首充" align="left" />
           <label class="dc-same" :title="hasSameField ? '勾上：2存、3存…只算首充也在这一天的会员（当天首充后又复充）；不勾：所有会员' : '数据端版本太旧，没有这个数据，需先升级数据端'">
             <input v-model="sameDayOnly" type="checkbox" :disabled="!hasSameField" />
             2存起只看当天首充的人
