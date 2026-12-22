@@ -137,7 +137,10 @@ export class ViewManager {
     tab7: TAB7_CONFIG.defaultTitle,
   }
 
-  public tab1Controller: Tab1Controller
+  public tab1Controllers: Record<Tab1SiteId, Tab1Controller>
+  public get tab1Controller(): Tab1Controller {
+    return this.tab1Controllers[this.activeSiteId]
+  }
   public tab2Controller: Tab2Controller
   public tab3Controller: Tab3Controller
   public tab4Controller: Tab4Controller
@@ -203,11 +206,29 @@ export class ViewManager {
     }
     this.notifyRendererFn = notifyRenderer
 
-    this.tab1Controller = new Tab1Controller(
-      () => this.tabViews.tab1,
-      notifyRenderer,
-      () => this.activeSiteId
-    )
+    const getTab1SiteStatuses = () => ({
+      '201': this.tab1Controllers['201'].getRunningSummary(),
+      '106': this.tab1Controllers['106'].getRunningSummary(),
+    })
+    const handleTab1StateChanged = () => {
+      // 始终推送当前激活站点的状态（内含 201 / 106 两个站点的脚本运行状态摘要）
+      notifyRenderer('tab1:state-updated', this.tab1Controller.getPayload())
+    }
+    this.tab1Controllers = {
+      '201': new Tab1Controller(
+        () => this.tab1SiteViews['201'] ?? null,
+        notifyRenderer,
+        '201',
+        { onStateChanged: handleTab1StateChanged, siteStatusesGetter: getTab1SiteStatuses }
+      ),
+      '106': new Tab1Controller(
+        () => this.tab1SiteViews['106'] ?? null,
+        notifyRenderer,
+        '106',
+        { onStateChanged: handleTab1StateChanged, siteStatusesGetter: getTab1SiteStatuses }
+      ),
+    }
+    Tab1Controller.registerIpcHandlers(() => this.tab1Controller)
     this.tab2Controller = new Tab2Controller(() => this.tabViews.tab2, notifyRenderer)
     this.tab3Controller = new Tab3Controller(
       notifyRenderer,
@@ -372,7 +393,7 @@ export class ViewManager {
           this.handleCloudflareEmailAutofill(wc)
         }
 
-        if (onLoaded && isCurrent()) onLoaded()
+        if (onLoaded && (tabId === 'tab1' || isCurrent())) onLoaded()
       })
 
       wc.on('did-start-loading', () => {
@@ -433,7 +454,7 @@ export class ViewManager {
           'tab1',
           profile.url,
           () => {
-            this.tab1Controller.onDidFinishLoad()
+            this.tab1Controllers[siteId].onDidFinishLoad()
           },
           profile.partition
         )
@@ -441,6 +462,14 @@ export class ViewManager {
         return view
       }
       this.tabViews.tab1 = this.createTab1SiteView(this.activeSiteId)
+      // 若非当前站点已开启后台脚本，启动时在后台预建它的独立分区页面，保证切换站点/重启后脚本仍只在该站点运行
+      for (const siteId of ALLOWED_SITE_IDS) {
+        if (siteId !== this.activeSiteId && this.tab1Controllers[siteId].hasEnabledBackgroundScripts()) {
+          const bgView = this.createTab1SiteView(siteId)
+          bgView.setVisible(false)
+          bgView.setBounds({ x: 0, y: 0, width: 0, height: 0 })
+        }
+      }
     }
 
     if (!HIDDEN_TABS_SET.has('tab2')) {
@@ -1946,8 +1975,8 @@ export class ViewManager {
           }
         })
       } else if (changed && !existing.webContents.isLoading()) {
-        // 后台那段时间没注入脚本，切回来补一次
-        void this.tab1Controller.onDidFinishLoad()
+        // 切回来补一次脚本与保活追踪检查（只针对当前站点自己的控制器）
+        void this.tab1Controllers[nextSiteId].onDidFinishLoad()
       }
     } else if (this.createTab1SiteView) {
       this.tabViews.tab1 = this.createTab1SiteView(nextSiteId)
@@ -1982,7 +2011,9 @@ export class ViewManager {
   private startScheduler(): void {
     if (this.schedulerTimer) clearInterval(this.schedulerTimer)
     this.schedulerTimer = setInterval(() => {
-      this.tab1Controller.onTick()
+      for (const siteId of ALLOWED_SITE_IDS) {
+        this.tab1Controllers[siteId].onTick()
+      }
       this.tab2Controller.onTick()
       this.tab4Controller.onTick()
     }, 1000)

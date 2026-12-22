@@ -135,8 +135,14 @@ export interface Tab1VipBatchState {
   lastRunText: string
 }
 
+export interface Tab1SiteScriptStatus {
+  runningCount: number
+  labels: string[]
+}
+
 export interface Tab1ScriptState {
   activeSiteId?: Tab1SiteId
+  siteScriptStatuses?: Record<Tab1SiteId, Tab1SiteScriptStatus>
   enabled: boolean
   logs: ScriptExecutionLog[]
   autoRefreshEnabled: boolean

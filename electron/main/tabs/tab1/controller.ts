@@ -1,5 +1,10 @@
 import { ipcMain, type WebContentsView } from 'electron'
-import { formatNowTimeText, readConfig, writeConfig } from '../../core/configStore'
+import {
+  formatNowTimeText,
+  readConfig,
+  writeConfig,
+  type Tab1SitePersistedConfig,
+} from '../../core/configStore'
 import { scheduleCookieSnapshot } from '../../core/cookieStore'
 
 /** 周四任务：apply 全部修改；restore 全部恢复（手动）；restoreOrder 周四 23:59 恢复活动 / 轮播图；restoreRate 周五 00:00 恢复通道赠送比例 */
@@ -13,6 +18,11 @@ import {
   type VipExcelRow,
   type VipServerItem,
 } from './vipExcelHelper'
+
+export interface Tab1SiteScriptStatus {
+  runningCount: number
+  labels: string[]
+}
 
 export interface UserPushTaskRecord {
   id: string
@@ -53,9 +63,11 @@ function normalizePushTask(raw: any, index = 0): UserPushTaskRecord {
 }
 
 export class Tab1Controller {
+  public readonly siteId: Tab1SiteId
   private viewGetter: () => WebContentsView | null
   private notifyRenderer: (channel: string, payload: any) => void
-  private siteIdGetter: () => Tab1SiteId
+  private onStateChanged?: (siteId: Tab1SiteId) => void
+  private siteStatusesGetter?: () => Record<Tab1SiteId, Tab1SiteScriptStatus>
 
   private isTaskExecuting = false
   private isRechargePolling = false
@@ -143,17 +155,35 @@ export class Tab1Controller {
   constructor(
     viewGetter: () => WebContentsView | null,
     notifyRenderer: (channel: string, payload: any) => void,
-    siteIdGetter?: () => Tab1SiteId
+    siteId: Tab1SiteId = '201',
+    options?: {
+      onStateChanged?: (siteId: Tab1SiteId) => void
+      siteStatusesGetter?: () => Record<Tab1SiteId, Tab1SiteScriptStatus>
+    }
   ) {
     this.viewGetter = viewGetter
     this.notifyRenderer = notifyRenderer
-    this.siteIdGetter = siteIdGetter || (() => '201')
+    this.siteId = siteId
+    this.onStateChanged = options?.onStateChanged
+    this.siteStatusesGetter = options?.siteStatusesGetter
     this.loadPersistedState()
-    this.registerIpcHandlers()
+  }
+
+  private readSitePersistedConfig(): Tab1SitePersistedConfig {
+    const persisted = readConfig()
+    const siteCfg = persisted.tab1SiteConfigs?.[this.siteId]
+    if (siteCfg && typeof siteCfg === 'object') {
+      return siteCfg
+    }
+    // 兼容旧版单站点配置：仅平滑迁移给 201；106 默认全部关闭、互不影响
+    if (this.siteId === '201') {
+      return persisted
+    }
+    return {}
   }
 
   public loadPersistedState(): void {
-    const data = readConfig()
+    const data = this.readSitePersistedConfig()
     if (typeof data.scriptEnabled === 'boolean') this.state.enabled = data.scriptEnabled
     if (typeof data.lastTriggeredSlot === 'string') this.state.lastTriggeredSlot = data.lastTriggeredSlot
     if (Array.isArray(data.scriptLogs)) this.state.logs = data.scriptLogs.slice(0, 30)
@@ -297,7 +327,7 @@ export class Tab1Controller {
   }
 
   public saveState(): void {
-    writeConfig({
+    const snapshot: Tab1SitePersistedConfig = {
       scriptEnabled: this.state.enabled,
       lastTriggeredSlot: this.state.lastTriggeredSlot,
       scriptLogs: this.state.logs.slice(0, 30),
@@ -328,12 +358,46 @@ export class Tab1Controller {
       userPushTasks: this.state.userPushTasks,
       videoPointConfig: this.state.videoPoint.config,
       videoPointLastRunText: this.state.videoPoint.lastRunText,
-    })
+    }
+    const persisted = readConfig()
+    const nextSiteConfigs = {
+      ...(persisted.tab1SiteConfigs || {}),
+      [this.siteId]: snapshot,
+    }
+    writeConfig({ tab1SiteConfigs: nextSiteConfigs })
+  }
+
+  public getRunningSummary(): Tab1SiteScriptStatus {
+    const labels: string[] = []
+    if (this.state.rechargePushEnabled) labels.push('提现推送')
+    if (this.state.userPushTasks.some((t) => t.scheduleEnabled)) labels.push('定时推送')
+    if (this.state.enabled) labels.push('周四定时')
+    if (this.state.autoRefreshEnabled) labels.push('自动保活')
+    if (this.state.videoPoint.isRunning) labels.push('影视积分')
+    if (this.state.vipBatch.isRunning) labels.push('VIP修改')
+    return { runningCount: labels.length, labels }
+  }
+
+  public hasEnabledBackgroundScripts(): boolean {
+    return (
+      this.state.enabled ||
+      this.state.autoRefreshEnabled ||
+      this.state.rechargePushEnabled ||
+      this.state.userPushTasks.some((t) => t.scheduleEnabled)
+    )
   }
 
   public getPayload() {
+    const ownSummary = this.getRunningSummary()
+    const siteScriptStatuses = this.siteStatusesGetter
+      ? this.siteStatusesGetter()
+      : {
+          '201': this.siteId === '201' ? ownSummary : { runningCount: 0, labels: [] },
+          '106': this.siteId === '106' ? ownSummary : { runningCount: 0, labels: [] },
+        }
     return {
-      activeSiteId: this.siteIdGetter(),
+      activeSiteId: this.siteId,
+      siteScriptStatuses,
       enabled: this.state.enabled,
       logs: this.state.logs,
       autoRefreshEnabled: this.state.autoRefreshEnabled,
@@ -368,6 +432,10 @@ export class Tab1Controller {
   }
 
   public broadcastState(): void {
+    if (this.onStateChanged) {
+      this.onStateChanged(this.siteId)
+      return
+    }
     this.notifyRenderer('tab1:state-updated', this.getPayload())
   }
 
@@ -414,12 +482,12 @@ export class Tab1Controller {
   public async injectScript(): Promise<boolean> {
     const wc = this.getTab1WebContents()
     if (!wc) {
-      this.lastInjectError = '窗口1未就绪或尚未进入201后台页面'
+      this.lastInjectError = `窗口1未就绪或尚未进入 ${this.siteId} 后台页面`
       return false
     }
     try {
       // 先写好当前站点的接口前缀和请求头（201、106 同一个域名，脚本自己分不出来）
-      const profile = getTab1SiteProfile(this.siteIdGetter())
+      const profile = getTab1SiteProfile(this.siteId)
       const siteApi = {
         prefix: new URL(profile.apiBase).pathname.replace(/\/+$/, ''),
         headers: profile.apiHeaders,
@@ -468,7 +536,7 @@ export class Tab1Controller {
           mode,
           source,
           timeText: formatNowTimeText(),
-          steps: [{ name: '环境检查', ok: false, message: '窗口1未就绪或尚未进入201后台页面' }],
+          steps: [{ name: '环境检查', ok: false, message: `窗口1未就绪或尚未进入 ${this.siteId} 后台页面` }],
         })
         this.state.logs = this.state.logs.slice(0, 30)
         this.saveState()
@@ -537,7 +605,7 @@ export class Tab1Controller {
           true
         )
         this.state.lastAutoRefreshTime = `${formatNowTimeText()} (${pingStatus || '成功'})`
-        scheduleCookieSnapshot(getTab1SiteProfile(this.siteIdGetter()).partition)
+        scheduleCookieSnapshot(getTab1SiteProfile(this.siteId).partition)
       } catch {
         this.state.lastAutoRefreshTime = `${formatNowTimeText()} (失败)`
       }
@@ -586,7 +654,7 @@ export class Tab1Controller {
     if (!wc || wc.isLoading()) {
       this.lastRechargePollTimestamp = nowMs
       this.state.rechargeLastPollText = `${formatNowTimeText()} (${
-        !wc ? '窗口1未进入201后台页面' : '窗口1页面加载中，稍后重试'
+        !wc ? `窗口1未进入 ${this.siteId} 后台页面` : '窗口1页面加载中，稍后重试'
       })`
       this.broadcastState()
       return
@@ -698,7 +766,7 @@ export class Tab1Controller {
       const injected = await this.injectScript()
       const wc = this.getTab1WebContents()
       if (!injected || !wc) {
-        const reason = this.lastInjectError || '窗口1未就绪或尚未进入201后台页面'
+        const reason = this.lastInjectError || `窗口1未就绪或尚未进入 ${this.siteId} 后台页面`
         this.state.newUserPushLastRunText = `${formatNowTimeText()} (${reason})`
         this.state.logs.unshift({
           ok: false,
@@ -755,7 +823,7 @@ export class Tab1Controller {
       const injected = await this.injectScript()
       const wc = this.getTab1WebContents()
       if (!injected || !wc) {
-        const reason = this.lastInjectError || '窗口1未就绪或尚未进入201后台页面'
+        const reason = this.lastInjectError || `窗口1未就绪或尚未进入 ${this.siteId} 后台页面`
         this.state.batchUserPushLastRunText = `${formatNowTimeText()} (${reason})`
         this.state.logs.unshift({
           ok: false,
@@ -823,7 +891,7 @@ export class Tab1Controller {
       const injected = await this.injectScript()
       const wc = this.getTab1WebContents()
       if (!injected || !wc) {
-        const reason = this.lastInjectError || '窗口1未就绪或尚未进入201后台页面'
+        const reason = this.lastInjectError || `窗口1未就绪或尚未进入 ${this.siteId} 后台页面`
         task.lastRunText = `${formatNowTimeText()} (${reason})`
         this.state.logs.unshift({
           ok: false,
@@ -954,7 +1022,7 @@ export class Tab1Controller {
       const injected = await this.injectScript()
       const wc = this.getTab1WebContents()
       if (!injected || !wc) {
-        const reason = this.lastInjectError || '窗口1未就绪或尚未进入201后台页面'
+        const reason = this.lastInjectError || `窗口1未就绪或尚未进入 ${this.siteId} 后台页面`
         vp.isRunning = false
         vp.statusText = `失败: ${reason}`
         vp.lastRunText = `${formatNowTimeText()} [${actionLabel}] (${reason})`
@@ -981,7 +1049,7 @@ export class Tab1Controller {
 
         const currentWc = this.getTab1WebContents()
         if (!currentWc) {
-          throw new Error('窗口1页面已断开或离开201后台域名')
+          throw new Error(`窗口1页面已断开或离开 ${this.siteId} 后台域名`)
         }
 
         vp.currentPage = page
@@ -1480,275 +1548,296 @@ export class Tab1Controller {
     }
   }
 
-  private registerIpcHandlers(): void {
-    ipcMain.handle('tab1:get-state', () => this.getPayload())
+  public async setEnabled(enabled: boolean) {
+    this.state.enabled = Boolean(enabled)
+    this.saveState()
+    if (this.state.enabled) {
+      await this.injectScript()
+    }
+    this.broadcastState()
+    return this.getPayload()
+  }
 
-    ipcMain.handle('tab1:set-enabled', async (_, enabled: boolean) => {
-      this.state.enabled = Boolean(enabled)
-      this.saveState()
-      if (this.state.enabled) {
-        await this.injectScript()
-      }
-      this.broadcastState()
-      return this.getPayload()
-    })
+  public async setAutoRefreshConfig(patch: any = {}) {
+    if (typeof patch.enabled === 'boolean') {
+      this.state.autoRefreshEnabled = patch.enabled
+    }
+    if (patch.minutes !== undefined) {
+      this.state.autoRefreshMinutes = Math.max(1, Math.min(1440, Math.floor(Number(patch.minutes) || 10)))
+    }
+    this.lastUserActiveTimestamp = Date.now()
+    this.saveState()
+    if (this.state.autoRefreshEnabled) {
+      await this.injectIdleTracker()
+    }
+    this.broadcastState()
+    return this.getPayload()
+  }
 
-    ipcMain.handle('tab1:set-auto-refresh', async (_, patch: any = {}) => {
-      if (typeof patch.enabled === 'boolean') {
-        this.state.autoRefreshEnabled = patch.enabled
+  public async setRechargePushConfig(patch: any = {}) {
+    const wasEnabled = this.state.rechargePushEnabled
+    if (typeof patch.enabled === 'boolean') {
+      this.state.rechargePushEnabled = patch.enabled
+    }
+    if (!wasEnabled && patch.baselineId !== undefined) {
+      const nextBase = String(patch.baselineId ?? '').trim()
+      if (nextBase !== this.state.rechargeBaselineId) {
+        this.state.rechargeBaselineId = nextBase
+        this.state.rechargePendingOrderIds = []
       }
-      if (patch.minutes !== undefined) {
-        this.state.autoRefreshMinutes = Math.max(1, Math.min(1440, Math.floor(Number(patch.minutes) || 10)))
-      }
-      this.lastUserActiveTimestamp = Date.now()
-      this.saveState()
-      if (this.state.autoRefreshEnabled) {
-        await this.injectIdleTracker()
-      }
-      this.broadcastState()
-      return this.getPayload()
-    })
+    }
+    if (patch.pollSeconds !== undefined) {
+      this.state.rechargePollSeconds = Math.max(2, Math.min(3600, Math.floor(Number(patch.pollSeconds) || 10)))
+    }
+    if (typeof patch.successTitleTemplate === 'string') {
+      this.state.rechargeSuccessTitleTemplate = patch.successTitleTemplate
+    }
+    if (typeof patch.successContentTemplate === 'string') {
+      this.state.rechargeSuccessContentTemplate = patch.successContentTemplate
+    }
+    if (typeof patch.failTitleTemplate === 'string') {
+      this.state.rechargeFailTitleTemplate = patch.failTitleTemplate
+    }
+    if (typeof patch.failContentTemplate === 'string') {
+      this.state.rechargeFailContentTemplate = patch.failContentTemplate
+    }
+    if (typeof patch.cancelTitleTemplate === 'string') {
+      this.state.rechargeCancelTitleTemplate = patch.cancelTitleTemplate
+    }
+    if (typeof patch.cancelContentTemplate === 'string') {
+      this.state.rechargeCancelContentTemplate = patch.cancelContentTemplate
+    }
 
-    ipcMain.handle('tab1:set-recharge-push', async (_, patch: any = {}) => {
-      const wasEnabled = this.state.rechargePushEnabled
-      if (typeof patch.enabled === 'boolean') {
-        this.state.rechargePushEnabled = patch.enabled
-      }
-      if (!wasEnabled && patch.baselineId !== undefined) {
-        const nextBase = String(patch.baselineId ?? '').trim()
-        if (nextBase !== this.state.rechargeBaselineId) {
-          this.state.rechargeBaselineId = nextBase
-          this.state.rechargePendingOrderIds = []
-        }
-      }
-      if (patch.pollSeconds !== undefined) {
-        this.state.rechargePollSeconds = Math.max(2, Math.min(3600, Math.floor(Number(patch.pollSeconds) || 10)))
-      }
-      if (typeof patch.successTitleTemplate === 'string') {
-        this.state.rechargeSuccessTitleTemplate = patch.successTitleTemplate
-      }
-      if (typeof patch.successContentTemplate === 'string') {
-        this.state.rechargeSuccessContentTemplate = patch.successContentTemplate
-      }
-      if (typeof patch.failTitleTemplate === 'string') {
-        this.state.rechargeFailTitleTemplate = patch.failTitleTemplate
-      }
-      if (typeof patch.failContentTemplate === 'string') {
-        this.state.rechargeFailContentTemplate = patch.failContentTemplate
-      }
-      if (typeof patch.cancelTitleTemplate === 'string') {
-        this.state.rechargeCancelTitleTemplate = patch.cancelTitleTemplate
-      }
-      if (typeof patch.cancelContentTemplate === 'string') {
-        this.state.rechargeCancelContentTemplate = patch.cancelContentTemplate
-      }
+    if (!this.state.rechargePushEnabled) {
+      this.isRechargePolling = false
+      this.rechargePollStartedAt = 0
+      this.rechargePollRunId++
+    }
 
-      if (!this.state.rechargePushEnabled) {
-        this.isRechargePolling = false
-        this.rechargePollStartedAt = 0
-        this.rechargePollRunId++
-      }
+    this.saveState()
+    this.broadcastState()
 
-      this.saveState()
-      this.broadcastState()
+    if (this.state.rechargePushEnabled && (!wasEnabled || patch.pollNow)) {
+      this.isRechargePolling = false
+      this.rechargePollStartedAt = 0
+      this.lastRechargePollTimestamp = 0
+      await this.checkWithdrawPushPoll(true)
+    }
 
-      if (this.state.rechargePushEnabled && (!wasEnabled || patch.pollNow)) {
-        this.isRechargePolling = false
-        this.rechargePollStartedAt = 0
-        this.lastRechargePollTimestamp = 0
-        await this.checkWithdrawPushPoll(true)
-      }
+    return this.getPayload()
+  }
 
-      return this.getPayload()
-    })
+  public async setNewUserPushConfig(patch: any = {}) {
+    const wasEnabled = this.state.newUserPushEnabled
+    if (typeof patch.enabled === 'boolean') {
+      this.state.newUserPushEnabled = patch.enabled
+    }
+    if (typeof patch.scheduleTime === 'string' && /^\d{2}:\d{2}$/.test(patch.scheduleTime.trim())) {
+      this.state.newUserPushTime = patch.scheduleTime.trim()
+    }
+    if (typeof patch.title === 'string') {
+      this.state.newUserPushTitle = patch.title
+    }
+    if (typeof patch.content === 'string') {
+      this.state.newUserPushContent = patch.content
+    }
+    this.saveState()
+    this.broadcastState()
+    if (this.state.newUserPushEnabled && !wasEnabled && patch.pushNow) {
+      return await this.executeNewUserPush('启动时立即推送')
+    }
+    return this.getPayload()
+  }
 
-    ipcMain.handle('tab1:set-new-user-push-config', async (_, patch: any = {}) => {
-      const wasEnabled = this.state.newUserPushEnabled
-      if (typeof patch.enabled === 'boolean') {
-        this.state.newUserPushEnabled = patch.enabled
-      }
-      if (typeof patch.scheduleTime === 'string' && /^\d{2}:\d{2}$/.test(patch.scheduleTime.trim())) {
-        this.state.newUserPushTime = patch.scheduleTime.trim()
-      }
-      if (typeof patch.title === 'string') {
-        this.state.newUserPushTitle = patch.title
-      }
-      if (typeof patch.content === 'string') {
-        this.state.newUserPushContent = patch.content
-      }
-      this.saveState()
-      this.broadcastState()
-      if (this.state.newUserPushEnabled && !wasEnabled && patch.pushNow) {
-        return await this.executeNewUserPush('启动时立即推送')
-      }
-      return this.getPayload()
-    })
+  public async runNewUserPush(input: any = {}) {
+    if (typeof input?.title === 'string') {
+      this.state.newUserPushTitle = input.title
+    }
+    if (typeof input?.content === 'string') {
+      this.state.newUserPushContent = input.content
+    }
+    this.saveState()
+    return await this.executeNewUserPush('手动立即推送')
+  }
 
-    ipcMain.handle('tab1:run-new-user-push', async (_, input: any = {}) => {
-      if (typeof input?.title === 'string') {
-        this.state.newUserPushTitle = input.title
-      }
-      if (typeof input?.content === 'string') {
-        this.state.newUserPushContent = input.content
-      }
-      this.saveState()
-      return await this.executeNewUserPush('手动立即推送')
-    })
+  public setBatchUserPushConfig(patch: any = {}) {
+    if (typeof patch.recipients === 'string') {
+      this.state.batchUserPushRecipients = patch.recipients
+    }
+    if (typeof patch.title === 'string') {
+      this.state.batchUserPushTitle = patch.title
+    }
+    if (typeof patch.content === 'string') {
+      this.state.batchUserPushContent = patch.content
+    }
+    this.saveState()
+    this.broadcastState()
+    return this.getPayload()
+  }
 
-    ipcMain.handle('tab1:set-batch-user-push-config', (_, patch: any = {}) => {
-      if (typeof patch.recipients === 'string') {
-        this.state.batchUserPushRecipients = patch.recipients
-      }
-      if (typeof patch.title === 'string') {
-        this.state.batchUserPushTitle = patch.title
-      }
-      if (typeof patch.content === 'string') {
-        this.state.batchUserPushContent = patch.content
-      }
-      this.saveState()
-      this.broadcastState()
-      return this.getPayload()
-    })
+  public async runBatchUserPush(input: any = {}) {
+    if (typeof input?.recipients === 'string') {
+      this.state.batchUserPushRecipients = input.recipients
+    }
+    if (typeof input?.title === 'string') {
+      this.state.batchUserPushTitle = input.title
+    }
+    if (typeof input?.content === 'string') {
+      this.state.batchUserPushContent = input.content
+    }
+    this.saveState()
+    return await this.executeBatchUserPush('手动批量推送')
+  }
 
-    ipcMain.handle('tab1:run-batch-user-push', async (_, input: any = {}) => {
-      if (typeof input?.recipients === 'string') {
-        this.state.batchUserPushRecipients = input.recipients
-      }
-      if (typeof input?.title === 'string') {
-        this.state.batchUserPushTitle = input.title
-      }
-      if (typeof input?.content === 'string') {
-        this.state.batchUserPushContent = input.content
-      }
-      this.saveState()
-      return await this.executeBatchUserPush('手动批量推送')
-    })
-
-    ipcMain.handle('tab1:save-user-push-tasks', (_, tasks: any[] = []) => {
-      if (Array.isArray(tasks)) {
-        const existingMap = new Map(this.state.userPushTasks.map((t) => [t.id, t]))
-        this.state.userPushTasks = tasks.map((raw, idx) => {
-          const prev = raw?.id ? existingMap.get(String(raw.id)) : undefined
-          return normalizePushTask(
-            {
-              ...prev,
-              ...raw,
-              lastTriggeredSlot:
-                raw?.scheduleTime && prev && raw.scheduleTime !== prev.scheduleTime
-                  ? ''
-                  : prev?.lastTriggeredSlot || raw?.lastTriggeredSlot || '',
-              lastRunText: raw?.lastRunText ?? prev?.lastRunText ?? '',
-            },
-            idx
-          )
-        })
-      }
-      this.saveState()
-      this.broadcastState()
-      return this.getPayload()
-    })
-
-    ipcMain.handle('tab1:upsert-user-push-task', (_, rawTask: any = {}) => {
-      const idx = this.state.userPushTasks.findIndex((t) => t.id === rawTask?.id)
-      if (idx >= 0) {
-        const prev = this.state.userPushTasks[idx]
-        const next = normalizePushTask(
+  public saveUserPushTasks(tasks: any[] = []) {
+    if (Array.isArray(tasks)) {
+      const existingMap = new Map(this.state.userPushTasks.map((t) => [t.id, t]))
+      this.state.userPushTasks = tasks.map((raw, idx) => {
+        const prev = raw?.id ? existingMap.get(String(raw.id)) : undefined
+        return normalizePushTask(
           {
             ...prev,
-            ...rawTask,
+            ...raw,
             lastTriggeredSlot:
-              rawTask?.scheduleTime && rawTask.scheduleTime !== prev.scheduleTime
+              raw?.scheduleTime && prev && raw.scheduleTime !== prev.scheduleTime
                 ? ''
-                : prev.lastTriggeredSlot,
-            lastRunText: rawTask?.lastRunText ?? prev.lastRunText,
+                : prev?.lastTriggeredSlot || raw?.lastTriggeredSlot || '',
+            lastRunText: raw?.lastRunText ?? prev?.lastRunText ?? '',
           },
           idx
         )
-        this.state.userPushTasks[idx] = next
-      } else {
-        const next = normalizePushTask(rawTask, this.state.userPushTasks.length)
-        this.state.userPushTasks.push(next)
-      }
-      this.saveState()
-      this.broadcastState()
-      return this.getPayload()
-    })
+      })
+    }
+    this.saveState()
+    this.broadcastState()
+    return this.getPayload()
+  }
 
-    ipcMain.handle('tab1:delete-user-push-task', (_, taskId: string) => {
-      this.state.userPushTasks = this.state.userPushTasks.filter((t) => t.id !== taskId)
-      this.saveState()
-      this.broadcastState()
-      return this.getPayload()
-    })
+  public upsertUserPushTask(rawTask: any = {}) {
+    const idx = this.state.userPushTasks.findIndex((t) => t.id === rawTask?.id)
+    if (idx >= 0) {
+      const prev = this.state.userPushTasks[idx]
+      const next = normalizePushTask(
+        {
+          ...prev,
+          ...rawTask,
+          lastTriggeredSlot:
+            rawTask?.scheduleTime && rawTask.scheduleTime !== prev.scheduleTime
+              ? ''
+              : prev.lastTriggeredSlot,
+          lastRunText: rawTask?.lastRunText ?? prev.lastRunText,
+        },
+        idx
+      )
+      this.state.userPushTasks[idx] = next
+    } else {
+      const next = normalizePushTask(rawTask, this.state.userPushTasks.length)
+      this.state.userPushTasks.push(next)
+    }
+    this.saveState()
+    this.broadcastState()
+    return this.getPayload()
+  }
 
-    ipcMain.handle('tab1:run-user-push-task', async (_, rawTask: any = {}) => {
-      const taskId = typeof rawTask === 'string' ? rawTask : String(rawTask?.id || '')
-      if (!taskId) return this.getPayload()
-      const idx = this.state.userPushTasks.findIndex((t) => t.id === taskId)
-      if (idx >= 0 && typeof rawTask === 'object' && rawTask !== null) {
-        const prev = this.state.userPushTasks[idx]
-        this.state.userPushTasks[idx] = normalizePushTask(
-          {
-            ...prev,
-            ...rawTask,
-            lastTriggeredSlot: prev.lastTriggeredSlot,
-            lastRunText: prev.lastRunText,
-          },
-          idx
-        )
-      } else if (idx < 0 && typeof rawTask === 'object' && rawTask !== null) {
-        this.state.userPushTasks.push(normalizePushTask(rawTask, this.state.userPushTasks.length))
-      }
-      this.saveState()
-      return await this.executeUserPushTask(taskId, '手动立即推送')
-    })
+  public deleteUserPushTask(taskId: string) {
+    this.state.userPushTasks = this.state.userPushTasks.filter((t) => t.id !== taskId)
+    this.saveState()
+    this.broadcastState()
+    return this.getPayload()
+  }
 
-    ipcMain.handle('tab1:set-video-point-config', (_, patch: any = {}) => {
-      this.applyVideoPointConfigPatch(patch)
-      this.saveState()
-      this.broadcastState()
-      return this.getPayload()
-    })
+  public async runUserPushTask(rawTask: any = {}) {
+    const taskId = typeof rawTask === 'string' ? rawTask : String(rawTask?.id || '')
+    if (!taskId) return this.getPayload()
+    const idx = this.state.userPushTasks.findIndex((t) => t.id === taskId)
+    if (idx >= 0 && typeof rawTask === 'object' && rawTask !== null) {
+      const prev = this.state.userPushTasks[idx]
+      this.state.userPushTasks[idx] = normalizePushTask(
+        {
+          ...prev,
+          ...rawTask,
+          lastTriggeredSlot: prev.lastTriggeredSlot,
+          lastRunText: prev.lastRunText,
+        },
+        idx
+      )
+    } else if (idx < 0 && typeof rawTask === 'object' && rawTask !== null) {
+      this.state.userPushTasks.push(normalizePushTask(rawTask, this.state.userPushTasks.length))
+    }
+    this.saveState()
+    return await this.executeUserPushTask(taskId, '手动立即推送')
+  }
 
-    ipcMain.handle('tab1:run-video-point-batch', async (_, configPatch: any = {}) => {
-      return await this.runVideoPointBatch(configPatch)
-    })
+  public setVideoPointConfig(patch: any = {}) {
+    this.applyVideoPointConfigPatch(patch)
+    this.saveState()
+    this.broadcastState()
+    return this.getPayload()
+  }
 
-    ipcMain.handle('tab1:stop-video-point-batch', () => {
-      return this.stopVideoPointBatch()
-    })
+  public clearLogs() {
+    this.state.logs = []
+    this.saveState()
+    this.broadcastState()
+    return this.getPayload()
+  }
 
-    ipcMain.handle('tab1:vip-import-excel', async (_, input: any = {}) => {
-      return await this.importVipExcel(input)
-    })
-
-    ipcMain.handle('tab1:vip-refresh-diff', async (_, currency?: number) => {
-      return await this.refreshVipDiff(currency, false)
-    })
-
-    ipcMain.handle('tab1:vip-run-update', async (_, input: any = {}) => {
-      return await this.runVipUpdate(input)
-    })
-
-    ipcMain.handle('tab1:vip-stop-update', () => {
-      return this.stopVipBatch()
-    })
-
-    ipcMain.handle('tab1:vip-clear', () => {
-      return this.clearVipBatch()
-    })
-
-    ipcMain.handle('tab1:run-now', async (_, mode: 'apply' | 'restore') => {
+  public static registerIpcHandlers(getController: () => Tab1Controller): void {
+    ipcMain.handle('tab1:get-state', () => getController().getPayload())
+    ipcMain.handle('tab1:set-enabled', (_, enabled: boolean) => getController().setEnabled(enabled))
+    ipcMain.handle('tab1:set-auto-refresh', (_, patch: any = {}) =>
+      getController().setAutoRefreshConfig(patch)
+    )
+    ipcMain.handle('tab1:set-recharge-push', (_, patch: any = {}) =>
+      getController().setRechargePushConfig(patch)
+    )
+    ipcMain.handle('tab1:set-new-user-push-config', (_, patch: any = {}) =>
+      getController().setNewUserPushConfig(patch)
+    )
+    ipcMain.handle('tab1:run-new-user-push', (_, input: any = {}) =>
+      getController().runNewUserPush(input)
+    )
+    ipcMain.handle('tab1:set-batch-user-push-config', (_, patch: any = {}) =>
+      getController().setBatchUserPushConfig(patch)
+    )
+    ipcMain.handle('tab1:run-batch-user-push', (_, input: any = {}) =>
+      getController().runBatchUserPush(input)
+    )
+    ipcMain.handle('tab1:save-user-push-tasks', (_, tasks: any[] = []) =>
+      getController().saveUserPushTasks(tasks)
+    )
+    ipcMain.handle('tab1:upsert-user-push-task', (_, rawTask: any = {}) =>
+      getController().upsertUserPushTask(rawTask)
+    )
+    ipcMain.handle('tab1:delete-user-push-task', (_, taskId: string) =>
+      getController().deleteUserPushTask(taskId)
+    )
+    ipcMain.handle('tab1:run-user-push-task', (_, rawTask: any = {}) =>
+      getController().runUserPushTask(rawTask)
+    )
+    ipcMain.handle('tab1:set-video-point-config', (_, patch: any = {}) =>
+      getController().setVideoPointConfig(patch)
+    )
+    ipcMain.handle('tab1:run-video-point-batch', (_, configPatch: any = {}) =>
+      getController().runVideoPointBatch(configPatch)
+    )
+    ipcMain.handle('tab1:stop-video-point-batch', () => getController().stopVideoPointBatch())
+    ipcMain.handle('tab1:vip-import-excel', (_, input: any = {}) =>
+      getController().importVipExcel(input)
+    )
+    ipcMain.handle('tab1:vip-refresh-diff', (_, currency?: number) =>
+      getController().refreshVipDiff(currency, false)
+    )
+    ipcMain.handle('tab1:vip-run-update', (_, input: any = {}) =>
+      getController().runVipUpdate(input)
+    )
+    ipcMain.handle('tab1:vip-stop-update', () => getController().stopVipBatch())
+    ipcMain.handle('tab1:vip-clear', () => getController().clearVipBatch())
+    ipcMain.handle('tab1:run-now', (_, mode: 'apply' | 'restore') => {
       const label = mode === 'restore' ? '手动恢复' : '手动修改'
-      return await this.executeThursdayTask(mode, label)
+      return getController().executeThursdayTask(mode, label)
     })
-
-    ipcMain.handle('tab1:clear-logs', () => {
-      this.state.logs = []
-      this.saveState()
-      this.broadcastState()
-      return this.getPayload()
-    })
+    ipcMain.handle('tab1:clear-logs', () => getController().clearLogs())
   }
 }
 

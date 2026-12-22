@@ -222,10 +222,14 @@ async function handleSwitchSite(siteId: '201' | '106') {
   try {
     await window.browserAPI.switchSite(siteId)
     const updated = await window.browserAPI.tab1.getState()
-    syncInputsFromState(updated, false, false)
+    syncInputsFromState(updated, true, true)
   } finally {
     isSwitchingSite.value = false
   }
+}
+
+function getSiteScriptSummary(siteId: '201' | '106') {
+  return state.value.siteScriptStatuses?.[siteId] || { runningCount: 0, labels: [] }
 }
 
 const nowTick = ref(Date.now())
@@ -260,12 +264,14 @@ function syncPushTasksFromBackend(remoteTasks: Tab1UserPushTaskItem[] = [], forc
 }
 
 function syncInputsFromState(next: Tab1ScriptState, isInitial = false, forceSyncTasks = false) {
+  const siteChanged = Boolean(next.activeSiteId && next.activeSiteId !== state.value.activeSiteId)
+  const shouldFullSync = isInitial || siteChanged
   state.value = { ...state.value, ...next }
-  if (isInitial || state.value.rechargePushEnabled) {
+  if (shouldFullSync || state.value.rechargePushEnabled) {
     baseIdInput.value = state.value.rechargeBaselineId || ''
   }
-  syncPushTasksFromBackend(next.userPushTasks || [], isInitial || forceSyncTasks)
-  if (isInitial) {
+  syncPushTasksFromBackend(next.userPushTasks || [], shouldFullSync || forceSyncTasks)
+  if (shouldFullSync) {
     pollSecInput.value = state.value.rechargePollSeconds || 10
     successTitleInput.value = state.value.rechargeSuccessTitleTemplate || ''
     successContentInput.value = state.value.rechargeSuccessContentTemplate || ''
@@ -678,10 +684,10 @@ onUnmounted(() => {
 <template>
   <div class="tab-panel-list">
     <div class="scope-banner tab1">
-      <span>🔒 仅在【窗口 1：后台管理】执行 (点击卡片标题可展开/缩小)</span>
+      <span>🔒 当前配置仅作用于【{{ activeSiteId }} 站点】（201 / 106 脚本独立启停）</span>
     </div>
 
-    <!-- 站点环境切换（201 / 106 联动 Tab1 / Tab3 / Tab5 数据库，双库后台同时同步） -->
+    <!-- 站点环境切换（201 / 106 独立脚本、独立账号、独立库） -->
     <div class="site-switch-card">
       <div class="site-switch-header">
         <span class="site-switch-title">🌐 后台站点切换</span>
@@ -699,6 +705,17 @@ onUnmounted(() => {
         >
           <span class="site-btn-title">201 站点</span>
           <span class="site-btn-sub">agentId: 106001 · 主库</span>
+          <span
+            class="site-btn-script"
+            :class="getSiteScriptSummary('201').runningCount > 0 ? 'on' : 'off'"
+            :title="getSiteScriptSummary('201').labels.join('、') || '脚本未启动'"
+          >
+            {{
+              getSiteScriptSummary('201').runningCount > 0
+                ? `● 运行中: ${getSiteScriptSummary('201').labels.join('/')}`
+                : '○ 脚本未启动'
+            }}
+          </span>
         </button>
         <button
           v-if="isSiteAllowed('106')"
@@ -709,10 +726,21 @@ onUnmounted(() => {
         >
           <span class="site-btn-title">106 站点</span>
           <span class="site-btn-sub">agentId: 106124 · 2号库</span>
+          <span
+            class="site-btn-script"
+            :class="getSiteScriptSummary('106').runningCount > 0 ? 'on' : 'off'"
+            :title="getSiteScriptSummary('106').labels.join('、') || '脚本未启动'"
+          >
+            {{
+              getSiteScriptSummary('106').runningCount > 0
+                ? `● 运行中: ${getSiteScriptSummary('106').labels.join('/')}`
+                : '○ 脚本未启动'
+            }}
+          </span>
         </button>
       </div>
       <div class="site-switch-tip">
-        快捷键 Shift+Cmd/Ctrl+S 一键切换；联动更新 Tab1 后台、Tab3 商户号与 Tab5 展示库，两套库后台均独立定时同步。
+        201 与 106 的脚本开关、模板、任务和日志完全分开保存；可只开启 201 不开启 106，切换页面后已开启的站点仍在后台独立运行。
       </div>
     </div>
 
@@ -2229,6 +2257,24 @@ onUnmounted(() => {
   font-size: 10px;
   opacity: 0.8;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.site-btn-script {
+  margin-top: 2px;
+  font-size: 10px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.site-btn-script.on {
+  color: #34d399;
+  font-weight: 600;
+}
+
+.site-btn-script.off {
+  color: #64748b;
 }
 
 .site-switch-tip {

@@ -2,6 +2,39 @@ import { app } from 'electron'
 import path from 'node:path'
 import fs from 'node:fs'
 
+export interface Tab1SitePersistedConfig {
+  scriptEnabled?: boolean
+  lastTriggeredSlot?: string
+  scriptLogs?: any[]
+  autoRefreshEnabled?: boolean
+  autoRefreshMinutes?: number
+  lastAutoRefreshTime?: string
+  rechargePushEnabled?: boolean
+  withdrawBaselineId?: string
+  rechargePollSeconds?: number
+  rechargeSuccessTitleTemplate?: string
+  rechargeSuccessContentTemplate?: string
+  rechargeFailTitleTemplate?: string
+  rechargeFailContentTemplate?: string
+  rechargeCancelTitleTemplate?: string
+  rechargeCancelContentTemplate?: string
+  withdrawPendingOrderIds?: number[]
+  rechargeLastPollText?: string
+  newUserPushEnabled?: boolean
+  newUserPushTime?: string
+  newUserPushLastSlot?: string
+  newUserPushTitle?: string
+  newUserPushContent?: string
+  newUserPushLastRunText?: string
+  batchUserPushRecipients?: string
+  batchUserPushTitle?: string
+  batchUserPushContent?: string
+  batchUserPushLastRunText?: string
+  userPushTasks?: any[]
+  videoPointConfig?: any
+  videoPointLastRunText?: string
+}
+
 export interface Tab3SitePersistedCache {
   notes?: string
   queryConfig?: any
@@ -57,6 +90,8 @@ export interface PersistedBrowserConfig {
   userPushTasks?: any[]
   videoPointConfig?: any
   videoPointLastRunText?: string
+  /** Tab 1 分站点独立脚本配置（201 / 106 各自独立开关、模板、任务与日志；旧版顶层字段仅迁移给 201） */
+  tab1SiteConfigs?: Record<string, Tab1SitePersistedConfig>
   // Tab 2 持久化状态
   tab2ScriptEnabled?: boolean
   tab2LastRunText?: string
