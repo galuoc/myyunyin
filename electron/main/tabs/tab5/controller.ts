@@ -2463,8 +2463,19 @@ export class Tab5Controller {
                 return { __tab5AuthFail: '同步接口返回 HTML 页面 (疑似登录失效)' };
               }
               const data = JSON.parse(trimmed);
-              if (data && typeof data === 'object' && Number(data.code) === 401) {
-                return { __tab5AuthFail: '同步接口返回 code=401' };
+              if (
+                data &&
+                typeof data === 'object' &&
+                (Number(data.code) === 401 ||
+                  ((resp.status === 403 || Number(data.code) === 403) &&
+                    String(data.msg || '').toLowerCase() === 'deny'))
+              ) {
+                return {
+                  __tab5AuthFail:
+                    Number(data.code) === 401
+                      ? '同步接口返回 code=401'
+                      : '同步接口返回 403 Deny (登录态缺失或失效)',
+                };
               }
               return data;
             } finally {
@@ -2501,12 +2512,18 @@ export class Tab5Controller {
     }
 
     const ses = session.fromPartition(this.siteProfile.partition)
-    const cookies = await ses.cookies.get({ url: allowedOrigin })
+    // 注意：新系统认证 Cookie (IAM-ACCESS) 的 path 为 /sys-admin，必须传 apiUrl 才能匹配读取，传 allowedOrigin 会漏掉 IAM-ACCESS 导致 403 Deny！
+    const cookies = await ses.cookies.get({ url: apiUrl })
+    const hasAuthCookie = cookies.some(
+      (c) =>
+        (c.name === 'IAM-ACCESS' || c.name === 'JSESSIONID' || c.name === 'CF_Authorization') &&
+        Boolean(c.value)
+    )
     const cookieHeader = cookies.map((c) => `${c.name}=${c.value}`).join('; ')
-    if (!cookieHeader) {
-      const retried = await tryAutoLoginAndRetry('尚未获取到站点 Cookie')
+    if (!cookieHeader || !hasAuthCookie) {
+      const retried = await tryAutoLoginAndRetry('尚未获取到站点认证 Cookie (IAM-ACCESS)')
       if (retried !== null) return retried
-      throw new Error(`站点 ${this.siteProfile.id} 尚未登录，无法获取 Cookie（请切换至该站点登录一次）`)
+      throw new Error(`站点 ${this.siteProfile.id} 尚未登录，无法获取认证 Cookie（请切换至该站点登录一次）`)
     }
 
     const controller = new AbortController()
@@ -2536,9 +2553,6 @@ export class Tab5Controller {
       } else if (resp.redirected && /login|auth/i.test(resp.url || '')) {
         mainAuthFailReason = '同步接口被重定向到登录页'
       } else {
-        if (!resp.ok) {
-          throw new Error(`HTTP ${resp.status}`)
-        }
         const rawText = await resp.text()
         const trimmed = (rawText || '').trim()
         if (!trimmed) {
@@ -2546,9 +2560,24 @@ export class Tab5Controller {
         } else if (trimmed.startsWith('<')) {
           mainAuthFailReason = '同步接口返回 HTML 页面 (疑似登录失效)'
         } else {
-          const json = JSON.parse(trimmed)
+          let json: any = null
+          try {
+            json = JSON.parse(trimmed)
+          } catch {
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
+            throw new Error(`接口返回非 JSON 内容 (HTTP ${resp.status})`)
+          }
           if (json && typeof json === 'object' && Number(json.code) === 401) {
             mainAuthFailReason = '同步接口返回 code=401'
+          } else if (
+            json &&
+            typeof json === 'object' &&
+            (resp.status === 403 || Number(json.code) === 403) &&
+            String(json.msg || '').toLowerCase() === 'deny'
+          ) {
+            mainAuthFailReason = '同步接口返回 403 Deny (登录态失效或无权限)'
+          } else if (!resp.ok) {
+            throw new Error(`HTTP ${resp.status}${json?.msg ? ` (${json.msg})` : ''}`)
           } else {
             return json
           }

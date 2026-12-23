@@ -539,7 +539,8 @@ export class Tab1AutoLoginManager {
     const profile = getTab1SiteProfile(siteId)
     try {
       const ses = session.fromPartition(profile.partition)
-      const cookies = await ses.cookies.get({ url: profile.allowedOrigin })
+      // 注意：新系统 IAM-ACCESS 的 Cookie path 是 /sys-admin，必须用 apiBase 查询（用 allowedOrigin 根路径会漏掉它！）
+      const cookies = await ses.cookies.get({ url: profile.apiBase })
       return cookies.some(
         (c) =>
           (c.name === 'IAM-ACCESS' || c.name === 'JSESSIONID' || c.name === 'CF_Authorization') &&
@@ -676,10 +677,11 @@ export class Tab1AutoLoginManager {
       const wc = view.webContents
 
       if (options.forceReload) {
-        // 遇到 401 时先清除已失效的认证 Cookie，再加载首页确保 SPA 跳转到登录页
+        // 遇到 401/403 时先清除已失效的认证 Cookie，再加载首页确保 SPA 跳转到登录页
+        // 注意：IAM-ACCESS 的 path 是 /sys-admin，必须用 profile.apiBase 才能查到并清除！
         try {
           const ses = session.fromPartition(profile.partition)
-          const oldCookies = await ses.cookies.get({ url: profile.allowedOrigin })
+          const oldCookies = await ses.cookies.get({ url: profile.apiBase })
           const fallbackHost = new URL(profile.allowedOrigin).host
           for (const c of oldCookies) {
             if (c.name === 'IAM-ACCESS' || c.name === 'JSESSIONID') {

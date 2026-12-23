@@ -824,11 +824,11 @@ export class Tab3Controller {
       } catch { }
     }
 
-    // 备用：从该站点独立的 Electron 持久化分区读取 Cookie 或使用默认 Cookie
+    // 备用：从该站点独立的 Electron 持久化分区读取 Cookie（必须用 apiUrl 才能匹配 path=/sys-admin 的 IAM-ACCESS）
     let cookieHeader = TAB1_FALLBACK_COOKIE
     try {
       const ses = session.fromPartition(profile.partition)
-      const cookies = await ses.cookies.get({ url: allowedOrigin })
+      const cookies = await ses.cookies.get({ url: apiUrl })
       if (cookies && cookies.length > 0) {
         const hasSession = cookies.some(
           (c) => c.name === 'JSESSIONID' || c.name === 'CF_Authorization' || c.name === 'IAM-ACCESS'
