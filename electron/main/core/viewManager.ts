@@ -221,6 +221,21 @@ export class ViewManager {
       },
     })
 
+    // 在浏览器网络层直接监听各站点独立分区的 HTTP 401（即使接口返回空响应体或由页面/脚本发出也能第一时间触发自动重登）
+    for (const siteId of ALLOWED_SITE_IDS) {
+      const profile = TAB1_SITE_PROFILES[siteId]
+      const ses = session.fromPartition(profile.partition)
+      ses.webRequest.onCompleted({ urls: [`${profile.apiBase}/*`] }, (details) => {
+        if (details.statusCode === 401 && this.autoLoginManager.isSiteReady(siteId)) {
+          void this.autoLoginManager.triggerAutoLogin(siteId, {
+            reason: '浏览器网络层检测到 HTTP 401',
+            forceReload: true,
+            ignoreBackoff: false,
+          })
+        }
+      })
+    }
+
     const getTab1SiteStatuses = () => ({
       '201': this.tab1Controllers['201'].getRunningSummary(),
       '106': this.tab1Controllers['106'].getRunningSummary(),

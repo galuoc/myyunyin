@@ -2410,14 +2410,14 @@ export class Tab5Controller {
       const loginRes = await this.autoLoginTrigger(reason)
       if (!loginRes.ok) {
         this.pushLog(false, `[${this.siteProfile.id}站点] 自动登录未成功：${loginRes.message}`)
-        throw new Error(`HTTP 401 Unauthorized（${loginRes.message}）`)
+        throw new Error(`${reason}（${loginRes.message}）`)
       }
       this.pushLog(true, `[${this.siteProfile.id}站点] 自动重新登录成功，重试同步请求`)
       return await this.requestTab1JsonOnce({ ...options, _retriedAfterLogin: true })
     }
 
     if (wc && currentUrl.startsWith(allowedOrigin)) {
-      let unauthorizedInPage = false
+      let pageAuthFailReason = ''
       try {
         const res = await wc.executeJavaScript(
           `(async function() {
@@ -2449,11 +2449,22 @@ export class Tab5Controller {
           }
               });
               if (resp.status === 401) {
-                return { __tab5Unauthorized: true, status: 401 };
+                return { __tab5AuthFail: '同步接口返回 401 Unauthorized' };
               }
-              const data = await resp.json();
+              if (resp.redirected && /login|auth/i.test(resp.url || '')) {
+                return { __tab5AuthFail: '同步接口被重定向到登录页' };
+              }
+              const rawText = await resp.text();
+              const trimmed = (rawText || '').trim();
+              if (!trimmed) {
+                return { __tab5AuthFail: '同步接口返回空响应 (HTTP ' + resp.status + ')' };
+              }
+              if (trimmed.startsWith('<')) {
+                return { __tab5AuthFail: '同步接口返回 HTML 页面 (疑似登录失效)' };
+              }
+              const data = JSON.parse(trimmed);
               if (data && typeof data === 'object' && Number(data.code) === 401) {
-                return { __tab5Unauthorized: true, status: 401, data };
+                return { __tab5AuthFail: '同步接口返回 code=401' };
               }
               return data;
             } finally {
@@ -2462,8 +2473,8 @@ export class Tab5Controller {
           })()`,
           true
         )
-        if (res && typeof res === 'object' && '__tab5Unauthorized' in res) {
-          unauthorizedInPage = true
+        if (res && typeof res === 'object' && typeof res.__tab5AuthFail === 'string') {
+          pageAuthFailReason = res.__tab5AuthFail
         } else {
           const wrongOrigin = !!(res && typeof res === 'object' && '__tab5WrongOrigin' in res)
           if (res && typeof res === 'object' && !wrongOrigin) {
@@ -2479,10 +2490,10 @@ export class Tab5Controller {
         }
       }
 
-      if (unauthorizedInPage) {
-        const retried = await tryAutoLoginAndRetry('同步接口返回 401 Unauthorized')
+      if (pageAuthFailReason) {
+        const retried = await tryAutoLoginAndRetry(pageAuthFailReason)
         if (retried !== null) return retried
-        throw new Error(`站点 ${this.siteProfile.id} 登录态已失效 (HTTP 401 Unauthorized)，请重新登录`)
+        throw new Error(`站点 ${this.siteProfile.id} ${pageAuthFailReason}，请重新登录`)
       }
     }
     if (options.noFallback) {
@@ -2500,7 +2511,7 @@ export class Tab5Controller {
 
     const controller = new AbortController()
     const timeout = setTimeout(() => controller.abort(), 45000)
-    let unauthorizedInMain = false
+    let mainAuthFailReason = ''
     try {
       const resp = await fetch(apiUrl, {
         method: options.method,
@@ -2521,26 +2532,36 @@ export class Tab5Controller {
             : undefined,
       })
       if (resp.status === 401) {
-        unauthorizedInMain = true
+        mainAuthFailReason = '同步接口返回 401 Unauthorized'
+      } else if (resp.redirected && /login|auth/i.test(resp.url || '')) {
+        mainAuthFailReason = '同步接口被重定向到登录页'
       } else {
         if (!resp.ok) {
           throw new Error(`HTTP ${resp.status}`)
         }
-        const json = await resp.json()
-        if (json && typeof json === 'object' && Number(json.code) === 401) {
-          unauthorizedInMain = true
+        const rawText = await resp.text()
+        const trimmed = (rawText || '').trim()
+        if (!trimmed) {
+          mainAuthFailReason = `同步接口返回空响应 (HTTP ${resp.status})`
+        } else if (trimmed.startsWith('<')) {
+          mainAuthFailReason = '同步接口返回 HTML 页面 (疑似登录失效)'
         } else {
-          return json
+          const json = JSON.parse(trimmed)
+          if (json && typeof json === 'object' && Number(json.code) === 401) {
+            mainAuthFailReason = '同步接口返回 code=401'
+          } else {
+            return json
+          }
         }
       }
     } finally {
       clearTimeout(timeout)
     }
 
-    if (unauthorizedInMain) {
-      const retried = await tryAutoLoginAndRetry('同步接口返回 401 Unauthorized')
+    if (mainAuthFailReason) {
+      const retried = await tryAutoLoginAndRetry(mainAuthFailReason)
       if (retried !== null) return retried
-      throw new Error('HTTP 401 Unauthorized')
+      throw new Error(mainAuthFailReason)
     }
   }
 
