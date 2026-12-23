@@ -92,6 +92,8 @@ export interface PersistedBrowserConfig {
   videoPointLastRunText?: string
   /** Tab 1 分站点独立脚本配置（201 / 106 各自独立开关、模板、任务与日志；旧版顶层字段仅迁移给 201） */
   tab1SiteConfigs?: Record<string, Tab1SitePersistedConfig>
+  /** Tab 1 隐秘自动登录凭据（201 / 106 分开存储，密码与谷歌验证码密钥经 safeStorage 加密，不回传渲染进程） */
+  tab1AutoLoginBySite?: Record<string, Tab1StoredAutoLoginConfig>
   // Tab 2 持久化状态
   tab2ScriptEnabled?: boolean
   tab2LastRunText?: string
@@ -149,6 +151,15 @@ export interface PersistedBrowserConfig {
   appLockHiddenTabs?: string[]
   appLockTimeoutMinutes?: number
   appLockLocked?: boolean
+}
+
+export interface Tab1StoredAutoLoginConfig {
+  enabled?: boolean
+  username?: string
+  passwordEnc?: string
+  passwordPlain?: string
+  totpSecretEnc?: string
+  totpSecretPlain?: string
 }
 
 export interface Tab5StoredAiConfig {

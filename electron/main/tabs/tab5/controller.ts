@@ -377,6 +377,7 @@ export class Tab5Controller {
   private tab1ViewGetter: () => WebContentsView | null
   private tokenResolver: () => Promise<string>
   private onStateChanged?: (siteId: Tab1SiteId) => void
+  private autoLoginTrigger?: (reason: string) => Promise<{ ok: boolean; message: string }>
   /** 投注充值比：按日期范围拉后台会员综合报表的任务（拉完缓存一会儿） */
   private betRatioJobs = new Map<string, BetRatioJob>()
   /** 已经提示过「超过 offset 上限」的桶（天|桶|条数），同一桶不重复提示 */
@@ -551,6 +552,8 @@ export class Tab5Controller {
       siteProfile?: Tab1SiteProfile
       onStateChanged?: (siteId: Tab1SiteId) => void
       otherSiteSummaryGetter?: () => Tab5SiteSyncSummary | undefined
+      /** 遇到 401 Unauthorized / Cookie 失效时自动触发该站点的自动登录 */
+      autoLoginTrigger?: (reason: string) => Promise<{ ok: boolean; message: string }>
       /** 只给窗口 6 调后台接口用（打包隐藏了 Tab5 时）：不跑定时任务、不自动同步 */
       backendOnly?: boolean
     }
@@ -561,6 +564,7 @@ export class Tab5Controller {
     this.tokenResolver = tokenResolver || (async () => '')
     this.onStateChanged = options?.onStateChanged
     this.otherSiteSummaryGetter = options?.otherSiteSummaryGetter
+    this.autoLoginTrigger = options?.autoLoginTrigger
     const dbPath = path.join(app.getPath('userData'), this.siteProfile.dbFileName)
     this.db = new Tab5Database(dbPath)
 
@@ -2391,6 +2395,7 @@ export class Tab5Controller {
     method: 'GET' | 'POST'
     body?: any
     noFallback?: boolean
+    _retriedAfterLogin?: boolean
   }): Promise<any> {
     const allowedOrigin = this.siteProfile.allowedOrigin
     const apiUrl = this.siteProfile.apiBase + options.pathnameAndSearch
@@ -2399,7 +2404,20 @@ export class Tab5Controller {
     const wc = view && !view.webContents.isDestroyed() ? view.webContents : null
     const currentUrl = wc?.getURL() || ''
 
+    const tryAutoLoginAndRetry = async (reason: string): Promise<any | null> => {
+      if (options._retriedAfterLogin || !this.autoLoginTrigger) return null
+      this.pushLog(true, `[${this.siteProfile.id}站点] ${reason}，尝试自动重新登录...`)
+      const loginRes = await this.autoLoginTrigger(reason)
+      if (!loginRes.ok) {
+        this.pushLog(false, `[${this.siteProfile.id}站点] 自动登录未成功：${loginRes.message}`)
+        throw new Error(`HTTP 401 Unauthorized（${loginRes.message}）`)
+      }
+      this.pushLog(true, `[${this.siteProfile.id}站点] 自动重新登录成功，重试同步请求`)
+      return await this.requestTab1JsonOnce({ ...options, _retriedAfterLogin: true })
+    }
+
     if (wc && currentUrl.startsWith(allowedOrigin)) {
+      let unauthorizedInPage = false
       try {
         const res = await wc.executeJavaScript(
           `(async function() {
@@ -2430,24 +2448,41 @@ export class Tab5Controller {
             : 'undefined'
           }
               });
-              return await resp.json();
+              if (resp.status === 401) {
+                return { __tab5Unauthorized: true, status: 401 };
+              }
+              const data = await resp.json();
+              if (data && typeof data === 'object' && Number(data.code) === 401) {
+                return { __tab5Unauthorized: true, status: 401, data };
+              }
+              return data;
             } finally {
               clearTimeout(timer);
             }
           })()`,
           true
         )
-        const wrongOrigin = !!(res && typeof res === 'object' && '__tab5WrongOrigin' in res)
-        if (res && typeof res === 'object' && !wrongOrigin) {
-          return res
+        if (res && typeof res === 'object' && '__tab5Unauthorized' in res) {
+          unauthorizedInPage = true
+        } else {
+          const wrongOrigin = !!(res && typeof res === 'object' && '__tab5WrongOrigin' in res)
+          if (res && typeof res === 'object' && !wrongOrigin) {
+            return res
+          }
+          // 域名不对时请求没有发出：noFallback 走下面的「请先切到站点」提示，其余改用 Cookie 请求
+          if (options.noFallback && !wrongOrigin) throw new Error('后台没有返回 JSON')
         }
-        // 域名不对时请求没有发出：noFallback 走下面的「请先切到站点」提示，其余改用 Cookie 请求
-        if (options.noFallback && !wrongOrigin) throw new Error('后台没有返回 JSON')
       } catch (err: any) {
         // fallback to session cookie fetch
         if (options.noFallback) {
           throw new Error(`请求结果未知（${err?.message || err}），请到后台核对是否已经生效，不要直接重试`)
         }
+      }
+
+      if (unauthorizedInPage) {
+        const retried = await tryAutoLoginAndRetry('同步接口返回 401 Unauthorized')
+        if (retried !== null) return retried
+        throw new Error(`站点 ${this.siteProfile.id} 登录态已失效 (HTTP 401 Unauthorized)，请重新登录`)
       }
     }
     if (options.noFallback) {
@@ -2458,11 +2493,14 @@ export class Tab5Controller {
     const cookies = await ses.cookies.get({ url: allowedOrigin })
     const cookieHeader = cookies.map((c) => `${c.name}=${c.value}`).join('; ')
     if (!cookieHeader) {
+      const retried = await tryAutoLoginAndRetry('尚未获取到站点 Cookie')
+      if (retried !== null) return retried
       throw new Error(`站点 ${this.siteProfile.id} 尚未登录，无法获取 Cookie（请切换至该站点登录一次）`)
     }
 
     const controller = new AbortController()
     const timeout = setTimeout(() => controller.abort(), 45000)
+    let unauthorizedInMain = false
     try {
       const resp = await fetch(apiUrl, {
         method: options.method,
@@ -2482,12 +2520,27 @@ export class Tab5Controller {
             ? JSON.stringify(options.body)
             : undefined,
       })
-      if (!resp.ok) {
-        throw new Error(`HTTP ${resp.status}`)
+      if (resp.status === 401) {
+        unauthorizedInMain = true
+      } else {
+        if (!resp.ok) {
+          throw new Error(`HTTP ${resp.status}`)
+        }
+        const json = await resp.json()
+        if (json && typeof json === 'object' && Number(json.code) === 401) {
+          unauthorizedInMain = true
+        } else {
+          return json
+        }
       }
-      return await resp.json()
     } finally {
       clearTimeout(timeout)
+    }
+
+    if (unauthorizedInMain) {
+      const retried = await tryAutoLoginAndRetry('同步接口返回 401 Unauthorized')
+      if (retried !== null) return retried
+      throw new Error('HTTP 401 Unauthorized')
     }
   }
 

@@ -80,6 +80,24 @@ contextBridge.exposeInMainWorld('browserAPI', {
       ipcRenderer.invoke('tab1:vip-run-update', input),
     vipStopUpdate: () => ipcRenderer.invoke('tab1:vip-stop-update'),
     vipClear: () => ipcRenderer.invoke('tab1:vip-clear'),
+    autoLoginGetState: () => ipcRenderer.invoke('tab1:auto-login-get-state'),
+    autoLoginSave: (input: any) => ipcRenderer.invoke('tab1:auto-login-save', input),
+    autoLoginPreviewTotp: (input: { siteId?: '201' | '106'; rawSecret?: string }) =>
+      ipcRenderer.invoke('tab1:auto-login-preview-totp', input),
+    autoLoginTest: (input: { siteId: '201' | '106'; forceReload?: boolean }) =>
+      ipcRenderer.invoke('tab1:auto-login-test', input),
+    autoLoginSetDialogOpen: (open: boolean) =>
+      ipcRenderer.invoke('tab1:auto-login-set-dialog-open', open),
+    onAutoLoginState: (callback: (state: any) => void) => {
+      const listener = (_: any, state: any) => callback(state)
+      ipcRenderer.on('tab1:auto-login-state', listener)
+      return () => ipcRenderer.off('tab1:auto-login-state', listener)
+    },
+    onOpenAutoLoginSettings: (callback: () => void) => {
+      const listener = () => callback()
+      ipcRenderer.on('tab1:open-auto-login-settings', listener)
+      return () => ipcRenderer.off('tab1:open-auto-login-settings', listener)
+    },
     runTaskNow: (mode: 'apply' | 'restore') => ipcRenderer.invoke('tab1:run-now', mode),
     clearLogs: () => ipcRenderer.invoke('tab1:clear-logs'),
     onStateUpdated: (callback: (state: any) => void) => {

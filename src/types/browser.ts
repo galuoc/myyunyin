@@ -140,6 +140,29 @@ export interface Tab1SiteScriptStatus {
   labels: string[]
 }
 
+export interface Tab1AutoLoginSiteState {
+  siteId: Tab1SiteId
+  label: string
+  enabled: boolean
+  username: string
+  hasPassword: boolean
+  hasTotpSecret: boolean
+  isLoggingIn: boolean
+  lastLoginText: string
+  lastError: string
+}
+
+export interface Tab1AutoLoginSaveInput {
+  siteId: Tab1SiteId
+  enabled?: boolean
+  username?: string
+  password?: string
+  clearPassword?: boolean
+  totpSecret?: string
+  clearTotpSecret?: boolean
+  clearAll?: boolean
+}
+
 export interface Tab1ScriptState {
   activeSiteId?: Tab1SiteId
   siteScriptStatuses?: Record<Tab1SiteId, Tab1SiteScriptStatus>

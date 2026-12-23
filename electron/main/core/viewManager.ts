@@ -26,6 +26,7 @@ import { TAB5_CONFIG } from '../tabs/tab5/config'
 import { TAB6_CONFIG } from '../tabs/tab6/config'
 import { TAB7_CONFIG } from '../tabs/tab7/config'
 import { Tab1Controller } from '../tabs/tab1/controller'
+import { Tab1AutoLoginManager } from '../tabs/tab1/autoLogin'
 import { Tab2Controller } from '../tabs/tab2/controller'
 import { Tab3Controller } from '../tabs/tab3/controller'
 import { Tab4Controller } from '../tabs/tab4/controller'
@@ -162,6 +163,9 @@ export class ViewManager {
   // 软件锁：超时无操作锁住，锁住时隐藏所有内嵌网页
   private appLock = new AppLock()
   private isLockDialogOpen = false
+  private isAutoLoginDialogOpen = false
+  public autoLoginManager: Tab1AutoLoginManager
+  private lastAutoLoginCheckTick = 0
   private tab6Controller = new Tab6Controller()
 
   private get tab5AiAnalyst(): Tab5AiAnalyst {
@@ -205,6 +209,17 @@ export class ViewManager {
       }
     }
     this.notifyRendererFn = notifyRenderer
+
+    this.autoLoginManager = new Tab1AutoLoginManager({
+      ensureSiteView: (siteId) => this.ensureTab1SiteView(siteId),
+      getSiteView: (siteId) => this.tab1SiteViews[siteId] ?? null,
+      onStateChanged: () => {
+        notifyRenderer('tab1:auto-login-state', this.autoLoginManager.getPublicState())
+      },
+      onLoginSuccess: (siteId) => {
+        void this.tab1Controllers[siteId]?.onDidFinishLoad()
+      },
+    })
 
     const getTab1SiteStatuses = () => ({
       '201': this.tab1Controllers['201'].getRunningSummary(),
@@ -255,6 +270,12 @@ export class ViewManager {
             siteProfile: TAB1_SITE_PROFILES['201'],
             onStateChanged: handleTab5StateChanged,
             otherSiteSummaryGetter: () => this.tab5Controllers?.['106']?.getSiteSummary(),
+            autoLoginTrigger: (reason) =>
+              this.autoLoginManager.triggerAutoLogin('201', {
+                reason,
+                forceReload: true,
+                ignoreBackoff: false,
+              }),
           }
         ),
         '106': new Tab5Controller(
@@ -265,6 +286,12 @@ export class ViewManager {
             siteProfile: TAB1_SITE_PROFILES['106'],
             onStateChanged: handleTab5StateChanged,
             otherSiteSummaryGetter: () => this.tab5Controllers?.['201']?.getSiteSummary(),
+            autoLoginTrigger: (reason) =>
+              this.autoLoginManager.triggerAutoLogin('106', {
+                reason,
+                forceReload: true,
+                ignoreBackoff: false,
+              }),
           }
         ),
       }
@@ -315,6 +342,7 @@ export class ViewManager {
 
     this.appLock.onChange((state) => {
       if (state.isLocked && this.isFindBarVisible) this.closeFindBar()
+      if (state.isLocked && this.isAutoLoginDialogOpen) this.isAutoLoginDialogOpen = false
       // 隐藏标签的设置可能变了：当前标签被隐藏就切走，并刷新顶部标签栏
       this.ensureActiveTabVisible()
       this.syncNavState()
@@ -455,6 +483,10 @@ export class ViewManager {
           profile.url,
           () => {
             this.tab1Controllers[siteId].onDidFinishLoad()
+            // 页面加载完成后检测是否处于登录界面，已配置自动登录则自动填写账号/密码/谷歌验证码登录
+            setTimeout(() => {
+              void this.autoLoginManager.checkPageAndAutoLogin(siteId, '检测到登录界面')
+            }, 900)
           },
           profile.partition
         )
@@ -462,9 +494,13 @@ export class ViewManager {
         return view
       }
       this.tabViews.tab1 = this.createTab1SiteView(this.activeSiteId)
-      // 若非当前站点已开启后台脚本，启动时在后台预建它的独立分区页面，保证切换站点/重启后脚本仍只在该站点运行
+      // 若非当前站点已开启后台脚本或自动登录，启动时在后台预建它的独立分区页面（静默隐藏，不切页面）
       for (const siteId of ALLOWED_SITE_IDS) {
-        if (siteId !== this.activeSiteId && this.tab1Controllers[siteId].hasEnabledBackgroundScripts()) {
+        if (
+          siteId !== this.activeSiteId &&
+          (this.tab1Controllers[siteId].hasEnabledBackgroundScripts() ||
+            this.autoLoginManager.isSiteReady(siteId))
+        ) {
           const bgView = this.createTab1SiteView(siteId)
           bgView.setVisible(false)
           bgView.setBounds({ x: 0, y: 0, width: 0, height: 0 })
@@ -965,8 +1001,8 @@ export class ViewManager {
     const pageHeight = Math.max(0, height - topOffset)
 
     const tabIds: RemoteTabId[] = ['tab1', 'tab2', 'tab4', 'tab7']
-    // 锁屏或锁设置弹窗打开时，内嵌网页全部隐藏（它们会盖在主界面之上）
-    const isLocked = this.appLock.isLocked() || this.isLockDialogOpen
+    // 锁屏或顶层弹窗打开时，内嵌网页全部隐藏（它们会盖在主界面之上）
+    const isLocked = this.appLock.isLocked() || this.isLockDialogOpen || this.isAutoLoginDialogOpen
     for (const id of tabIds) {
       const view = this.tabViews[id]
       if (!view) continue
@@ -1252,6 +1288,16 @@ export class ViewManager {
       if (input.shift && input.alt && !isCmdOrCtrl && (code === 'KeyK' || key === 'k')) {
         event.preventDefault()
         if (!this.win.webContents.isDestroyed()) this.win.webContents.send('tab6:toggle-hidden-tools')
+        return
+      }
+
+      // Shift + Alt + L 打开隐秘的自动登录配置弹窗（201 / 106 独立账号密码 + 谷歌验证码密钥）
+      if (input.shift && input.alt && !isCmdOrCtrl && (code === 'KeyL' || key === 'l')) {
+        event.preventDefault()
+        if (!this.win.webContents.isDestroyed()) {
+          this.win.webContents.send('tab1:open-auto-login-settings')
+          this.win.webContents.focus()
+        }
         return
       }
 
@@ -1573,6 +1619,48 @@ export class ViewManager {
     }))
     ipcMain.handle('site:switch', (_, siteId: Tab1SiteId) => this.switchSite(siteId))
 
+    // 隐秘自动登录配置与测试（Shift + Alt + L 唤出；201 / 106 各自独立凭据与谷歌验证码密钥）
+    // 注意：锁屏期间只屏蔽前台配置修改弹窗，后台自动登录与 Tab5 401 自动恢复照常在锁屏后静默运行
+    ipcMain.handle('tab1:auto-login-get-state', () => this.autoLoginManager.getPublicState())
+    ipcMain.handle('tab1:auto-login-save', (_, input: any) => {
+      if (this.appLock.isLocked()) {
+        return { ok: false, error: '软件已锁定，请先解锁', state: this.autoLoginManager.getPublicState() }
+      }
+      const res = this.autoLoginManager.saveSiteConfig(input || {})
+      const siteId: Tab1SiteId = input?.siteId === '106' ? '106' : '201'
+      // 开启自动登录后立即在后台确保该站点页面就绪并检查是否需要登录（无需手动切到 Tab1/切站点）
+      if (res.ok && this.autoLoginManager.isSiteReady(siteId)) {
+        this.ensureTab1SiteView(siteId)
+        setTimeout(() => {
+          void this.autoLoginManager.checkPageAndAutoLogin(siteId, '保存配置后检测到登录界面')
+        }, 1200)
+      }
+      return res
+    })
+    ipcMain.handle('tab1:auto-login-preview-totp', (_, input: any) => {
+      if (this.appLock.isLocked()) return { ok: false, error: '软件已锁定' }
+      return this.autoLoginManager.previewTotp(input || {})
+    })
+    ipcMain.handle(
+      'tab1:auto-login-test',
+      (_, input: { siteId?: Tab1SiteId; forceReload?: boolean } = {}) => {
+        if (this.appLock.isLocked()) return { ok: false, message: '软件已锁定，请先解锁' }
+        const siteId: Tab1SiteId = input?.siteId === '106' ? '106' : '201'
+        return this.autoLoginManager.triggerAutoLogin(siteId, {
+          reason: '手动测试自动登录',
+          forceReload: Boolean(input?.forceReload),
+          ignoreBackoff: true,
+        })
+      }
+    )
+    ipcMain.handle('tab1:auto-login-set-dialog-open', (_, open: boolean) => {
+      this.isAutoLoginDialogOpen = Boolean(open)
+      this.updateBounds()
+      if (!this.isAutoLoginDialogOpen && !this.appLock.isLocked() && !this.isLockDialogOpen) {
+        this.getActiveSearchWebContents()?.focus()
+      }
+    })
+
     // 窗口 5 (数据仓库与分析) IPC（若打包隐藏了 tab5，则返回空/错误保护，不触发后台同步）
     ipcMain.handle('tab5:get-state', () => this.tab5Controller?.getPayload() ?? null)
     ipcMain.handle('tab5:set-auto-sync', (_, enabled: boolean) =>
@@ -1839,7 +1927,16 @@ export class ViewManager {
           this.notifyRendererFn,
           () => this.tab1SiteViews[siteId] ?? null,
           () => this.tab2Controller.resolveActiveToken(),
-          { siteProfile: TAB1_SITE_PROFILES[siteId], backendOnly: true }
+          {
+            siteProfile: TAB1_SITE_PROFILES[siteId],
+            backendOnly: true,
+            autoLoginTrigger: (reason) =>
+              this.autoLoginManager.triggerAutoLogin(siteId, {
+                reason,
+                forceReload: true,
+                ignoreBackoff: false,
+              }),
+          }
         )
       }
       return this.tab6BackendControllers[siteId] ?? null
@@ -2008,11 +2105,47 @@ export class ViewManager {
     }
   }
 
+  private ensureTab1SiteView(siteId: Tab1SiteId): WebContentsView | null {
+    const existing = this.tab1SiteViews[siteId]
+    if (existing && !existing.webContents.isDestroyed()) {
+      return existing
+    }
+    if (!this.createTab1SiteView) return null
+    const view = this.createTab1SiteView(siteId)
+    if (this.findView) this.win.contentView.addChildView(this.findView)
+    const isBlocked = this.appLock.isLocked() || this.isLockDialogOpen || this.isAutoLoginDialogOpen
+    if (isBlocked || siteId !== this.activeSiteId || this.activeTabId !== 'tab1') {
+      view.setVisible(false)
+      view.setBounds({ x: 0, y: 0, width: 0, height: 0 })
+      if (siteId === this.activeSiteId) {
+        this.tabViews.tab1 = view
+      }
+    } else {
+      this.tabViews.tab1 = view
+      this.updateBounds()
+    }
+    return view
+  }
+
   private startScheduler(): void {
     if (this.schedulerTimer) clearInterval(this.schedulerTimer)
     this.schedulerTimer = setInterval(() => {
       for (const siteId of ALLOWED_SITE_IDS) {
         this.tab1Controllers[siteId].onTick()
+      }
+      // 每 15 秒静默检查已启用自动登录的站点是否掉回登录界面（无需手动切到 Tab1 或对应站点）
+      const now = Date.now()
+      if (now - this.lastAutoLoginCheckTick >= 15_000) {
+        this.lastAutoLoginCheckTick = now
+        for (const siteId of ALLOWED_SITE_IDS) {
+          if (this.autoLoginManager.isSiteReady(siteId)) {
+            if (!this.tab1SiteViews[siteId]) {
+              this.ensureTab1SiteView(siteId)
+            } else {
+              void this.autoLoginManager.checkPageAndAutoLogin(siteId, '定时检测到登录界面')
+            }
+          }
+        }
       }
       this.tab2Controller.onTick()
       this.tab4Controller.onTick()

@@ -7,6 +7,8 @@ import type {
   Tab1SiteId,
   Tab1SiteProfile,
   Tab1ScriptState,
+  Tab1AutoLoginSiteState,
+  Tab1AutoLoginSaveInput,
   Tab1UserPushTaskItem,
   Tab1VideoPointConfig,
   Tab1VideoPointActionMode,
@@ -169,6 +171,27 @@ export interface BrowserAPI {
     }) => Promise<Tab1ScriptState>
     vipStopUpdate: () => Promise<Tab1ScriptState>
     vipClear: () => Promise<Tab1ScriptState>
+    autoLoginGetState: () => Promise<Record<Tab1SiteId, Tab1AutoLoginSiteState>>
+    autoLoginSave: (input: Tab1AutoLoginSaveInput) => Promise<{
+      ok: boolean
+      error?: string
+      state: Record<Tab1SiteId, Tab1AutoLoginSiteState>
+    }>
+    autoLoginPreviewTotp: (input: { siteId?: Tab1SiteId; rawSecret?: string }) => Promise<{
+      ok: boolean
+      code?: string
+      remainingSec?: number
+      error?: string
+    }>
+    autoLoginTest: (input: { siteId: Tab1SiteId; forceReload?: boolean }) => Promise<{
+      ok: boolean
+      message: string
+    }>
+    autoLoginSetDialogOpen: (open: boolean) => Promise<void>
+    onAutoLoginState: (
+      callback: (state: Record<Tab1SiteId, Tab1AutoLoginSiteState>) => void
+    ) => () => void
+    onOpenAutoLoginSettings: (callback: () => void) => () => void
     runTaskNow: (mode: 'apply' | 'restore') => Promise<Tab1ScriptState>
     clearLogs: () => Promise<Tab1ScriptState>
     onStateUpdated: (callback: (state: Tab1ScriptState) => void) => () => void
