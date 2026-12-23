@@ -2463,19 +2463,8 @@ export class Tab5Controller {
                 return { __tab5AuthFail: '同步接口返回 HTML 页面 (疑似登录失效)' };
               }
               const data = JSON.parse(trimmed);
-              if (
-                data &&
-                typeof data === 'object' &&
-                (Number(data.code) === 401 ||
-                  ((resp.status === 403 || Number(data.code) === 403) &&
-                    String(data.msg || '').toLowerCase() === 'deny'))
-              ) {
-                return {
-                  __tab5AuthFail:
-                    Number(data.code) === 401
-                      ? '同步接口返回 code=401'
-                      : '同步接口返回 403 Deny (登录态缺失或失效)',
-                };
+              if (data && typeof data === 'object' && Number(data.code) === 401) {
+                return { __tab5AuthFail: '同步接口返回 code=401' };
               }
               return data;
             } finally {
@@ -2569,13 +2558,6 @@ export class Tab5Controller {
           }
           if (json && typeof json === 'object' && Number(json.code) === 401) {
             mainAuthFailReason = '同步接口返回 code=401'
-          } else if (
-            json &&
-            typeof json === 'object' &&
-            (resp.status === 403 || Number(json.code) === 403) &&
-            String(json.msg || '').toLowerCase() === 'deny'
-          ) {
-            mainAuthFailReason = '同步接口返回 403 Deny (登录态失效或无权限)'
           } else if (!resp.ok) {
             throw new Error(`HTTP ${resp.status}${json?.msg ? ` (${json.msg})` : ''}`)
           } else {

@@ -164,6 +164,7 @@ export class ViewManager {
   private appLock = new AppLock()
   private isLockDialogOpen = false
   private isAutoLoginDialogOpen = false
+  private lastAutoLoginToggleTime = 0
   public autoLoginManager: Tab1AutoLoginManager
   private lastAutoLoginCheckTick = 0
   private tab6Controller = new Tab6Controller()
@@ -1175,13 +1176,31 @@ export class ViewManager {
         }
       })
     } catch {}
+    // 隐秘自动登录弹窗快捷键：Shift + Alt + A（避开 macOS 中文输入法自带的 Shift+Option+L「查找输入码」）
+    try {
+      globalShortcut.register('Shift+Alt+A', () => {
+        this.toggleAutoLoginSettingsDialog()
+      })
+    } catch {}
   }
 
   private unregisterGlobalTabShortcuts(): void {
     try {
       globalShortcut.unregister('CommandOrControl+`')
       globalShortcut.unregister('CommandOrControl+Shift+`')
+      globalShortcut.unregister('Shift+Alt+A')
     } catch {}
+  }
+
+  public toggleAutoLoginSettingsDialog(): void {
+    if (this.win.isDestroyed() || this.appLock.isLocked()) return
+    const now = Date.now()
+    if (now - this.lastAutoLoginToggleTime < 250) return
+    this.lastAutoLoginToggleTime = now
+    if (!this.win.webContents.isDestroyed()) {
+      this.win.webContents.send('tab1:open-auto-login-settings')
+      this.win.webContents.focus()
+    }
   }
 
   public toggleToolbar(): void {
@@ -1306,13 +1325,15 @@ export class ViewManager {
         return
       }
 
-      // Shift + Alt + L 打开隐秘的自动登录配置弹窗（201 / 106 独立账号密码 + 谷歌验证码密钥）
-      if (input.shift && input.alt && !isCmdOrCtrl && (code === 'KeyL' || key === 'l')) {
+      // Shift + Alt + A（macOS 为 Shift + Option + A，可能输出字符 Å/å）打开隐秘自动登录配置弹窗
+      if (
+        input.shift &&
+        input.alt &&
+        !isCmdOrCtrl &&
+        (code === 'KeyA' || key === 'a' || key === 'å')
+      ) {
         event.preventDefault()
-        if (!this.win.webContents.isDestroyed()) {
-          this.win.webContents.send('tab1:open-auto-login-settings')
-          this.win.webContents.focus()
-        }
+        this.toggleAutoLoginSettingsDialog()
         return
       }
 
@@ -1674,6 +1695,9 @@ export class ViewManager {
       if (!this.isAutoLoginDialogOpen && !this.appLock.isLocked() && !this.isLockDialogOpen) {
         this.getActiveSearchWebContents()?.focus()
       }
+    })
+    ipcMain.on('tab1:request-open-auto-login', () => {
+      this.toggleAutoLoginSettingsDialog()
     })
 
     // 窗口 5 (数据仓库与分析) IPC（若打包隐藏了 tab5，则返回空/错误保护，不触发后台同步）

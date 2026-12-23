@@ -102,7 +102,7 @@ onUnmounted(() => {
   <!-- 软件锁：锁屏层与设置弹窗（Shift+Alt+P）；锁住或弹窗时底下界面不可操作 -->
   <AppLockLayer :tab-titles="navState.tabTitles" @blocking="isLockBlocking = $event" />
 
-  <!-- 隐秘自动登录配置弹窗（Shift+Alt+L 唤出，界面无入口） -->
+  <!-- 隐秘自动登录配置弹窗（Shift+Alt+A 唤出，界面无入口） -->
   <AutoLoginModal @blocking="isAutoLoginBlocking = $event" />
 
   <div class="app-shell" :inert="isLockBlocking || isAutoLoginBlocking || undefined">
