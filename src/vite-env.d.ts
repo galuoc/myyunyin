@@ -188,6 +188,7 @@ export interface BrowserAPI {
       message: string
     }>
     autoLoginSetDialogOpen: (open: boolean) => Promise<void>
+    autoLoginRequestOpen: () => void
     onAutoLoginState: (
       callback: (state: Record<Tab1SiteId, Tab1AutoLoginSiteState>) => void
     ) => () => void

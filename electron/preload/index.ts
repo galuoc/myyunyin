@@ -88,6 +88,7 @@ contextBridge.exposeInMainWorld('browserAPI', {
       ipcRenderer.invoke('tab1:auto-login-test', input),
     autoLoginSetDialogOpen: (open: boolean) =>
       ipcRenderer.invoke('tab1:auto-login-set-dialog-open', open),
+    autoLoginRequestOpen: () => ipcRenderer.send('tab1:request-open-auto-login'),
     onAutoLoginState: (callback: (state: any) => void) => {
       const listener = (_: any, state: any) => callback(state)
       ipcRenderer.on('tab1:auto-login-state', listener)

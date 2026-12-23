@@ -232,6 +232,23 @@ function getSiteScriptSummary(siteId: '201' | '106') {
   return state.value.siteScriptStatuses?.[siteId] || { runningCount: 0, labels: [] }
 }
 
+// 隐秘备用入口：1.5 秒内连点 5 次「后台站点切换」标题唤出自动登录配置弹窗（防止系统/输入法占用快捷键）
+let secretClickCount = 0
+let secretClickResetTimer: number | null = null
+function handleSecretTitleClick() {
+  secretClickCount++
+  if (secretClickResetTimer !== null) clearTimeout(secretClickResetTimer)
+  if (secretClickCount >= 5) {
+    secretClickCount = 0
+    window.browserAPI.tab1.autoLoginRequestOpen?.()
+    return
+  }
+  secretClickResetTimer = window.setTimeout(() => {
+    secretClickCount = 0
+    secretClickResetTimer = null
+  }, 1500)
+}
+
 const nowTick = ref(Date.now())
 let timer: number | null = null
 let offListener: (() => void) | null = null
@@ -690,7 +707,7 @@ onUnmounted(() => {
     <!-- 站点环境切换（201 / 106 独立脚本、独立账号、独立库） -->
     <div class="site-switch-card">
       <div class="site-switch-header">
-        <span class="site-switch-title">🌐 后台站点切换</span>
+        <span class="site-switch-title" @click="handleSecretTitleClick">🌐 后台站点切换</span>
         <span class="site-switch-badge" :class="activeSiteId === '106' ? 'site-106' : 'site-201'">
           {{ activeSiteId === '106' ? '当前: 106 (106124)' : '当前: 201 (106001)' }}
         </span>
