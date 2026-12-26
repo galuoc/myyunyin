@@ -772,7 +772,7 @@ export interface AppLockState {
   hiddenTabs: TabId[]
 }
 
-export type Tab5AiProvider = 'openai' | 'claude'
+export type Tab5AiProvider = 'openai' | 'claude' | 'codex'
 /** 推理强度（低 / 中 / 高 / 最高） */
 export type Tab5AiEffort = 'low' | 'medium' | 'high' | 'max'
 
@@ -781,12 +781,18 @@ export interface Tab5AiPublicConfig {
   baseUrl: string
   model: string
   claudeModel: string
+  /** 本机 Codex 模型，空 = Codex 默认 */
+  codexModel: string
+  /** codex.exe 路径，空 = 自动找 */
+  codexPath: string
   extraNotes: string
   effort: Tab5AiEffort
   hasApiKey: boolean
   apiKeyMasked: string
   hasClaudeKey: boolean
   claudeKeyMasked: string
+  codexLoggedIn: boolean
+  codexExe: string
 }
 
 export interface Tab5LocalAiConfig {

@@ -150,6 +150,7 @@ function build(db: DatabaseSync, siteId: string, currency: string, D: string): S
   const prev = addDays(D, -1)
   const lastWeek = addDays(D, -7)
   const base7 = Array.from({ length: 7 }, (_, i) => addDays(D, -2 - i)) // D-2 ~ D-8
+  const next = addDays(D, 1)
   const ops = readOpRows(db, addDays(D, -8), D)
   const cur = ops.get(D)
   if (!cur) return null
@@ -284,15 +285,17 @@ function build(db: DatabaseSync, siteId: string, currency: string, D: string): S
   try {
     const rows = db
       .prepare(
-        `SELECT task_name AS t,
-                SUM(CASE WHEN event_date = ? THEN prize_amount ELSE 0 END) AS amt,
-                SUM(CASE WHEN event_date = ? THEN 1 ELSE 0 END) AS n,
-                SUM(CASE WHEN event_date < ? THEN prize_amount ELSE 0 END) AS bamt
-         FROM rewards
-         WHERE event_date BETWEEN ? AND ? AND +is_claimed = 1 AND COALESCE(is_test, 0) = 0  -- +is_claimed：强制按日期索引，否则会扫全部已领取彩金
-         GROUP BY task_name ORDER BY amt DESC LIMIT 10`
+        // 按领取时间算日期（和后台日报一致），测试账号看会员表（彩金表的 is_test 一直是 0）
+        `SELECT r.task_name AS t,
+                SUM(CASE WHEN r.get_time >= ? THEN r.prize_amount ELSE 0 END) AS amt,
+                SUM(CASE WHEN r.get_time >= ? THEN 1 ELSE 0 END) AS n,
+                SUM(CASE WHEN r.get_time < ? THEN r.prize_amount ELSE 0 END) AS bamt
+         FROM rewards r
+         WHERE r.is_claimed = 1 AND r.get_time >= ? AND r.get_time < ?
+           AND NOT EXISTS (SELECT 1 FROM users tu WHERE tu.user_id = r.user_id AND tu.is_test = 1)
+         GROUP BY r.task_name ORDER BY amt DESC LIMIT 10`
       )
-      .all(D, D, prev, base7[base7.length - 1], D) as any[]
+      .all(D, D, prev, base7[base7.length - 1], next) as any[]
     if (rows.length) {
       out.push(``, `## 5. 彩金按活动（已领取，本地明细，前 10）`)
       out.push(`活动 | 当天领取 | 人次 | 前7天日均 | 较均值`)

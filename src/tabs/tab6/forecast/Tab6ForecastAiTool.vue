@@ -39,8 +39,16 @@ interface Msg {
 
 // ===== AI 设置（只显示，在窗口 5 改；连远程时是对方电脑的） =====
 const aiCfg = ref<(Partial<Tab5AiPublicConfig> & { remote: boolean; error?: string }) | null>(null)
-const curModel = computed(() => (aiCfg.value?.provider === 'claude' ? aiCfg.value?.claudeModel : aiCfg.value?.model) || '')
-const hasKey = computed(() => (aiCfg.value?.provider === 'claude' ? aiCfg.value?.hasClaudeKey : aiCfg.value?.hasApiKey) ?? false)
+const curModel = computed(() =>
+  aiCfg.value?.provider === 'codex'
+    ? `本机 Codex ${aiCfg.value?.codexModel || ''}`.trim()
+    : (aiCfg.value?.provider === 'claude' ? aiCfg.value?.claudeModel : aiCfg.value?.model) || ''
+)
+const hasKey = computed(() =>
+  aiCfg.value?.provider === 'codex'
+    ? !!aiCfg.value?.codexLoggedIn
+    : ((aiCfg.value?.provider === 'claude' ? aiCfg.value?.hasClaudeKey : aiCfg.value?.hasApiKey) ?? false)
+)
 const providerLabel = computed(() => PROVIDERS.find((p) => p.id === aiCfg.value?.provider)?.label ?? '')
 const effortLabel = computed(() => EFFORT_OPTIONS.find((e) => e.id === aiCfg.value?.effort)?.label.replace(/（.*）/, '') ?? '高')
 const modelLabel = (id?: string) => ALL_PRESETS.find((m) => m.id === id)?.label || id || ''
@@ -268,7 +276,7 @@ function onKey(e: KeyboardEvent) {
             <b :title="effortNoteOf(curModel)">{{ effortLabel }}</b>
             （{{ aiCfg.remote ? '在对方电脑' : '在' }}窗口 5「AI 数据分析」接口设置里改）
           </span>
-          <span v-if="!hasKey" class="fc-hint fc-bad">{{ aiCfg.remote ? '对方电脑' : '本机' }}还没填 {{ aiCfg.provider === 'claude' ? 'Claude' : 'OpenAI' }} API Key</span>
+          <span v-if="!hasKey" class="fc-hint fc-bad">{{ aiCfg.remote ? '对方电脑' : '本机' }}{{ aiCfg.provider === 'codex' ? ' Codex 还没登录' : `还没填 ${aiCfg.provider === 'claude' ? 'Claude' : 'OpenAI'} API Key` }}</span>
         </template>
       </div>
       <div class="fc-bar">

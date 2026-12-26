@@ -2,6 +2,12 @@ import fs from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import type { Tab1SiteId } from '../tab1/config'
 import { weekdayOf } from './dailyDigest'
+import { preTable, truncateWidth } from './telegramFormat'
+import { RankingAnalytics } from './db/analytics/rankingAnalytics'
+import { RechargeTierAnalytics, type RetentionKind } from './db/analytics/rechargeTierAnalytics'
+import { ReportAnalytics } from './db/analytics/reportAnalytics'
+import { DailyOpReportRepository } from './db/repositories/dailyOpReportRepository'
+import { FirstDepositPatronSnapshotRepository } from './db/repositories/firstDepositPatronSnapshotRepository'
 
 /**
  * Tab5 群机器人（201 / 106 公共群）底部快捷键盘 + 多层级内联菜单 + 毫秒级本地 SQLite 查询
@@ -269,6 +275,12 @@ interface DayRow extends OpRow {
 }
 
 /** 某天的实时汇总（订单 / 会员 / 彩金明细 + 游戏统计），口径尽量和后台日运营报表一致 */
+/**
+ * 已领取彩金的口径（和后台日报一致）：按**领取时间** get_time 算日期（event_date 是创建日期，创建后隔几天才领的会算错天），
+ * 测试账号看会员表 users.is_test（彩金表自己的 is_test 一直是 0，不能用）。参数：开始日期、结束日期的次日
+ */
+const CLAIMED_REWARDS = `FROM rewards r WHERE r.is_claimed = 1 AND r.get_time >= ? AND r.get_time < ? AND NOT EXISTS (SELECT 1 FROM users tu WHERE tu.user_id = r.user_id AND tu.is_test = 1)`
+
 function liveDayRow(db: DatabaseSync, date: string): DayRow {
   const fromTs = dayStartTs(date)
   const toTs = dayStartTs(addDays(date, 1))
@@ -293,10 +305,7 @@ function liveDayRow(db: DatabaseSync, date: string): DayRow {
        FROM users WHERE first_recharge_ts >= ? AND first_recharge_ts < ? AND COALESCE(is_test, 0) = 0`
     )
     .get(fromTs, toTs) as any
-  // +is_claimed：强制按日期索引，否则 SQLite 会去扫全部已领取彩金（上百万行，1 秒多）
-  const rew = db
-    .prepare(`SELECT SUM(prize_amount) AS amt FROM rewards WHERE event_date = ? AND +is_claimed = 1 AND COALESCE(is_test, 0) = 0`)
-    .get(date) as any
+  const rew = db.prepare(`SELECT SUM(r.prize_amount) AS amt ${CLAIMED_REWARDS}`).get(date, addDays(date, 1)) as any
   let game: any = null
   try {
     game = db.prepare(`SELECT SUM(valid_bet) AS bet, SUM(bet_win) AS bw, COUNT(*) AS n FROM game_daily_stats WHERE report_date = ?`).get(date)
@@ -440,6 +449,7 @@ export function buildCategoryMenu(
           { text: '🆕 新注册大额提现', callback_data: `rbm:q:newwd:${scope}` },
           { text: '🎣 待召回高价值老客', callback_data: `rbm:q:recall:${scope}` },
         ],
+        [{ text: '📅 留存统计 · D+1~D+15 再充值', callback_data: `rbm:q:ret:${scope}:firstDeposit` }],
         siteRow('usr'),
       ],
     }
@@ -454,7 +464,7 @@ export function buildCategoryMenu(
       inlineKeyboard: [
         [
           { text: '🔀 注册渠道首充排行', callback_data: `rbm:q:chreg:${scope}:today` },
-          { text: '🎁 彩金活动分布', callback_data: `rbm:q:rew:${scope}:today` },
+          { text: '🎁 优惠彩金结构', callback_data: `rbm:q:rew:${scope}:today` },
         ],
         [
           { text: '📊 首充复充 / 养客概况', callback_data: `rbm:q:redep:${scope}` },
@@ -1482,6 +1492,12 @@ function buildChannelRegister(
   }
 }
 
+/**
+ * 🎁 优惠彩金结构：和 Tab6「优惠彩金结构 · 类型拆解」用同一个统计（RankingAnalytics.getRewardAnalysis），分类、口径、数字完全一致：
+ * - 按报表二的列分类（活动领取拆出打码 / 救援金 / 红包…，VIP 按来源拆，每日任务拆出累计充值等），另加笔笔充值笔笔送和养客
+ * - 赠送 = 按发布日期，所选日期内发的（含未领取）；领取 = 按领取时间，所选日期内领的（前几天发、这几天领的也算）
+ * - 已排除测试账号
+ */
 function buildRewardsBreakdown(
   sites: RbSiteDbInfo[],
   available: RbSiteDbInfo[],
@@ -1492,49 +1508,86 @@ function buildRewardsBreakdown(
   const p = period === 'yesterday' || period === '7d' ? period : 'today'
   const from = p === '7d' ? addDays(today, -6) : p === 'yesterday' ? addDays(today, -1) : today
   const to = p === 'yesterday' ? addDays(today, -1) : today
-  const limit = sites.length > 1 ? 6 : 10
   const pText = p === '7d' ? `近7天 ${from.slice(5)}~${to.slice(5)}` : p === 'yesterday' ? `昨日 ${to}` : `今日 ${to}`
+  // 两个站点一起看时消息会很长，金额用 K / M 缩写
+  const money = (v: number) => (sites.length > 1 ? fmtCompact(v) : fmt(v))
+  const ratio = (v: number | null) => (v === null || !Number.isFinite(v) ? '-' : pct(v * 100, 2))
 
   const lines: string[] = [
-    `🎁 <b>彩金活动分布</b>（${pText}）`,
-    `<i>范围：${escHtml(scopeLabel(scope))} · 已领取且排除测试账号</i>`,
+    `🎁 <b>优惠彩金结构</b>（${pText}）`,
+    `<i>范围：${escHtml(scopeLabel(scope))} · 和 Tab6「优惠彩金结构」同口径 · 已排除测试账号</i>`,
+    `<i>赠送 = 按发布日期（含未领取）；领取 = 按领取时间（前几天发、这几天领的也算）；领取率 = 已领条数 ÷ 发放条数；占比 = 占总赠送</i>`,
   ]
 
   for (const s of sites) {
     const block = openRoDb(s.dbPath, (db) => {
-      const sum = db
-        .prepare(
-          `SELECT SUM(prize_amount) AS amt, COUNT(*) AS n, COUNT(DISTINCT user_id) AS u
-           FROM rewards WHERE event_date BETWEEN ? AND ? AND +is_claimed = 1 AND COALESCE(is_test, 0) = 0`
-        )
-        .get(from, to) as any
-      const rcSum = db
-        .prepare(`SELECT SUM(actual_money) AS amt FROM recharges WHERE event_date BETWEEN ? AND ? AND is_success = 1`)
-        .get(from, to) as any
-      const rows = db
-        .prepare(
-          `SELECT task_name AS t, SUM(prize_amount) AS amt, COUNT(*) AS n, COUNT(DISTINCT user_id) AS u
-           FROM rewards
-           WHERE event_date BETWEEN ? AND ? AND +is_claimed = 1 AND COALESCE(is_test, 0) = 0
-           GROUP BY task_name ORDER BY amt DESC LIMIT ?`
-        )
-        .all(from, to, limit) as any[]
-      const sub = [``, `🏷️ <b>【${s.id} 站点】</b>`]
-      const totalAmt = Number(sum?.amt || 0)
-      if (!rows.length) {
-        sub.push(`暂无已领取彩金记录`)
+      const dailyOp = new DailyOpReportRepository(db)
+      const report = new ReportAnalytics(db, dailyOp, new FirstDepositPatronSnapshotRepository(db))
+      const ranking = new RankingAnalytics(db)
+      let patronClaimed: { amount: number; users: number } | undefined
+      try {
+        patronClaimed = report.getPatronClaimedTotal(from, to)
+      } catch {
+        patronClaimed = undefined
+      }
+      const rechargeGift = report.getRechargeGiftTotal(from, to)
+      const rows = ranking.getRewardAnalysis(from, to, patronClaimed, rechargeGift)
+      const totalRecharge = ranking.getRechargeTotal(from, to)
+      const totalBonus = rows.reduce((acc, r) => acc + Number(r.totalAmount || 0), 0)
+      const totalClaimed = rows.reduce((acc, r) => acc + Number(r.claimedAmount || 0), 0)
+
+      const sub = [``, `🏷️ <b>【${s.id} 站点】</b>（${escHtml(s.currency)}）`]
+      const shown = rows.filter((r) => Number(r.totalAmount) > 0 || Number(r.claimedAmount) > 0)
+      if (!shown.length) {
+        sub.push(`暂无优惠彩金数据`)
         return sub
       }
-      const depAmt = Number(rcSum?.amt || 0)
       sub.push(
-        `合计：<b>${fmt(totalAmt)}</b>（${fmt(Number(sum?.n || 0))}人次 / ${fmt(Number(sum?.u || 0))}人${depAmt > 0 ? ` · 占充值 ${pct((totalAmt / depAmt) * 100, 1)}` : ''}）`
+        `总赠送 <b>${money(totalBonus)}</b> · 总领取 <b>${money(totalClaimed)}</b> · 总充值 ${money(totalRecharge)}`,
+        `赠送占总充值 <b>${ratio(totalRecharge > 0 ? totalBonus / totalRecharge : null)}</b> · 领取占总充值 <b>${ratio(totalRecharge > 0 ? totalClaimed / totalRecharge : null)}</b>`
       )
-      rows.forEach((r, idx) => {
-        const share = totalAmt > 0 ? (Number(r.amt) / totalAmt) * 100 : 0
-        sub.push(
-          `${idx + 1}. ${escHtml(r.t || '(未命名)')}：<b>${fmt(Number(r.amt))}</b>（${pct(share, 1)} · ${r.u}人/${r.n}次）`
-        )
+      // 表格（等宽代码块，手机上超宽可左右滑动）：类型名去掉报表二的列号、太长的截断；金额用 K / M 缩写让表格窄一些
+      const shortLabel = (r: (typeof shown)[number]) => {
+        if (r.isPatron) return '养客'
+        if (r.isRechargeGift) return '笔笔充值笔笔送'
+        // 「VIP领取 · VIP每周」→「VIP每周」，「打码 · 每日投注」→「打码·每日投注」，「活动领取（有奖反馈）」→「活动·有奖反馈」
+        const name = String(r.label)
+          .replace(/\s*\([^()]*\)\s*$/, '')
+          .replace(/^VIP领取\s*·\s*/, '')
+          .replace(/^打码\s*·\s*/, '打码·')
+          .replace(/^活动领取（(.*)）$/, '活动·$1')
+          .replace(/^任务中心-新人$/, '新人福利')
+          .replace(/^任务中心-/, '')
+          .trim()
+        return truncateWidth(name, 16)
+      }
+      const body = shown.map((r, idx) => {
+        const noRecord = r.isPatron || r.isRechargeGift || !(Number(r.totalCount) > 0)
+        return [
+          `${idx + 1}.${shortLabel(r)}`,
+          fmtCompact(Number(r.totalAmount)),
+          fmtCompact(Number(r.claimedAmount)),
+          fmt(Number(r.claimedUsers)),
+          noRecord ? '-' : `${(Number(r.claimRate) * 100).toFixed(0)}%`,
+          `${(Number(r.share) * 100).toFixed(1)}%`,
+        ]
       })
+      sub.push(
+        preTable(['类型', '赠送', '领取', '领取人', '领取率', '占比'], body, {
+          rightAlign: [false, true, true, true, true, true],
+          footer: ['合计', fmtCompact(totalBonus), fmtCompact(totalClaimed), '', '', '100%'] // 领取人数各类会重复，不加总,
+        })
+      )      // 笔笔充值笔笔送取自后台日报：今天的日报还没跑完时只是快照，注明截至时间
+      if (to === today && shown.some((r) => r.isRechargeGift)) {
+        const op = readOpRows(db, today, today).get(today)
+        if (op && !isCompleteOp(op)) sub.push(`<i>笔笔充值笔笔送取自后台日报，今天的数只到 ${escHtml(op.updateTime.slice(11, 16) || '-')}</i>`)
+      }
+      // 后台日报的彩金合计作对照（所选日期的日报都已出完才显示）
+      const opDays = [...readOpRows(db, from, to).values()].filter(isCompleteOp)
+      const dayCount = Math.round((dayStartTs(addDays(to, 1)) - dayStartTs(from)) / 86400_000)
+      if (opDays.length === dayCount) {
+        sub.push(`<i>对照：后台日报彩金合计 ${money(opDays.reduce((acc, r) => acc + r.gift, 0))}</i>`)
+      }
       return sub
     })
     if (block) lines.push(...block)
@@ -1554,7 +1607,104 @@ function buildRewardsBreakdown(
     ],
   }
 }
+/** 留存的四种基准（和 Tab6「📅 留存统计」的四个分类一致） */
+const RETENTION_KINDS: { id: RetentionKind; btn: string; title: string; baseLabel: string; desc: string }[] = [
+  { id: 'base', btn: '🔵 基准', title: '基准留存', baseLabel: '充值ID', desc: '基准 = 当天有充值的会员；D+N = 第 N 天有没有再充值' },
+  { id: 'newId', btn: '🟢 新增ID', title: '新增ID留存', baseLabel: '新增ID', desc: '基准 = 当天有充值、前一天没充值的会员（不等于首充）' },
+  { id: 'lostBack', btn: '🟠 流失回流', title: '隔天流失回流', baseLabel: '隔天流失', desc: '基准 = 当天有充值、次日没充值的会员；D+2 起看哪天回来充值（D+1 固定为 0）' },
+  { id: 'firstDeposit', btn: '🟣 首充', title: '首充留存', baseLabel: '首充ID', desc: '基准 = 当天首充的会员；D+N = 第 N 天有没有再充值' },
+]
+/** 表格里放的几列（手机屏幕窄，放关键的几天；下面另列 D+1 ~ D+15 的平均） */
+const RET_COLS = [1, 2, 3, 7, 14]
+// 看最近 16 天（到昨天）：最早一天刚好满 15 天，D+15 也有数
+const RET_RANGE_DAYS = 16
 
+/**
+ * 📅 留存统计 · D+1 ~ D+15 再充值：和 Tab6「运营数据分析 · 留存统计」用同一个统计（RechargeTierAnalytics），口径一致：
+ * 充值按到账日期、只算成功充值、测试号不算；还没到的 D+N 显示空。arg = 种类，后缀 _n 表示看人数（默认看占比）
+ */
+function buildRetention(sites: RbSiteDbInfo[], available: RbSiteDbInfo[], scope: RbSiteScope, arg: string): RbMenuPayload {
+  const showCount = arg.endsWith('_n')
+  const kindId = (showCount ? arg.slice(0, -2) : arg) as RetentionKind
+  // 默认首充留存（群里最常看新会员的留存质量）
+  const kind = RETENTION_KINDS.find((k) => k.id === kindId) ?? RETENTION_KINDS[3]
+  const today = utc7NowDate()
+  const to = addDays(today, -1)
+  const from = addDays(to, -(RET_RANGE_DAYS - 1))
+  const cell = (n: number | null | undefined, base: number) => {
+    if (n === null || n === undefined) return ''
+    if (showCount) return String(n)
+    return base > 0 ? `${((n / base) * 100).toFixed(1)}%` : '-'
+  }
+
+  const lines: string[] = [
+    `📅 <b>留存统计 · ${kind.title}</b>（${from.slice(5)} ~ ${to.slice(5)}，D+1 ~ D+15 再充值）`,
+    `<i>范围：${escHtml(scopeLabel(scope))} · 和 Tab6「留存统计」同口径：成功充值、按到账日期、不含测试号</i>`,
+    `<i>${escHtml(kind.desc)}；${showCount ? '数字 = 再充值人数' : '占比 = 再充值人数 ÷ 基准人数'}；空白 = 那天还没到</i>`,
+  ]
+
+  for (const s of sites) {
+    const block = openRoDb(s.dbPath, (db) => {
+      const report = new RechargeTierAnalytics(db).getRechargeTierReport(from, to, { retentionOnly: true })
+      const rows = report.retention[kind.id] ?? []
+      const sub = [``, `🏷️ <b>【${s.id} 站点】</b>`]
+      if (!rows.some((r) => r.base > 0)) {
+        sub.push('这段时间没有充值数据')
+        return sub
+      }
+      const pad = (v: string, w: number) => (v.length >= w ? v : ' '.repeat(w - v.length) + v)
+      const header = `日期  ${pad(kind.baseLabel.length > 3 ? '基准' : kind.baseLabel, 5)}` + RET_COLS.map((k) => pad(`D+${k}`, 7)).join('')
+      const table = [header]
+      for (const r of [...rows].reverse()) {
+        table.push(`${r.date.slice(5)} ${pad(String(r.base), 5)}` + RET_COLS.map((k) => pad(cell(r.days[k - 1], r.base), 7)).join(''))
+      }
+      // 平均：每个 D+N 只算已经到了的日期，按人数加权（和 Tab6 表格底部的平均行一样）
+      const avg = Array.from({ length: 15 }, (_, i) => {
+        let n = 0
+        let base = 0
+        for (const r of rows) {
+          const v = r.days[i]
+          if (v === null || v === undefined) continue
+          n += v
+          base += r.base
+        }
+        return base > 0 ? (showCount ? n / rows.filter((r) => r.days[i] !== null && r.days[i] !== undefined).length : n / base) : null
+      })
+      const avgText = (v: number | null) => (v === null ? '' : showCount ? v.toFixed(0) : `${(v * 100).toFixed(1)}%`)
+      const totalBase = rows.reduce((acc, r) => acc + r.base, 0)
+      table.push(`平均  ${pad(String(Math.round(totalBase / rows.length)), 5)}` + RET_COLS.map((k) => pad(avgText(avg[k - 1]), 7)).join(''))
+      sub.push(`<pre>${escHtml(table.join('\n'))}</pre>`)
+      // D+1 ~ D+15 全部的平均，3 行 × 5 列
+      const grid: string[] = []
+      for (let i = 0; i < 15; i += 5) {
+        grid.push(
+          Array.from({ length: 5 }, (_, j) => `${pad(`D+${i + j + 1}`, 5)} ${pad(avgText(avg[i + j]) || '-', 6)}`).join(' ')
+        )
+      }
+      sub.push(`<i>D+1 ~ D+15 平均${showCount ? '人数' : '留存'}：</i>`, `<pre>${escHtml(grid.join('\n'))}</pre>`)
+      return sub
+    })
+    if (block) lines.push(...block)
+  }
+
+  const btn = (k: (typeof RETENTION_KINDS)[number]) => ({
+    text: k.id === kind.id ? `✅ ${k.btn.slice(2).trim()}` : k.btn,
+    callback_data: `rbm:q:ret:${scope}:${k.id}${showCount ? '_n' : ''}`,
+  })
+  return {
+    html: clampHtml(lines),
+    inlineKeyboard: [
+      buildSiteSwitchRow(available, scope, (ns) => `rbm:q:ret:${ns}:${arg || 'firstDeposit'}`),
+      [btn(RETENTION_KINDS[3]), btn(RETENTION_KINDS[0])],
+      [btn(RETENTION_KINDS[1]), btn(RETENTION_KINDS[2])],
+      [
+        { text: showCount ? '看占比 %' : '看人数', callback_data: `rbm:q:ret:${scope}:${kind.id}${showCount ? '' : '_n'}` },
+        { text: '🔄 刷新', callback_data: `rbm:q:ret:${scope}:${arg || 'firstDeposit'}` },
+      ],
+      [{ text: '« 返回会员与排行', callback_data: `rbm:m:usr:${scope}` }],
+    ],
+  }
+}
 function buildRedepositOverview(sites: RbSiteDbInfo[], available: RbSiteDbInfo[], scope: RbSiteScope): RbMenuPayload {
   const today = utc7NowDate()
   const from = addDays(today, -6)
@@ -1662,7 +1812,7 @@ export function buildUserLookup(
           .prepare(`SELECT COUNT(*) AS n, SUM(actual_money) AS amt FROM withdraws WHERE user_id = ? AND is_success = 1 AND event_date >= ?`)
           .get(u.user_id, from7) as any
         const rew7 = db
-          .prepare(`SELECT SUM(prize_amount) AS amt FROM rewards WHERE user_id = ? AND is_claimed = 1 AND event_date >= ?`)
+          .prepare(`SELECT SUM(prize_amount) AS amt FROM rewards WHERE user_id = ? AND is_claimed = 1 AND get_time >= ?`)
           .get(u.user_id, from7) as any
         const recentOrders = db
           .prepare(
@@ -2003,6 +2153,8 @@ export function runQuickQuery(
       return buildRewardsBreakdown(sites, available, scope, arg || 'today')
     case 'redep':
       return buildRedepositOverview(sites, available, scope)
+    case 'ret':
+      return buildRetention(sites, available, scope, arg || 'firstDeposit')
     default:
       return buildCategoryMenu('ov', scope, available)
   }

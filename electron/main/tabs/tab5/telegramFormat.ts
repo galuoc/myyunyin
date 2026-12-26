@@ -41,7 +41,7 @@ function splitRow(line: string): string[] {
 }
 
 /** 等宽字体下的显示宽度：中日韩及全角字符占 2 格 */
-function displayWidth(s: string): number {
+export function displayWidth(s: string): number {
   let w = 0
   for (const ch of s) {
     w += /[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe4f\uff00-\uff60\uffe0-\uffe6]/.test(ch) ? 2 : 1
@@ -78,6 +78,39 @@ function buildTableBlock(head: string[], rows: string[][], sepLine: string): TgB
   const totalWidth = widths.reduce((a, b) => a + b, 0) + 2 * (cols - 1)
   if (totalWidth <= MAX_PRE_TABLE_WIDTH) return { kind: 'html', html: preHtml }
   return { kind: 'table', head, rows: norm, rightAlign, preHtml }
+}
+
+/** 按显示宽度截断（中文占 2 格），超出用 … 结尾 */
+export function truncateWidth(s: string, max: number): string {
+  if (displayWidth(s) <= max) return s
+  let out = ''
+  for (const ch of s) {
+    if (displayWidth(out + ch) > max - 1) break
+    out += ch
+  }
+  return `${out}…`
+}
+
+/**
+ * 纯文本单元格 → 等宽对齐的 <pre> 表格（中文按 2 格对齐）。手机上超宽时代码块可以左右滑动。
+ * rightAlign 不传时：除表头外全是数字的列右对齐；footer 是表格底部的合计行（上面加一条分隔线）
+ */
+export function preTable(head: string[], rows: string[][], opts: { rightAlign?: boolean[]; footer?: string[] } = {}): string {
+  const cols = head.length
+  const norm = (r: string[]) => Array.from({ length: cols }, (_, i) => String(r[i] ?? ''))
+  const body = rows.map(norm)
+  const foot = opts.footer ? norm(opts.footer) : null
+  const all = [...body, ...(foot ? [foot] : [])]
+  const right = opts.rightAlign ?? head.map((_, i) => body.length > 0 && body.every((r) => !r[i] || isNumericCell(r[i])))
+  const widths = head.map((h, i) => Math.max(displayWidth(h), ...all.map((r) => displayWidth(r[i]))))
+  const pad = (s: string, i: number) => {
+    const gap = ' '.repeat(Math.max(0, widths[i] - displayWidth(s)))
+    return right[i] ? gap + s : s + gap
+  }
+  const line = (cells: string[]) => cells.map(pad).join(' ').replace(/\s+$/, '')
+  const rule = widths.map((w) => '─'.repeat(w)).join(' ')
+  const out = [line(head), rule, ...body.map(line), ...(foot ? [rule, line(foot)] : [])]
+  return `<pre>${escapeHtml(out.join('\n'))}</pre>`
 }
 
 export function markdownToTelegramBlocks(md: string): TgBlock[] {

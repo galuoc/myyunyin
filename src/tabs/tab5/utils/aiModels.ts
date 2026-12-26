@@ -30,6 +30,7 @@ export function effortNoteOf(model: string): string {
 export const PROVIDERS: { id: Tab5AiProvider; label: string }[] = [
   { id: 'openai', label: 'OpenAI ChatGPT' },
   { id: 'claude', label: 'Anthropic Claude' },
+  { id: 'codex', label: '本机 Codex（ChatGPT 登录）' },
 ]
 
 export const OPENAI_PRESETS: ModelPreset[] = [

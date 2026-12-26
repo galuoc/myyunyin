@@ -67,7 +67,8 @@ function tierIndex(amount: number): number {
 export class RechargeTierAnalytics {
   constructor(private readonly db: DatabaseSync) {}
 
-  public getRechargeTierReport(startDate: string, endDate: string) {
+  /** opts.retentionOnly：只要留存（群机器人用），跳过每日活跃会员（要扫彩金表，201 要 2 秒） */
+  public getRechargeTierReport(startDate: string, endDate: string, opts: { retentionOnly?: boolean } = {}) {
     const today = utc7Today()
     // 新增ID 要看前一天、活跃 7 日均线要看前 6 天，留存要看后 15 天
     const activeStart = addDays(startDate, -(MA_DAYS - 1))
@@ -93,14 +94,15 @@ export class RechargeTierAnalytics {
       m.set(String(r.uid), Number(r.amt) || 0)
     }
 
-    // 首充日期在范围内的会员（首充留存的基准、分层扣除首充）
+    // 首充日期在范围内的会员（首充留存的基准、分层扣除首充）。
+    // 按 first_recharge_ts 区间走 idx_users_first_ts（substr(first_recharge_time) 用不了索引，201 要扫 30 多万会员 1 秒多），
+    // +is_test 防止 SQLite 改用 is_test 索引；结果和按 first_recharge_time 的日期取完全一样（2026-12 核对过）
     const firstRows: any[] = this.db
       .prepare(
         `SELECT user_id, substr(first_recharge_time, 1, 10) AS d FROM users
-         WHERE is_test = 0 AND first_recharge_time <> ''
-           AND substr(first_recharge_time, 1, 10) >= ? AND substr(first_recharge_time, 1, 10) <= ?`
+         WHERE first_recharge_ts >= ? AND first_recharge_ts < ? AND +is_test = 0 AND first_recharge_time <> ''`
       )
-      .all(activeStart, endDate)
+      .all(Date.parse(`${activeStart}T00:00:00+07:00`), Date.parse(`${addDays(endDate, 1)}T00:00:00+07:00`))
     const firstByDay = new Map<string, Set<string>>()
     for (const f of firstRows) {
       const d = String(f.d)
@@ -158,6 +160,10 @@ export class RechargeTierAnalytics {
 
       const first = [...(firstByDay.get(d) ?? [])]
       retention.firstDeposit.push({ date: d, base: first.length, days: follow(d, first) })
+    }
+
+    if (opts.retentionOnly) {
+      return { activeGroups: [], tiers: RECHARGE_TIERS.map(({ key, label }) => ({ key, label })), days, tierCounts, tierCountsExFirst, dayTotals, retention, today }
     }
 
     // ===== 每日活跃会员数 =====

@@ -268,6 +268,13 @@ const localDailyOpItems = computed<Tab3BackendDailyReportItem[]>(() => {
   }).map(dailyOpToUsd)
 })
 
+/** 报表二的比例分母：每天的充值人数（和报表一同一个数） */
+const depositMembersByDate = computed<Record<string, number>>(() => {
+  const m: Record<string, number> = {}
+  for (const r of props.localData?.dailyOps || []) m[r.reportDate] = Number(r.depositUsers ?? 0)
+  return m
+})
+
 const localDataCategoryRows = computed<Tab3DataCategoryRow[]>(() => {
   const localOps = props.localData?.dailyOps || []
   const localCatMap = new Map<string, any>()
@@ -580,6 +587,7 @@ function handleExportFourTabExcel() {
             :history="localDataCategoryRows"
             :columns="rewardColumns"
             show-claimed
+            :deposit-members="depositMembersByDate"
             :selected-date="selectedRawOpDate"
             @update:selected-date="selectedRawOpDate = $event"
           />

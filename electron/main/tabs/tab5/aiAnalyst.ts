@@ -6,6 +6,7 @@ import { readConfig, writeConfig, type Tab5StoredAiConfig } from '../../core/con
 import type { Tab1SiteId } from '../tab1/config'
 import { sanitizeChatMessages } from './aiAttachments'
 import { runClaudeAnalysis, testClaudeConnection } from './aiProviders/claudeProvider'
+import { cachedCodexExe, codexLoggedIn, findCodexExe, runCodexAnalysis, testCodexConnection } from './aiProviders/codexProvider'
 import { localLlama, type LocalChatMessage } from './aiProviders/localProvider'
 
 /**
@@ -15,7 +16,9 @@ import { localLlama, type LocalChatMessage } from './aiProviders/localProvider'
  * - 模型生成的 SQL 在独立子进程中以只读连接执行并带超时，慢查询不会卡住主进程
  */
 
-export type Tab5AiProvider = 'openai' | 'claude'
+/** codex = 本机 Codex 桌面版（ChatGPT 账号登录，不用 API Key） */
+export type Tab5AiProvider = 'openai' | 'claude' | 'codex'
+const PROVIDERS: Tab5AiProvider[] = ['openai', 'claude', 'codex']
 /** 推理强度：低 / 中 / 高 / 最高 */
 export type Tab5AiEffort = 'low' | 'medium' | 'high' | 'max'
 const EFFORTS: Tab5AiEffort[] = ['low', 'medium', 'high', 'max']
@@ -38,8 +41,12 @@ export interface Tab5AiConfig {
   baseUrl: string
   model: string
   claudeModel: string
+  /** 本机 Codex 用的模型，空 = Codex 自己设置里的默认模型 */
+  codexModel: string
+  /** codex.exe 路径，空 = 自动找（PATH / Codex 桌面版） */
+  codexPath: string
   extraNotes: string
-  /** 推理强度，OpenAI 和 Claude 共用 */
+  /** 推理强度，各服务商共用 */
   effort: Tab5AiEffort
 }
 
@@ -48,6 +55,10 @@ export interface Tab5AiPublicConfig extends Tab5AiConfig {
   apiKeyMasked: string
   hasClaudeKey: boolean
   claudeKeyMasked: string
+  /** 本机 Codex 是否已登录（~/.codex/auth.json 存在） */
+  codexLoggedIn: boolean
+  /** 已找到的 codex.exe 路径（还没找过为空） */
+  codexExe: string
 }
 
 /** 随提问附带的文件：图片 / PDF 为 base64，文本类（含已转成 CSV 的表格）为纯文本 */
@@ -107,6 +118,8 @@ const DEFAULT_CONFIG: Tab5AiConfig = {
   baseUrl: 'https://api.openai.com/v1',
   model: 'gpt-6.2-sol',
   claudeModel: 'claude-opus-5-5',
+  codexModel: '',
+  codexPath: '',
   extraNotes: '',
   effort: 'high',
 }
@@ -544,7 +557,10 @@ export class Tab5AiAnalyst {
   private openAiEffortOk = new Map<string, string | null>()
 
   /** 201 / 106 各一个实例，配置（服务商、Key、模型、补充说明）互不影响 */
-  constructor(public readonly siteId: Tab1SiteId) {}
+  constructor(public readonly siteId: Tab1SiteId) {
+    // 选了本机 Codex 的话提前找好 codex.exe（第一次要查 Windows 应用包，几秒）
+    if (this.getConfig().provider === 'codex') void findCodexExe(this.getConfig().codexPath)
+  }
 
   private readStored(): StoredAiConfig {
     const cfg = readConfig()
@@ -555,10 +571,12 @@ export class Tab5AiAnalyst {
   private getConfig(): Tab5AiConfig {
     const s = this.readStored()
     return {
-      provider: s.provider === 'claude' ? 'claude' : DEFAULT_CONFIG.provider,
+      provider: PROVIDERS.includes(s.provider as Tab5AiProvider) ? (s.provider as Tab5AiProvider) : DEFAULT_CONFIG.provider,
       baseUrl: s.baseUrl || DEFAULT_CONFIG.baseUrl,
       model: s.model || DEFAULT_CONFIG.model,
       claudeModel: s.claudeModel || DEFAULT_CONFIG.claudeModel,
+      codexModel: s.codexModel ?? DEFAULT_CONFIG.codexModel,
+      codexPath: s.codexPath ?? DEFAULT_CONFIG.codexPath,
       extraNotes: s.extraNotes ?? DEFAULT_CONFIG.extraNotes,
       effort: normalizeEffort(s.effort, DEFAULT_CONFIG.effort),
     }
@@ -583,6 +601,8 @@ export class Tab5AiAnalyst {
       apiKeyMasked: maskKey(key),
       hasClaudeKey: !!claudeKey,
       claudeKeyMasked: maskKey(claudeKey),
+      codexLoggedIn: codexLoggedIn(),
+      codexExe: cachedCodexExe(),
     }
   }
 
@@ -593,10 +613,12 @@ export class Tab5AiAnalyst {
     const s = this.readStored()
     const next: StoredAiConfig = {
       ...s,
-      provider: patch.provider === 'claude' || patch.provider === 'openai' ? patch.provider : s.provider,
+      provider: PROVIDERS.includes(patch.provider as Tab5AiProvider) ? patch.provider : s.provider,
       baseUrl: String(patch.baseUrl ?? s.baseUrl ?? DEFAULT_CONFIG.baseUrl).trim().replace(/\/+$/, '') || DEFAULT_CONFIG.baseUrl,
       model: String(patch.model ?? s.model ?? DEFAULT_CONFIG.model).trim() || DEFAULT_CONFIG.model,
       claudeModel: String(patch.claudeModel ?? s.claudeModel ?? DEFAULT_CONFIG.claudeModel).trim() || DEFAULT_CONFIG.claudeModel,
+      codexModel: String(patch.codexModel ?? s.codexModel ?? '').trim(),
+      codexPath: String(patch.codexPath ?? s.codexPath ?? '').trim().replace(/^"|"$/g, ''),
       extraNotes: String(patch.extraNotes ?? s.extraNotes ?? ''),
       effort: normalizeEffort(patch.effort ?? s.effort, DEFAULT_CONFIG.effort),
     }
@@ -617,6 +639,7 @@ export class Tab5AiAnalyst {
       next.claudeKeyPlain = k.plain
     }
     writeConfig({ tab5AiConfigBySite: { ...readConfig().tab5AiConfigBySite, [this.siteId]: next } })
+    if (next.provider === 'codex') void findCodexExe(next.codexPath)
     return this.getPublicConfig()
   }
 
@@ -699,6 +722,9 @@ export class Tab5AiAnalyst {
     this.sessions.get('test')?.abort()
     this.sessions.set('test', controller)
     try {
+      if (cfg.provider === 'codex') {
+        return { ok: true, reply: await testCodexConnection(await this.codexExe(), cfg.codexModel, controller.signal) }
+      }
       if (cfg.provider === 'claude') {
         const apiKey = this.getClaudeKey()
         if (!apiKey) throw new Error('尚未填写 Claude API Key')
@@ -729,7 +755,23 @@ export class Tab5AiAnalyst {
   /** 当前在活跃中的服务商是否已填 Key */
   public isReady(): boolean {
     const cfg = this.getConfig()
+    if (cfg.provider === 'codex') return codexLoggedIn()
     return cfg.provider === 'claude' ? !!this.getClaudeKey() : !!this.getApiKey()
+  }
+
+  /** 找 codex.exe，找不到 / 没登录给出能照着做的提示 */
+  private async codexExe(): Promise<string> {
+    const cfg = this.getConfig()
+    const exe = await findCodexExe(cfg.codexPath)
+    if (!exe) {
+      throw new Error(
+        cfg.codexPath
+          ? `找不到 ${cfg.codexPath}，请检查 codex.exe 路径`
+          : '找不到本机 Codex：请安装 OpenAI Codex 桌面版（或把 codex 命令行加到 PATH），也可以在设置里直接填 codex.exe 路径'
+      )
+    }
+    if (!codexLoggedIn()) throw new Error('本机 Codex 还没登录：请先打开 Codex 桌面版用 ChatGPT 账号登录')
+    return exe
   }
 
   /** 本地模型是否可用（已运行，或允许自动启动且程序和模型文件都在） */
@@ -913,7 +955,13 @@ ${input.forecastContext}`
     const cfg = this.getConfig()
     const usage: Tab5AiUsage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }
     const isLocal = input.engine === 'local'
-    let model = isLocal ? localModelLabel() : cfg.provider === 'claude' ? cfg.claudeModel : cfg.model
+    let model = isLocal
+      ? localModelLabel()
+      : cfg.provider === 'claude'
+        ? cfg.claudeModel
+        : cfg.provider === 'codex'
+          ? `本机 Codex ${cfg.codexModel || '默认模型'}`
+          : cfg.model
     const files: Tab5AiExportFile[] = []
     const proposals: Tab5AiProposal[] = []
     if (this.sessions.has(sessionId)) {
@@ -977,6 +1025,22 @@ ${input.forecastContext}`
           }
         }
         return { ok: false, reply: '', steps, files, usage, model, proposals, error: '查询轮次过多，已停止' }
+      }
+
+      if (cfg.provider === 'codex') {
+        const res = await runCodexAnalysis({
+          exePath: await this.codexExe(),
+          model: cfg.codexModel,
+          effort: cfg.effort,
+          system: instructions,
+          history: input.messages,
+          tools: tools.map((n) => ({ name: n, description: TOOL_DEFS[n].description, inputSchema: schemaFor(n, siteIds) })),
+          maxRounds: MAX_TOOL_ROUNDS,
+          signal: controller.signal,
+          validateToolInput: isToolInput,
+          runTool: callTool,
+        })
+        return { ok: true, reply: res.reply, steps, files, usage: res.usage, model, proposals }
       }
 
       if (cfg.provider === 'claude') {

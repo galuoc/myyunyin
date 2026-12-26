@@ -477,6 +477,8 @@ export interface BrowserAPI {
       baseUrl?: string
       model?: string
       claudeModel?: string
+      codexModel?: string
+      codexPath?: string
       extraNotes?: string
       effort?: Tab5AiEffort
       apiKey?: string | null

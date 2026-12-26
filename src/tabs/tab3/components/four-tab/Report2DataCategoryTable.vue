@@ -10,8 +10,16 @@ const props = defineProps<{
   showClaimed?: boolean
   /** 报表列（Tab5 活动领取按 taskSonType 拆开）；不传用 Tab3 的列 */
   columns?: RewardTaskColumn[]
+  /** 每天的充值人数（报表一 depositMembers）；传了就多一列充值人数，每格多两行：参与 / 充值、领取 / 充值 */
+  depositMembers?: Record<string, number>
 }>()
 const COLS = computed(() => props.columns ?? REWARD_TASK_COLUMNS)
+const ratioOn = computed(() => !!props.depositMembers)
+const depOf = (date: string) => Number(props.depositMembers?.[date] ?? 0)
+const pctOf = (n: number | undefined, date: string) => {
+  const d = depOf(date)
+  return d > 0 ? `${((Number(n ?? 0) / d) * 100).toFixed(2)}%` : '-'
+}
 const claimedOn = computed(() => !!props.showClaimed && props.history.some((r) => r.totalClaimedAmount !== undefined))
 
 const emit = defineEmits<{
@@ -38,6 +46,7 @@ const emit = defineEmits<{
             <th>日期</th>
             <th class="text-right">总金额</th>
             <th v-if="claimedOn" class="text-right" title="按领取时间算，含养客（这天关闭的实际使用金额）">总领取金额</th>
+            <th v-if="ratioOn" class="text-right" title="报表一的充值人数，用作下面两个比例的分母">充值人数</th>
             <th v-for="col in COLS" :key="col.taskType">
               {{ col.headerTag ? `${col.label} (${col.headerTag})` : col.label }}
             </th>
@@ -45,7 +54,7 @@ const emit = defineEmits<{
         </thead>
         <tbody>
           <tr v-if="!history || history.length === 0">
-            <td :colspan="(claimedOn ? 3 : 2) + COLS.length" class="empty-cell">
+            <td :colspan="(claimedOn ? 3 : 2) + (ratioOn ? 1 : 0) + COLS.length" class="empty-cell">
               暂无数据分类缓存，请点击上方「🔍 搜索并拉取数据」同步拉取
             </td>
           </tr>
@@ -61,6 +70,9 @@ const emit = defineEmits<{
             </td>
             <td v-if="claimedOn" class="text-right mono highlight-blue font-bold">
               {{ catRow.totalClaimedAmount === undefined ? '-' : formatNumberWithCommas(catRow.totalClaimedAmount) }}
+            </td>
+            <td v-if="ratioOn" class="text-right mono font-bold">
+              {{ formatNumberWithCommas(depOf(catRow.reportDate)) }}
             </td>
             <td
               v-for="col in COLS"
@@ -87,6 +99,14 @@ const emit = defineEmits<{
               <div>
                 参与人数：<b>{{ catRow.tasks?.[col.taskType]?.participantCount ?? 0 }}</b>
               </div>
+              <template v-if="ratioOn">
+                <div title="参与人数 ÷ 当天充值人数">
+                  参与/充值：<b class="ratio-val">{{ pctOf(catRow.tasks?.[col.taskType]?.participantCount, catRow.reportDate) }}</b>
+                </div>
+                <div title="领取人数 ÷ 当天充值人数">
+                  领取/充值：<b class="ratio-val">{{ pctOf(catRow.tasks?.[col.taskType]?.claimedCount, catRow.reportDate) }}</b>
+                </div>
+              </template>
             </td>
           </tr>
         </tbody>
@@ -96,4 +116,10 @@ const emit = defineEmits<{
 </template>
 
 <style scoped src="../../styles/tab3Shared.css"></style>
+<style scoped>
+.ratio-val {
+  color: #fbbf24;
+  font-weight: 700;
+}
+</style>
 

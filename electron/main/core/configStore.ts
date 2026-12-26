@@ -163,10 +163,12 @@ export interface Tab1StoredAutoLoginConfig {
 }
 
 export interface Tab5StoredAiConfig {
-  provider?: 'openai' | 'claude'
+  provider?: 'openai' | 'claude' | 'codex'
   baseUrl?: string
   model?: string
   claudeModel?: string
+  codexModel?: string
+  codexPath?: string
   extraNotes?: string
   /** 推理强度：low / medium / high / max */
   effort?: string

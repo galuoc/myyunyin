@@ -45,6 +45,8 @@ const form = ref({
   model: '',
   claudeApiKey: '',
   claudeModel: '',
+  codexModel: '',
+  codexPath: '',
   extraNotes: '',
   effort: 'high' as Tab5AiEffort,
 })
@@ -75,15 +77,16 @@ function onModelSelectChange() {
 
 watch(() => form.value.provider, syncModelSelect)
 
-/** 已保存配置里当前服务商是否有 Key（提问用的是已保存的配置） */
-const savedHasKey = computed(() =>
-  config.value ? (config.value.provider === 'claude' ? config.value.hasClaudeKey : config.value.hasApiKey) : false
-)
-const formHasSavedKey = computed(() =>
-  config.value ? (form.value.provider === 'claude' ? config.value.hasClaudeKey : config.value.hasApiKey) : false
-)
+/** 某个服务商能不能用：OpenAI / Claude 看有没有存 Key，本机 Codex 看有没有登录 */
+function providerReady(cfg: Tab5AiPublicConfig, p: Tab5AiProvider): boolean {
+  return p === 'codex' ? cfg.codexLoggedIn : p === 'claude' ? cfg.hasClaudeKey : cfg.hasApiKey
+}
+/** 已保存配置里当前服务商是否可用（提问用的是已保存的配置） */
+const savedHasKey = computed(() => (config.value ? providerReady(config.value, config.value.provider) : false))
+const formHasSavedKey = computed(() => (config.value ? providerReady(config.value, form.value.provider) : false))
 const savedModelLabel = computed(() => {
   if (!config.value) return ''
+  if (config.value.provider === 'codex') return `本机 Codex · ${config.value.codexModel || '默认模型'}`
   const id = config.value.provider === 'claude' ? config.value.claudeModel : config.value.model
   return ALL_PRESETS.find((m) => m.id === id)?.label || id
 })
@@ -129,6 +132,8 @@ function fillForm(cfg: Tab5AiPublicConfig) {
     model: cfg.model,
     claudeApiKey: '',
     claudeModel: cfg.claudeModel,
+    codexModel: cfg.codexModel ?? '',
+    codexPath: cfg.codexPath ?? '',
     extraNotes: cfg.extraNotes,
     effort: cfg.effort ?? 'high',
   }
@@ -163,6 +168,8 @@ async function saveSettings() {
       model: form.value.model,
       claudeApiKey: form.value.claudeApiKey,
       claudeModel: form.value.claudeModel,
+      codexModel: form.value.codexModel,
+      codexPath: form.value.codexPath,
       extraNotes: form.value.extraNotes,
       effort: form.value.effort,
     })
@@ -315,7 +322,7 @@ onUnmounted(() => {
           @click="form.provider = p.id"
         >
           {{ p.label }}
-          <span v-if="config && (p.id === 'claude' ? config.hasClaudeKey : config.hasApiKey)" class="key-dot" title="已保存 Key">●</span>
+          <span v-if="config && providerReady(config, p.id)" class="key-dot" :title="p.id === 'codex' ? '已登录' : '已保存 Key'">●</span>
         </button>
       </div>
       <div class="settings-grid">
@@ -330,6 +337,29 @@ onUnmounted(() => {
           />
           <span class="field-hint">在 platform.openai.com 的 API keys 页面创建。加密保存在本机，只在主进程里使用。</span>
         </label>
+        <template v-else-if="form.provider === 'codex'">
+          <div class="field field-wide">
+            <span class="field-label">本机 Codex 状态</span>
+            <span class="field-hint" :class="config?.codexLoggedIn ? 'text-emerald' : 'text-red'">
+              {{ config?.codexLoggedIn ? '✅ 已登录 ChatGPT 账号' : '❌ 还没登录：请先打开 OpenAI Codex 桌面版，用 ChatGPT 账号登录' }}
+              <template v-if="config?.codexExe"> · {{ config.codexExe }}</template>
+            </span>
+            <span class="field-hint">
+              不用 API Key，用的是本机 Codex 桌面版登录的 ChatGPT 账号（额度算在该账号的订阅里）。Codex 不能执行命令、读不到文件，
+              只告诉程序要查什么，SQL 仍由程序只读执行。每一步都要启动一次 Codex，比 API 慢一些（每步约 5~15 秒）。
+            </span>
+          </div>
+          <label class="field">
+            <span class="field-label">模型（可选）</span>
+            <input v-model="form.codexModel" class="field-input mono" placeholder="留空 = 用 Codex 设置里的默认模型" />
+            <span class="field-hint">填 Codex 支持的模型 ID，如 gpt-6.3-astra；不确定就留空。</span>
+          </label>
+          <label class="field">
+            <span class="field-label">codex.exe 路径（可选）</span>
+            <input v-model="form.codexPath" class="field-input mono" placeholder="留空 = 自动查找 Codex 桌面版" />
+            <span class="field-hint">一般留空；自动找不到时再填。</span>
+          </label>
+        </template>
         <label v-else class="field">
           <span class="field-label">Claude API Key <b class="req">*</b></span>
           <input
@@ -346,7 +376,7 @@ onUnmounted(() => {
           <input v-model="form.baseUrl" class="field-input mono" placeholder="https://api.openai.com/v1" />
           <span class="field-hint">直连 OpenAI 用默认值；用中转/代理时填它的地址（到 /v1 为止），该服务必须支持 /responses 接口。</span>
         </label>
-        <div class="field">
+        <div v-if="form.provider !== 'codex'" class="field">
           <span class="field-label">模型</span>
           <select v-model="modelSelect" class="field-input" @change="onModelSelectChange">
             <option v-for="m in activePresets" :key="m.id" :value="m.id">
@@ -373,7 +403,7 @@ onUnmounted(() => {
           </select>
           <span class="field-hint">
             越高想得越深、越准，也越慢越贵（最高档一次复杂分析可能要几分钟、费用翻几倍）；窗口 6 活动预测的 AI 也用这个。
-            当前模型：{{ effortNoteOf(getFormModel()) }}
+            <template v-if="form.provider !== 'codex'">当前模型：{{ effortNoteOf(getFormModel()) }}</template>
           </span>
         </div>
         <label class="field field-wide">
@@ -393,18 +423,18 @@ onUnmounted(() => {
         </button>
         <button
           class="btn-mini"
-          :disabled="isTesting || (!formHasSavedKey && !(form.provider === 'claude' ? form.claudeApiKey : form.apiKey).trim())"
+          :disabled="isTesting || (form.provider !== 'codex' && !formHasSavedKey && !(form.provider === 'claude' ? form.claudeApiKey : form.apiKey).trim())"
           @click="testConnection"
         >
           {{ isTesting ? '测试中...' : '测试连接' }}
         </button>
-        <button v-if="formHasSavedKey" class="btn-mini btn-danger" @click="clearApiKey">清除当前服务商的 Key</button>
+        <button v-if="formHasSavedKey && form.provider !== 'codex'" class="btn-mini btn-danger" @click="clearApiKey">清除当前服务商的 Key</button>
         <span v-if="settingsMsg" :class="settingsMsg.ok ? 'text-emerald' : 'text-red'" class="settings-msg">
           {{ settingsMsg.text }}
         </span>
       </div>
       <div class="privacy-note">
-        ⚠️ 保存后，提问会使用上面选中的服务商。AI 查到的数据（可能包含会员账号、充提金额等）会发送给该服务商（OpenAI 或 Anthropic）。请确认符合你们的数据安全要求。
+        ⚠️ 保存后，提问会使用上面选中的服务商。AI 查到的数据（可能包含会员账号、充提金额等）会发送给该服务商（OpenAI 或 Anthropic；本机 Codex 也是发给 OpenAI）。请确认符合你们的数据安全要求。
       </div>
     </div>
 
