@@ -321,5 +321,61 @@ function build(db: DatabaseSync, siteId: string, currency: string, D: string): S
     }
   } catch {}
 
+  // ===== 7. 游戏输赢（按厂商 & 平台亏/赢 Top5） =====
+  try {
+    const gCnt = db.prepare(`SELECT COUNT(*) AS n FROM game_daily_stats WHERE report_date = ?`).get(D) as any
+    if (Number(gCnt?.n) > 0) {
+      const providers = db
+        .prepare(
+          `SELECT platform_name AS p, SUM(bet) AS bet, SUM(bet_win) AS bw, SUM(bet_count) AS cnt
+           FROM game_daily_stats WHERE report_date = ?
+           GROUP BY platform_name ORDER BY bet DESC LIMIT 8`
+        )
+        .all(D) as any[]
+      const worstGames = db
+        .prepare(
+          `SELECT game_name AS g, platform_name AS p, bet, bet_win AS bw, user_count AS u
+           FROM game_daily_stats WHERE report_date = ? AND bet_win < 0
+           ORDER BY bet_win ASC LIMIT 5`
+        )
+        .all(D) as any[]
+      const bestGames = db
+        .prepare(
+          `SELECT game_name AS g, platform_name AS p, bet, bet_win AS bw, user_count AS u
+           FROM game_daily_stats WHERE report_date = ? AND bet_win > 0
+           ORDER BY bet_win DESC LIMIT 5`
+        )
+        .all(D) as any[]
+      out.push(``, `## 7. 游戏输赢（平台视角：正数 = 平台赢、负数 = 平台亏）`)
+      if (providers.length) {
+        out.push(`按厂商汇总（前 8）：`)
+        out.push(`厂商 | 投注额 | 平台输赢 | 杀率 | 注单数`)
+        out.push(`---|---|---|---|---`)
+        for (const r of providers) {
+          const b = Number(r.bet || 0)
+          const bw = Number(r.bw || 0)
+          const kr = b > 0 ? (bw / b) * 100 : NaN
+          out.push(`${r.p || '(空)'} | ${fmt(b)} | ${fmt(bw)} | ${pct(kr)} | ${fmt(Number(r.cnt || 0))}`)
+        }
+      }
+      if (worstGames.length) {
+        out.push(`平台亏最多的 5 款游戏：`)
+        for (const r of worstGames) {
+          const b = Number(r.bet || 0)
+          const bw = Number(r.bw || 0)
+          out.push(`- [${r.p || '-'}] ${r.g}：平台输赢 ${fmt(bw)}（杀率 ${pct(b > 0 ? (bw / b) * 100 : NaN)}），投注 ${fmt(b)}，${fmt(Number(r.u || 0))}人`)
+        }
+      }
+      if (bestGames.length) {
+        out.push(`平台赢最多的 5 款游戏：`)
+        for (const r of bestGames) {
+          const b = Number(r.bet || 0)
+          const bw = Number(r.bw || 0)
+          out.push(`- [${r.p || '-'}] ${r.g}：平台输赢 +${fmt(bw)}（杀率 ${pct(b > 0 ? (bw / b) * 100 : NaN)}），投注 ${fmt(b)}，${fmt(Number(r.u || 0))}人`)
+        }
+      }
+    }
+  } catch {}
+
   return { siteId, date: D, text: out.join('\n'), updateTime: cur.updateTime, complete }
 }

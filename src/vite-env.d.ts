@@ -545,6 +545,7 @@ export interface BrowserAPI {
     rbSendSummary: (id: string) => Promise<Tab5RbState | null>
     rbDeleteSummary: (id: string) => Promise<Tab5RbState | null>
     rbTestSend: () => Promise<{ ok: boolean; error?: string }>
+    rbSendMenu: (chatId?: string) => Promise<{ ok: boolean; error?: string }>
     onRbState: (callback: (state: Tab5RbState) => void) => () => void
     onStateUpdated: (callback: (state: Tab5WarehouseState) => void) => () => void
     shareGetState: () => Promise<Tab5ShareServerState | null>

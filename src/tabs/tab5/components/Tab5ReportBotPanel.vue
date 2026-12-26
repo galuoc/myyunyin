@@ -142,6 +142,13 @@ async function testSend() {
   testResult.value = res.ok ? '✅ 已发送，去群里看看' : `❌ ${res.error}`
 }
 
+async function sendMenu() {
+  testResult.value = '正在发送底部快捷菜单...'
+  if (formDirty.value) await saveSettings()
+  const res = await api().rbSendMenu()
+  testResult.value = res.ok ? '✅ 底部快捷菜单已发到群里（群里随时发 /menu 也可呼出）' : `❌ ${res.error}`
+}
+
 async function useAsTarget(chatId: string) {
   form.targetChatId = chatId
   await saveSettings()
@@ -347,6 +354,14 @@ onUnmounted(() => off?.())
           <div class="set-row">
             <input v-model="form.targetChatId" class="field-input mono w-220" placeholder="如 -1001234567890" />
             <button class="btn-mini" :disabled="busy || !form.targetChatId.trim() || !state?.running" @click="testSend">测试发送</button>
+            <button
+              class="btn-mini btn-primary"
+              :disabled="busy || !form.targetChatId.trim() || !state?.running"
+              title="向目标群发送底部常驻快捷菜单按钮（群里发 /menu 也可呼出）"
+              @click="sendMenu"
+            >
+              📱 发送底部快捷菜单
+            </button>
             <span class="hint">{{ testResult }}</span>
           </div>
 

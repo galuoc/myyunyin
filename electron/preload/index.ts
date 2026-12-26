@@ -309,6 +309,7 @@ contextBridge.exposeInMainWorld('browserAPI', {
     rbSendSummary: (id: string) => ipcRenderer.invoke('tab5:rb-send-summary', id),
     rbDeleteSummary: (id: string) => ipcRenderer.invoke('tab5:rb-delete-summary', id),
     rbTestSend: () => ipcRenderer.invoke('tab5:rb-test-send'),
+    rbSendMenu: (chatId?: string) => ipcRenderer.invoke('tab5:rb-send-menu', chatId),
     onRbState: (callback: (state: any) => void) => {
       const listener = (_: any, state: any) => callback(state)
       ipcRenderer.on('tab5:rb-state', listener)

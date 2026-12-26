@@ -114,6 +114,13 @@ const CHANNEL_STATS_REFRESH_DAYS = 3
 const CHANNEL_STATS_BACKFILL_DAYS = 150
 const CHANNEL_STATS_BACKFILL_PER_CYCLE = 30
 
+// 游戏输赢统计（/gameStat/listSummary?groupBy=game_id）：仅支持按天汇总，单日约 250 款游戏，500 一页即可拉完
+const GAME_STATS_PAGE_SIZE = 500
+const GAME_STATS_REFRESH_TIME = '00:40'
+const GAME_STATS_REFRESH_DAYS = 3
+const GAME_STATS_BACKFILL_DAYS = 90
+const GAME_STATS_BACKFILL_PER_CYCLE = 15
+
 // 提现前流水：每轮最多处理几笔新提现（每笔请求 2 次后台接口）
 const WITHDRAW_FLOW_PER_CYCLE = 30
 
@@ -480,6 +487,9 @@ export class Tab5Controller {
   private stopChannelStats = false
   private channelStatsLastSyncText = '尚未同步'
   private channelStatsLastError = ''
+  // 游戏每日输赢统计：已刷新最近几天的日期；本次运行中已尝试补拉过的历史日期
+  private gameStatsRefreshedDay = ''
+  private gameStatsBackfillTried = new Set<string>()
 
   private updateSourceStatus(source: Tab5SyncSource, text: string): void {
     if (text) {
@@ -4624,9 +4634,12 @@ export class Tab5Controller {
       let channelNote = ''
       if (!this.shouldStopCurrentCycle) channelNote = await this.syncChannelStats()
 
+      let gameStatNote = ''
+      if (!this.shouldStopCurrentCycle) gameStatNote = await this.syncGameStats()
+
       this.lastSyncTimeText = formatNowTimeText()
       const validParts = summaryParts.filter(Boolean)
-      const summary = `[${triggerLabel}·并发${workerCount}] ${validParts.join(' | ')}${recheckNote}${flowNote}${pruneNote}${channelNote} · 耗时 ${secs(Date.now() - cycleStartedAt)}(各表增量 ${secs(incrementalMs)})`
+      const summary = `[${triggerLabel}·并发${workerCount}] ${validParts.join(' | ')}${recheckNote}${flowNote}${pruneNote}${channelNote}${gameStatNote} · 耗时 ${secs(Date.now() - cycleStartedAt)}(各表增量 ${secs(incrementalMs)})`
       this.statusText = this.isAutoSyncEnabled
         ? `${summary}（${TAB5_SYNC_INTERVAL_MS / 60_000} 分钟后继续）`
         : `${summary}（定时已停止）`
@@ -5077,6 +5090,62 @@ export class Tab5Controller {
       return ' · 渠道统计失败'
     }
     return days.length > 1 ? ` · 渠道统计 ${days.length} 天 ${written} 行` : ''
+  }
+
+  /** 拉取某一天的全量游戏输赢统计（/gameStat/listSummary?groupBy=game_id）并覆盖写入 game_daily_stats */
+  public async syncGameStatsDay(day: string): Promise<number> {
+    const rows: any[] = []
+    let total = Infinity
+    for (let offset = 0; offset < total; offset += GAME_STATS_PAGE_SIZE) {
+      const url = `/gameStat/listSummary?startTime=${encodeURIComponent(
+        day
+      )}&endTime=${encodeURIComponent(
+        day
+      )}&groupBy=game_id&gameId=&gameType=&platformId=&sort=betCountFormat&order=desc&offset=${offset}&limit=${GAME_STATS_PAGE_SIZE}`
+      const resp = await this.requestTab1Json({ pathnameAndSearch: url, method: 'GET' })
+      if (!resp || resp.code !== 200) throw new Error(resp?.msg || '游戏输赢统计接口请求失败，请确认窗口 1 已登录')
+      const list: any[] = Array.isArray(resp.data?.list) ? resp.data.list : []
+      total = Number(resp.data?.total ?? list.length)
+      rows.push(...list)
+      if (list.length === 0 || list.length < GAME_STATS_PAGE_SIZE) break
+    }
+    return this.db.gameStats.replaceDay(day, rows, Number.isFinite(total) ? total : rows.length)
+  }
+
+  /**
+   * 游戏每日输赢统计同步：每轮刷新今天；每天 00:40 后刷新最近 3 天的最终结算数据；
+   * 近 90 天里本地缺失的日期分批补拉（每轮最多 15 天）。失败只记日志，不影响其他数据的同步
+   */
+  private async syncGameStats(): Promise<string> {
+    const today = getUtc7DateString(0)
+    const days = [today]
+    const needRefresh = this.gameStatsRefreshedDay !== today && getUtc7HHMM() >= GAME_STATS_REFRESH_TIME
+    if (needRefresh) {
+      for (let i = 1; i <= GAME_STATS_REFRESH_DAYS; i++) days.push(getUtc7DateString(-i))
+    }
+    const have = this.db.gameStats.getDates(getUtc7DateString(-GAME_STATS_BACKFILL_DAYS), today)
+    let backfill = 0
+    for (let i = 1; i <= GAME_STATS_BACKFILL_DAYS && backfill < GAME_STATS_BACKFILL_PER_CYCLE; i++) {
+      const d = getUtc7DateString(-i)
+      if (have.has(d) || this.gameStatsBackfillTried.has(d) || days.includes(d)) continue
+      days.push(d)
+      backfill++
+    }
+
+    let written = 0
+    try {
+      for (const d of days) {
+        if (this.shouldStopCurrentCycle) break
+        written += await this.syncGameStatsDay(d)
+        this.gameStatsBackfillTried.add(d)
+      }
+      if (needRefresh && !this.shouldStopCurrentCycle) this.gameStatsRefreshedDay = today
+    } catch (err: any) {
+      const msg = err?.message || String(err)
+      this.pushLog(false, `同步游戏输赢统计失败: ${msg}`)
+      return ' · 游戏统计失败'
+    }
+    return ` · 游戏统计 ${days.length} 天 ${written} 行`
   }
 
   private getChannelStatsStatus(): Tab5StatePayload['channelStats'] {

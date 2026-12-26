@@ -551,25 +551,304 @@ export class Tab1AutoLoginManager {
     }
   }
 
-  private async waitForFinishLoad(wc: WebContents, timeoutMs = 15000): Promise<void> {
+  private async clearAuthCookies(siteId: Tab1SiteId): Promise<void> {
+    const profile = getTab1SiteProfile(siteId)
+    try {
+      const ses = session.fromPartition(profile.partition)
+      // 注意：新系统 IAM-ACCESS 的 Cookie path 是 /sys-admin，必须用 profile.apiBase 查询才能查到并清除！
+      const oldCookies = await ses.cookies.get({ url: profile.apiBase })
+      const fallbackHost = new URL(profile.allowedOrigin).host
+      for (const c of oldCookies) {
+        if (c.name === 'IAM-ACCESS' || c.name === 'JSESSIONID') {
+          const scheme = c.secure ? 'https://' : 'http://'
+          const host = (c.domain || '').replace(/^\./, '') || fallbackHost
+          const removeUrl = `${scheme}${host}${c.path || '/'}`
+          await ses.cookies.remove(removeUrl, c.name).catch(() => {})
+        }
+      }
+    } catch {}
+  }
+
+  private async getFreshTotpCode(totpSecret: string): Promise<string> {
+    if (!totpSecret) return ''
+    let totp = generateTotpCode(totpSecret)
+    // 仅在最后 1 秒即将翻窗时稍等下一个周期，避免无谓等待
+    if (totp.remainingSec <= 1) {
+      await SLEEP((totp.remainingSec + 0.35) * 1000)
+      totp = generateTotpCode(totpSecret)
+    }
+    return totp.code
+  }
+
+  /**
+   * 兜底：若 ses.fetch 响应携带 Set-Cookie 但未被自动写入分区 Cookie Jar，手动解析写入
+   */
+  private async applySetCookieHeadersIfNeeded(
+    siteId: Tab1SiteId,
+    loginUrl: string,
+    res: Response
+  ): Promise<void> {
+    if (await this.hasAuthCookie(siteId)) return
+    const profile = getTab1SiteProfile(siteId)
+    const ses = session.fromPartition(profile.partition)
+    const headersAny = res.headers as any
+    const rawList: string[] =
+      typeof headersAny?.getSetCookie === 'function'
+        ? headersAny.getSetCookie()
+        : res.headers.get('set-cookie')
+          ? [res.headers.get('set-cookie') as string]
+          : []
+    if (!rawList.length) return
+
+    const urlObj = new URL(loginUrl)
+    for (const raw of rawList) {
+      const parts = raw.split(';').map((p) => p.trim()).filter(Boolean)
+      if (!parts.length) continue
+      const eqIdx = parts[0].indexOf('=')
+      if (eqIdx <= 0) continue
+      const name = parts[0].slice(0, eqIdx).trim()
+      const value = parts[0].slice(eqIdx + 1).trim()
+      if (!name || !value) continue
+
+      const cookieDetails: Electron.CookiesSetDetails = {
+        url: loginUrl,
+        name,
+        value,
+        path: '/',
+        secure: urlObj.protocol === 'https:',
+      }
+      for (const attr of parts.slice(1)) {
+        const [kRaw, ...vRest] = attr.split('=')
+        const k = kRaw.trim().toLowerCase()
+        const v = vRest.join('=').trim()
+        if (k === 'path' && v) cookieDetails.path = v
+        else if (k === 'domain' && v) cookieDetails.domain = v
+        else if (k === 'httponly') cookieDetails.httpOnly = true
+        else if (k === 'secure') cookieDetails.secure = true
+        else if (k === 'max-age') {
+          const sec = Number(v)
+          if (Number.isFinite(sec)) cookieDetails.expirationDate = Math.floor(Date.now() / 1000) + sec
+        } else if (k === 'expires') {
+          const ts = Date.parse(v)
+          if (Number.isFinite(ts)) cookieDetails.expirationDate = Math.floor(ts / 1000)
+        } else if (k === 'samesite') {
+          const low = v.toLowerCase()
+          if (low === 'strict') cookieDetails.sameSite = 'strict'
+          else if (low === 'lax') cookieDetails.sameSite = 'lax'
+          else if (low === 'none') cookieDetails.sameSite = 'no_restriction'
+        }
+      }
+      await ses.cookies.set(cookieDetails).catch(() => {})
+    }
+  }
+
+  /**
+   * 极速直连登录：直接通过该站点独立分区的 ses.fetch 调用 /sys-admin/auth/login，
+   * 无需等待完整浏览器页面重载与 SPA 渲染，通常 0.3~0.8s 内完成并写入 IAM-ACCESS Cookie。
+   */
+  private async performDirectApiLogin(
+    siteId: Tab1SiteId,
+    cred: { username: string; password: string; totpSecret: string }
+  ): Promise<
+    | { status: 'ok' }
+    | { status: 'fail'; message: string }
+    | { status: 'fallback'; reason: string }
+  > {
+    const profile = getTab1SiteProfile(siteId)
+    const loginUrl = `${profile.allowedOrigin}/sys-admin/auth/login`
+    const ses = session.fromPartition(profile.partition)
+
+    await this.clearAuthCookies(siteId)
+    const totpCode = await this.getFreshTotpCode(cred.totpSecret)
+
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 12_000)
+    try {
+      const res = await ses.fetch(loginUrl, {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          accept: 'application/json',
+          'accept-language': 'zh-CN',
+          'cache-control': 'no-cache',
+          'content-type': 'application/json',
+          lang: 'zh-CN',
+          origin: profile.allowedOrigin,
+          pragma: 'no-cache',
+          referer: `${profile.allowedOrigin}/login`,
+        },
+        body: JSON.stringify({
+          username: cred.username,
+          password: cred.password,
+          totpCode: totpCode || '',
+        }),
+        signal: controller.signal,
+      })
+
+      const text = await res.text().catch(() => '')
+      let json: any = null
+      if (text) {
+        try {
+          json = JSON.parse(text)
+        } catch {}
+      }
+
+      if (res.status === 404 || res.status === 405) {
+        return { status: 'fallback', reason: `HTTP ${res.status}` }
+      }
+
+      if (res.status === 403 || json?.code === 403) {
+        const msg = json?.msg || json?.message || 'Deny'
+        return { status: 'fail', message: `登录被拒绝：${msg}（HTTP 403，请检查 VPN/IP 白名单）` }
+      }
+
+      if (json && typeof json === 'object') {
+        const hasErrorCode =
+          typeof json.code === 'number' && json.code !== 200 && json.code !== 0
+        if (hasErrorCode || json.success === false) {
+          const msg = json.msg || json.message || `错误码 ${json.code}`
+          return { status: 'fail', message: `登录被拒绝：${msg}` }
+        }
+      }
+
+      if (!res.ok) {
+        const msg = json?.msg || json?.message
+        if (msg) return { status: 'fail', message: `登录被拒绝：${msg}（HTTP ${res.status}）` }
+        if (res.status >= 500) {
+          return { status: 'fail', message: `登录接口服务异常（HTTP ${res.status}）` }
+        }
+        return { status: 'fallback', reason: `HTTP ${res.status}` }
+      }
+
+      // 确认新的认证 Cookie 已写入该站点独立分区
+      await this.applySetCookieHeadersIfNeeded(siteId, loginUrl, res)
+      if (await this.hasAuthCookie(siteId)) {
+        return { status: 'ok' }
+      }
+
+      return { status: 'fallback', reason: '接口返回 200 但未写入认证 Cookie' }
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        return { status: 'fail', message: '登录接口请求超时（12s，请检查网络或 VPN）' }
+      }
+      return { status: 'fallback', reason: err?.message || String(err) }
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  private async waitForDomReady(wc: WebContents, timeoutMs = 4000): Promise<void> {
     if (wc.isDestroyed()) return
-    if (!wc.isLoading()) return
+    if (!wc.isLoadingMainFrame()) return
     await new Promise<void>((resolve) => {
       let done = false
       const finish = () => {
         if (done) return
         done = true
         clearTimeout(timer)
+        wc.removeListener('dom-ready', finish)
         wc.removeListener('did-finish-load', finish)
         wc.removeListener('did-fail-load', finish)
         wc.removeListener('destroyed', finish)
         resolve()
       }
       const timer = setTimeout(finish, timeoutMs)
+      wc.once('dom-ready', finish)
       wc.once('did-finish-load', finish)
       wc.once('did-fail-load', finish)
       wc.once('destroyed', finish)
     })
+  }
+
+  /**
+   * 兜底方案：通过页面 DOM 自动填充并点击登录（仅当直连登录接口不可用时触发）
+   */
+  private async performDomAutoLogin(
+    siteId: Tab1SiteId,
+    cred: { username: string; password: string; totpSecret: string },
+    options: { forceReload?: boolean }
+  ): Promise<{ ok: boolean; message?: string }> {
+    const profile = getTab1SiteProfile(siteId)
+    const loginPageUrl = `${profile.allowedOrigin}/login`
+
+    const view = this.ensureSiteView(siteId)
+    if (!view || view.webContents.isDestroyed()) {
+      return { ok: false, message: `无法获取站点 ${siteId} 的浏览器视图` }
+    }
+    const wc = view.webContents
+
+    if (options.forceReload) {
+      await this.clearAuthCookies(siteId)
+      try {
+        await wc.loadURL(loginPageUrl)
+      } catch (err: any) {
+        if (err && err.errno !== -3 && err.code !== 'ERR_ABORTED') {
+          return { ok: false, message: `重新加载登录页失败: ${err.message || err}` }
+        }
+      }
+    } else if (!wc.getURL().startsWith(profile.allowedOrigin)) {
+      try {
+        await wc.loadURL(loginPageUrl)
+      } catch (err: any) {
+        if (err && err.errno !== -3 && err.code !== 'ERR_ABORTED') {
+          return { ok: false, message: `打开站点页面失败: ${err.message || err}` }
+        }
+      }
+    }
+
+    // 只需等主文档 dom-ready（最多 4s），不必傻等所有外链/静态资源 did-finish-load
+    await this.waitForDomReady(wc, 4000)
+
+    // 轮询等待 SPA 挂载登录表单（每 200ms 检测一次，最多 8s）
+    let onLoginPage = false
+    for (let i = 0; i < 40; i++) {
+      if (wc.isDestroyed()) return { ok: false, message: '页面已关闭' }
+      onLoginPage = await this.isWebContentsOnLoginPage(wc)
+      if (onLoginPage) break
+      await SLEEP(200)
+    }
+
+    if (!onLoginPage) {
+      return { ok: false, message: '未检测到登录表单（请确认页面是否停留在登录界面）' }
+    }
+
+    const totpCode = await this.getFreshTotpCode(cred.totpSecret)
+    const submitRes = await wc.executeJavaScript(
+      buildFillAndSubmitScript(cred.username, cred.password, totpCode),
+      true
+    )
+    if (!submitRes?.ok) {
+      return { ok: false, message: submitRes?.error || '填充登录表单失败' }
+    }
+
+    // 每 200ms 轮询等待登录完成（最多 12s）
+    for (let i = 0; i < 60; i++) {
+      await SLEEP(200)
+      if (wc.isDestroyed()) return { ok: false, message: '登录过程中页面已关闭' }
+      const stillLogin = await this.isWebContentsOnLoginPage(wc)
+      if (!stillLogin) {
+        if (await this.hasAuthCookie(siteId)) {
+          return { ok: true }
+        }
+        await SLEEP(200)
+        if ((await this.hasAuthCookie(siteId)) || wc.getURL().startsWith(profile.allowedOrigin)) {
+          return { ok: true }
+        }
+      } else if (i >= 5) {
+        const pageErr = await wc.executeJavaScript(READ_LOGIN_ERROR_SCRIPT, true).catch(() => '')
+        if (pageErr) {
+          return { ok: false, message: `登录被拒绝：${pageErr}` }
+        }
+      }
+    }
+
+    const pageErr = await wc.executeJavaScript(READ_LOGIN_ERROR_SCRIPT, true).catch(() => '')
+    return {
+      ok: false,
+      message: pageErr
+        ? `登录失败：${pageErr}`
+        : '提交登录后超时未跳转（请检查账号/密码/谷歌验证码密钥）',
+    }
   }
 
   /**
@@ -647,9 +926,10 @@ export class Tab1AutoLoginManager {
     const rt = this.runtimes[siteId]
     const profile = getTab1SiteProfile(siteId)
     const reason = options.reason || '自动登录'
+    const startedAt = Date.now()
 
     rt.isLoggingIn = true
-    rt.lastAttemptAt = Date.now()
+    rt.lastAttemptAt = startedAt
     rt.lastError = ''
     this.onStateChanged?.()
 
@@ -670,55 +950,14 @@ export class Tab1AutoLoginManager {
     }
 
     try {
-      const view = this.ensureSiteView(siteId)
-      if (!view || view.webContents.isDestroyed()) {
-        return fail(`无法获取站点 ${siteId} 的浏览器视图`)
-      }
-      const wc = view.webContents
-
-      if (options.forceReload) {
-        // 遇到 401/403 时先清除已失效的认证 Cookie，再加载首页确保 SPA 跳转到登录页
-        // 注意：IAM-ACCESS 的 path 是 /sys-admin，必须用 profile.apiBase 才能查到并清除！
-        try {
-          const ses = session.fromPartition(profile.partition)
-          const oldCookies = await ses.cookies.get({ url: profile.apiBase })
-          const fallbackHost = new URL(profile.allowedOrigin).host
-          for (const c of oldCookies) {
-            if (c.name === 'IAM-ACCESS' || c.name === 'JSESSIONID') {
-              const scheme = c.secure ? 'https://' : 'http://'
-              const host = (c.domain || '').replace(/^\./, '') || fallbackHost
-              const removeUrl = `${scheme}${host}${c.path || '/'}`
-              await ses.cookies.remove(removeUrl, c.name).catch(() => {})
-            }
-          }
-        } catch {}
-        try {
-          await wc.loadURL(profile.url)
-        } catch (err: any) {
-          if (err && err.errno !== -3 && err.code !== 'ERR_ABORTED') {
-            return fail(`重新加载登录页失败: ${err.message || err}`)
-          }
-        }
-      } else if (!wc.getURL().startsWith(profile.allowedOrigin)) {
-        try {
-          await wc.loadURL(profile.url)
-        } catch (err: any) {
-          if (err && err.errno !== -3 && err.code !== 'ERR_ABORTED') {
-            return fail(`打开站点页面失败: ${err.message || err}`)
-          }
-        }
-      }
-
-      await this.waitForFinishLoad(wc, 15000)
-
-      // 等待 SPA 挂载登录表单（最多等 8 秒）
-      let onLoginPage = false
-      for (let i = 0; i < 16; i++) {
-        if (wc.isDestroyed()) return fail('页面已关闭')
-        onLoginPage = await this.isWebContentsOnLoginPage(wc)
-        if (onLoginPage) break
-        // 如果不是强制刷新，且已经有有效 Cookie 也没在登录页，说明已登录
-        if (!options.forceReload && i >= 3 && (await this.hasAuthCookie(siteId))) {
+      // 非强制模式：若页面未停留在登录页且已有有效 Cookie，直接返回
+      if (!options.forceReload) {
+        const existingView = this.getSiteView(siteId)
+        const onLogin =
+          existingView && !existingView.webContents.isDestroyed()
+            ? await this.isWebContentsOnLoginPage(existingView.webContents)
+            : false
+        if (!onLogin && (await this.hasAuthCookie(siteId))) {
           rt.consecutiveFailures = 0
           rt.backoffUntil = 0
           rt.lastLoginText = `${formatNowTimeText()} (${reason}：当前已处于登录态)`
@@ -726,74 +965,50 @@ export class Tab1AutoLoginManager {
           this.onStateChanged?.()
           return { ok: true, message: '当前已处于登录态' }
         }
-        await SLEEP(500)
       }
 
-      if (!onLoginPage) {
-        return fail('未检测到登录表单（请确认页面是否停留在登录界面）')
-      }
-
-      // 生成谷歌验证码：若当前 30s 窗口剩余 <= 2 秒，等待下一个周期避免提交时刚过期
-      let totpCode = ''
-      if (cred.totpSecret) {
-        let totp = generateTotpCode(cred.totpSecret)
-        if (totp.remainingSec <= 2) {
-          await SLEEP((totp.remainingSec + 1) * 1000)
-          totp = generateTotpCode(cred.totpSecret)
+      // 优先走极速直连登录接口（不依赖页面重载/SPA 渲染，通常 < 1s 完成）
+      const directRes = await this.performDirectApiLogin(siteId, cred)
+      let usedDirectApi = false
+      if (directRes.status === 'ok') {
+        usedDirectApi = true
+      } else if (directRes.status === 'fail') {
+        return fail(directRes.message)
+      } else {
+        // 仅当登录接口路径变更或返回非预期结构时，自动降级到优化后的页面 DOM 登录
+        const domRes = await this.performDomAutoLogin(siteId, cred, options)
+        if (!domRes.ok) {
+          return fail(domRes.message || '自动登录失败')
         }
-        totpCode = totp.code
-      }
-
-      const submitRes = await wc.executeJavaScript(
-        buildFillAndSubmitScript(cred.username, cred.password, totpCode),
-        true
-      )
-      if (!submitRes?.ok) {
-        return fail(submitRes?.error || '填充登录表单失败')
-      }
-
-      // 轮询等待登录完成（最多 15 秒）：登录表单消失且拿到新 Cookie
-      let loggedIn = false
-      for (let i = 0; i < 30; i++) {
-        await SLEEP(500)
-        if (wc.isDestroyed()) return fail('登录过程中页面已关闭')
-        const stillLogin = await this.isWebContentsOnLoginPage(wc)
-        if (!stillLogin) {
-          // 给 Cookie 写入一点缓冲时间
-          await SLEEP(400)
-          if (await this.hasAuthCookie(siteId)) {
-            loggedIn = true
-            break
-          }
-          // 即使 Cookie 名称不同，只要已离开登录页且稳定在后台域名下也视为成功
-          if (wc.getURL().startsWith(profile.allowedOrigin)) {
-            loggedIn = true
-            break
-          }
-        } else if (i >= 4) {
-          const pageErr = await wc.executeJavaScript(READ_LOGIN_ERROR_SCRIPT, true).catch(() => '')
-          if (pageErr) {
-            return fail(`登录被拒绝：${pageErr}`)
-          }
-        }
-      }
-
-      if (!loggedIn) {
-        const pageErr = await wc.executeJavaScript(READ_LOGIN_ERROR_SCRIPT, true).catch(() => '')
-        return fail(pageErr ? `登录失败：${pageErr}` : '提交登录后超时未跳转（请检查账号/密码/谷歌验证码密钥）')
       }
 
       // 立即落盘该站点的 Cookie 快照
       await snapshotSessionCookies(profile.partition)
 
+      // 若是直连接口登录成功，异步刷新已存在的 Tab1 视图（让停留在 /login 的页面自动进后台，但不阻塞返回）
+      if (usedDirectApi) {
+        const existingView = this.getSiteView(siteId)
+        if (existingView && !existingView.webContents.isDestroyed()) {
+          const curUrl = existingView.webContents.getURL() || ''
+          if (
+            options.forceReload ||
+            /\/login(?:[/?#]|$)/i.test(curUrl) ||
+            !curUrl.startsWith(profile.allowedOrigin)
+          ) {
+            void existingView.webContents.loadURL(profile.url).catch(() => {})
+          }
+        }
+      }
+
+      const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1)
       rt.consecutiveFailures = 0
       rt.backoffUntil = 0
       rt.lastError = ''
-      rt.lastLoginText = `${formatNowTimeText()} (${reason}成功)`
+      rt.lastLoginText = `${formatNowTimeText()} (${reason}成功 ${elapsedSec}s)`
       rt.isLoggingIn = false
       this.onStateChanged?.()
       this.onLoginSuccess?.(siteId)
-      return { ok: true, message: `站点 ${siteId} 自动登录成功` }
+      return { ok: true, message: `站点 ${siteId} 自动登录成功（耗时 ${elapsedSec}s）` }
     } catch (err: any) {
       return fail(`自动登录异常：${err?.message || String(err)}`)
     }

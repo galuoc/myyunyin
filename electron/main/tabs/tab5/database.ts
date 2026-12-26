@@ -14,6 +14,7 @@ import { UserDailyBetRepository } from './db/repositories/userDailyBetRepository
 import { MaintenanceRepository } from './db/repositories/maintenanceRepository'
 import { FirstDepositPatronSnapshotRepository } from './db/repositories/firstDepositPatronSnapshotRepository'
 import { ChannelStatsRepository } from './db/repositories/channelStatsRepository'
+import { GameStatRepository } from './db/repositories/gameStatRepository'
 import { SuperDoubleRuleRepository } from './db/repositories/superDoubleRuleRepository'
 import { RecallDistributionRepository } from './db/repositories/recallDistributionRepository'
 import { WithdrawFlowRepository } from './db/repositories/withdrawFlowRepository'
@@ -62,6 +63,8 @@ export class Tab5Database {
   public readonly patronSnapshots: FirstDepositPatronSnapshotRepository
   /** 渠道留存 / 转化统计（后台注册渠道统计） */
   public readonly channelStats: ChannelStatsRepository
+  /** 游戏每日输赢统计（后台 /gameStat/listSummary 按天按游戏汇总） */
+  public readonly gameStats: GameStatRepository
   /** 超级加倍档次（召回赠送选档次用，按需同步） */
   public readonly superDoubleRules: SuperDoubleRuleRepository
   public readonly recallDistributions: RecallDistributionRepository
@@ -106,6 +109,7 @@ export class Tab5Database {
     this.maintenance = new MaintenanceRepository(this.db, this.dbPath)
     this.patronSnapshots = new FirstDepositPatronSnapshotRepository(this.db)
     this.channelStats = new ChannelStatsRepository(this.db)
+    this.gameStats = new GameStatRepository(this.db)
     this.superDoubleRules = new SuperDoubleRuleRepository(this.db)
     this.recallDistributions = new RecallDistributionRepository(this.db)
     this.withdrawFlows = new WithdrawFlowRepository(this.db)

@@ -388,7 +388,7 @@ onUnmounted(() => {
             type="button"
             class="al-btn secondary"
             :disabled="saving || testing || currentSiteState.isLoggingIn"
-            title="清掉当前失效 Cookie 后重新打开登录页并自动填充提交"
+            title="清掉当前失效 Cookie 后直连登录接口重新登录并同步刷新后台页"
             @click="handleTestLogin(true)"
           >
             {{ testing || currentSiteState.isLoggingIn ? '登录中...' : '强制重登测试' }}

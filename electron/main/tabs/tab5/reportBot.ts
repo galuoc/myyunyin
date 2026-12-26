@@ -19,6 +19,24 @@ import { htmlToPlain, markdownToTelegramBlocks, packTelegramMessages } from './t
 import { renderTablePng } from './tableImage'
 import { buildDailyComparison } from './reportDaily'
 import { buildSiteDigest, weekdayOf } from './dailyDigest'
+import {
+  RB_MENU_BTN,
+  RB_MENU_BTN_SET,
+  buildCategoryMenu,
+  buildMainReplyKeyboard,
+  buildOrderLookup,
+  buildSyncStatus,
+  buildUserLookup,
+  escHtml,
+  normalizeScope,
+  runQuickQuery,
+  scopeLabel,
+  utc7NowDate,
+  type RbMenuPayload,
+  type RbSiteDbInfo,
+  type RbSiteScope,
+  type TgInlineButton,
+} from './reportBotMenu'
 
 /**
  * Tab5「群报表 AI 分析」：一个独立的 Telegram 机器人（Token 不能和 201 / 106 的问答机器人共用），专门分析表格
@@ -537,6 +555,12 @@ export class Tab5ReportBot {
   private digests: RbDigest[] = []
   private digestTimer: NodeJS.Timeout | null = null
   private digestRunning = false
+  /** 每个群里每个用户各自记住的默认查询站点（all / 201 / 106），互不干扰 */
+  private userSiteScope = new Map<string, RbSiteScope>()
+  /** 交互式「查会员 / 查单」待输入状态（key: chatId:userId，有效期 2 分钟） */
+  private pendingLookup = new Map<string, { kind: 'user' | 'order'; scope: RbSiteScope; expiresAt: number }>()
+  /** 正在手动触发同步的站点，防重复点击 */
+  private syncInFlight = new Set<string>()
 
   constructor(
     private readonly getAnalyst: (siteId: Tab1SiteId) => Tab5AiAnalyst,
@@ -892,6 +916,19 @@ export class Tab5ReportBot {
     }
     this.statusText = `运行中 @${this.botUsername}`
     this.emit()
+    // 注册常用斜杠命令提示（失败不影响运行）
+    void this.api(
+      'setMyCommands',
+      {
+        commands: [
+          { command: 'menu', description: '弹出底部快捷查询菜单' },
+          { command: 'u', description: '查会员档案（用法：/u 账号或ID）' },
+          { command: 'o', description: '查充提订单（用法：/o 订单号）' },
+          { command: 'chatid', description: '查看当前群 ID' },
+        ],
+      },
+      abort.signal
+    ).catch(() => {})
     void this.pollLoop(abort.signal)
   }
 
@@ -926,7 +963,11 @@ export class Tab5ReportBot {
       try {
         const updates = await this.api<any[]>(
           'getUpdates',
-          { offset: this.offset, timeout: POLL_TIMEOUT_SEC, allowed_updates: ['message', 'channel_post', 'my_chat_member'] },
+          {
+            offset: this.offset,
+            timeout: POLL_TIMEOUT_SEC,
+            allowed_updates: ['message', 'channel_post', 'my_chat_member', 'callback_query'],
+          },
           signal,
           (POLL_TIMEOUT_SEC + 10) * 1000
         )
@@ -981,13 +1022,21 @@ export class Tab5ReportBot {
       this.emit()
       return
     }
+    if (update?.callback_query) {
+      await this.handleCallbackQuery(update.callback_query)
+      return
+    }
     const msg = update?.message || update?.channel_post
     if (!msg) return
     const chat = this.touchChat(msg.chat)
     const text = String(msg.text || msg.caption || '').trim()
-    const cmd = /^\/([a-zA-Z_]+)(?:@\w+)?\b/.exec(text)?.[1]?.toLowerCase() || ''
+    const cmdMatch = /^\/([a-zA-Z_]+)(?:@(\w+))?(?:\s+([\s\S]*))?$/.exec(text)
+    const cmd = cmdMatch?.[1]?.toLowerCase() || ''
+    const cmdTarget = cmdMatch?.[2]?.toLowerCase() || ''
+    const cmdArg = (cmdMatch?.[3] || '').trim()
+    const isForOtherBot = Boolean(cmdTarget && this.botUsername && cmdTarget !== this.botUsername.toLowerCase())
 
-    if (cmd === 'chatid' && chat) {
+    if (cmd === 'chatid' && chat && !isForOtherBot) {
       await this.sendText(String(msg.chat.id), `本群 ID：${msg.chat.id}\n群名：${chat.title}`).catch(() => {})
       this.emit()
       return
@@ -995,6 +1044,73 @@ export class Tab5ReportBot {
     // 私聊不回复（只在配置的群里用）
     if (!chat) return
     this.emit()
+
+    // 已配置群里的快捷菜单命令、底部按钮与交互式查询
+    if (!msg.from?.is_bot && !isForOtherBot && this.qaChatIds().has(chat.id)) {
+      const userId = Number(msg.from?.id || 0)
+      if (cmd === 'menu' || cmd === 'start') {
+        await this.sendMenuKeyboard(chat.id, Number(msg.message_id))
+        return
+      }
+      if (cmd === 'u') {
+        const scope = this.getUserScope(chat.id, userId)
+        if (!cmdArg) {
+          this.setPendingLookup(chat.id, userId, 'user', scope)
+          await this.sendText(
+            chat.id,
+            `👤 请直接发送要查的【会员账号或会员 ID】（当前范围：${scopeLabel(scope)}，2 分钟内有效；发「取消」可退出）`,
+            Number(msg.message_id)
+          ).catch(() => {})
+        } else {
+          await this.sendMenuPayload(chat.id, buildUserLookup(cmdArg, this.availableMenuSites(), scope), Number(msg.message_id))
+        }
+        return
+      }
+      if (cmd === 'o') {
+        const scope = this.getUserScope(chat.id, userId)
+        if (!cmdArg) {
+          this.setPendingLookup(chat.id, userId, 'order', scope)
+          await this.sendText(
+            chat.id,
+            `🧾 请直接发送要查的【充值/提现订单号】（当前范围：${scopeLabel(scope)}，2 分钟内有效；发「取消」可退出）`,
+            Number(msg.message_id)
+          ).catch(() => {})
+        } else {
+          await this.sendMenuPayload(chat.id, buildOrderLookup(cmdArg, this.availableMenuSites(), scope), Number(msg.message_id))
+        }
+        return
+      }
+
+      // 底部常驻快捷键盘按钮
+      if (text && RB_MENU_BTN_SET.has(text)) {
+        await this.handleMenuButton(chat, msg, text)
+        return
+      }
+
+      // 交互式查会员 / 查订单：承接用户刚刚点击「查会员档案 / 查充提订单号」后的下一条输入
+      if (text && !text.startsWith('/') && !this.mentionsBot(msg)) {
+        const pKey = `${chat.id}:${userId}`
+        const pending = this.pendingLookup.get(pKey)
+        if (pending) {
+          if (Date.now() > pending.expiresAt) {
+            this.pendingLookup.delete(pKey)
+          } else {
+            this.pendingLookup.delete(pKey)
+            if (/^(取消|退出|cancel)$/i.test(text)) {
+              await this.sendText(chat.id, '已取消本次查询。', Number(msg.message_id)).catch(() => {})
+              return
+            }
+            const sites = this.availableMenuSites()
+            const payload =
+              pending.kind === 'user'
+                ? buildUserLookup(text, sites, pending.scope)
+                : buildOrderLookup(text, sites, pending.scope)
+            await this.sendMenuPayload(chat.id, payload, Number(msg.message_id))
+            return
+          }
+        }
+      }
+    }
 
     // 相册：每张图 / 每个文件是一条消息，@机器人 的说明只在其中一条上，收齐后一起处理
     const groupId = msg.media_group_id
@@ -1009,6 +1125,421 @@ export class Tab5ReportBot {
       void this.handleMessages(chat, msgs).catch((err) => console.error('[Tab5ReportBot] 处理消息失败:', err))
     }, MEDIA_GROUP_WAIT_MS)
     this.mediaGroups.set(key, { msgs, timer })
+  }
+
+  // ---------- 底部快捷键盘 + 多层级内联菜单 ----------
+
+  private availableMenuSites(): RbSiteDbInfo[] {
+    const out: RbSiteDbInfo[] = []
+    for (const id of ['201', '106'] as Tab1SiteId[]) {
+      const ctx = this.getContext(id)
+      if (ctx?.dbPath) {
+        out.push({ id, label: ctx.siteLabel, currency: ctx.currency, dbPath: ctx.dbPath })
+      }
+    }
+    return out
+  }
+
+  private getUserScope(chatId: string, userId: number): RbSiteScope {
+    const saved = this.userSiteScope.get(`${chatId}:${userId}`)
+    const avail = this.availableMenuSites()
+    if (saved) {
+      if (saved === 'all' && avail.length > 1) return 'all'
+      if (avail.some((s) => s.id === saved)) return saved
+    }
+    return avail.length === 1 ? avail[0].id : 'all'
+  }
+
+  private setPendingLookup(chatId: string, userId: number, kind: 'user' | 'order', scope: RbSiteScope) {
+    this.pendingLookup.set(`${chatId}:${userId}`, { kind, scope, expiresAt: Date.now() + 2 * 60_000 })
+  }
+
+  private async sendHtmlWithMarkup(chatId: string, html: string, replyMarkup?: any, replyTo?: number): Promise<number | null> {
+    try {
+      const m = await this.api<{ message_id: number }>('sendMessage', {
+        chat_id: chatId,
+        text: html,
+        parse_mode: 'HTML',
+        link_preview_options: { is_disabled: true },
+        ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+        ...this.replyParams(replyTo),
+      })
+      return Number(m?.message_id || 0) || null
+    } catch (err: any) {
+      if (!/parse|entit|tag/i.test(String(err?.message || ''))) throw err
+      const m = await this.api<{ message_id: number }>('sendMessage', {
+        chat_id: chatId,
+        text: htmlToPlain(html),
+        link_preview_options: { is_disabled: true },
+        ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+        ...this.replyParams(replyTo),
+      })
+      return Number(m?.message_id || 0) || null
+    }
+  }
+
+  private async editHtmlWithMarkup(
+    chatId: string,
+    messageId: number,
+    html: string,
+    inlineKeyboard?: TgInlineButton[][]
+  ): Promise<void> {
+    try {
+      await this.api('editMessageText', {
+        chat_id: chatId,
+        message_id: messageId,
+        text: html,
+        parse_mode: 'HTML',
+        link_preview_options: { is_disabled: true },
+        ...(inlineKeyboard ? { reply_markup: { inline_keyboard: inlineKeyboard } } : {}),
+      })
+    } catch (err: any) {
+      const msg = String(err?.message || '')
+      if (/message is not modified/i.test(msg)) return
+      if (/parse|entit|tag/i.test(msg)) {
+        await this.api('editMessageText', {
+          chat_id: chatId,
+          message_id: messageId,
+          text: htmlToPlain(html),
+          link_preview_options: { is_disabled: true },
+          ...(inlineKeyboard ? { reply_markup: { inline_keyboard: inlineKeyboard } } : {}),
+        }).catch(() => {})
+        return
+      }
+      throw err
+    }
+  }
+
+  private async answerCallback(callbackQueryId: string, text?: string, showAlert = false): Promise<void> {
+    await this.api('answerCallbackQuery', {
+      callback_query_id: callbackQueryId,
+      ...(text ? { text: text.slice(0, 190) } : {}),
+      ...(showAlert ? { show_alert: true } : {}),
+    }).catch(() => {})
+  }
+
+  private async sendMenuPayload(chatId: string, payload: RbMenuPayload, replyTo?: number) {
+    await this.sendHtmlWithMarkup(
+      chatId,
+      payload.html,
+      payload.inlineKeyboard.length ? { inline_keyboard: payload.inlineKeyboard } : undefined,
+      replyTo
+    )
+  }
+
+  /** 向指定群（默认「发送到群」）发送底部常驻快捷菜单键盘 */
+  public async sendMenuKeyboard(chatId?: string, replyTo?: number): Promise<{ ok: boolean; error?: string }> {
+    const target = String(chatId || this.getConfig().targetChatId || '').trim()
+    if (!target) return { ok: false, error: '还没填发送的群 ID' }
+    if (!this.getToken()) return { ok: false, error: '还没填 Bot Token' }
+    try {
+      const avail = this.availableMenuSites()
+      const siteText = avail.length ? avail.map((s) => s.id).join(' / ') : '暂未启用'
+      const text = [
+        `🧭 <b>201 / 106 运营数据快捷菜单已就绪</b>`,
+        `已接入本地库：<b>${escHtml(siteText)}</b>（毫秒级直查，不消耗 AI 额度）`,
+        ``,
+        `• 点击底部按钮可打开多级菜单、切换单站（201 / 106）或双站`,
+        `• 快捷查会员：<code>/u 账号</code> ｜ 快捷查单号：<code>/o 单号</code>`,
+        `• 复杂问题可直接 <code>@${escHtml(this.botUsername || '机器人')} + 问题</code> 交由 AI 分析`,
+      ].join('\n')
+      await this.sendHtmlWithMarkup(target, text, buildMainReplyKeyboard(), replyTo)
+      return { ok: true }
+    } catch (err: any) {
+      return { ok: false, error: err?.message || String(err) }
+    }
+  }
+
+  private async handleMenuButton(chat: RbChat, msg: any, text: string) {
+    const userId = Number(msg.from?.id || 0)
+    const replyTo = Number(msg.message_id)
+    const scope = this.getUserScope(chat.id, userId)
+    const sites = this.availableMenuSites()
+
+    switch (text) {
+      case RB_MENU_BTN.OVERVIEW:
+        await this.sendMenuPayload(chat.id, buildCategoryMenu('ov', scope, sites), replyTo)
+        return
+      case RB_MENU_BTN.PAY:
+        await this.sendMenuPayload(chat.id, buildCategoryMenu('pay', scope, sites), replyTo)
+        return
+      case RB_MENU_BTN.USERS:
+        await this.sendMenuPayload(chat.id, buildCategoryMenu('usr', scope, sites), replyTo)
+        return
+      case RB_MENU_BTN.CHANNEL:
+        await this.sendMenuPayload(chat.id, buildCategoryMenu('ch', scope, sites), replyTo)
+        return
+      case RB_MENU_BTN.LOOKUP:
+        await this.sendMenuPayload(chat.id, buildCategoryMenu('find', scope, sites), replyTo)
+        return
+      case RB_MENU_BTN.SYSTEM:
+        await this.sendMenuPayload(chat.id, buildCategoryMenu('sys', scope, sites), replyTo)
+        return
+      case RB_MENU_BTN.REALTIME:
+        await this.sendMenuPayload(chat.id, runQuickQuery('rt', scope, '', sites), replyTo)
+        return
+      case RB_MENU_BTN.SITE:
+        await this.sendMenuPayload(chat.id, buildCategoryMenu('site', scope, sites), replyTo)
+        return
+    }
+  }
+
+  private buildRecentReportsPayload(chatId: string): RbMenuPayload {
+    const list = this.reports.filter((r) => r.chatId === chatId || r.sentChatId === chatId).slice(0, 5)
+    const lines: string[] = [`📑 <b>本群最近收到的报表</b>（最新 5 份）`]
+    const kb: TgInlineButton[][] = []
+    if (!list.length) {
+      lines.push(``, `本群暂未收到任何 Excel / CSV 报表文件。`)
+    } else {
+      lines.push(``)
+      const btnRow: TgInlineButton[] = []
+      list.forEach((r, idx) => {
+        const status = r.status === 'done' ? '✅已分析' : r.status === 'analyzing' ? '⏳分析中' : r.status === 'error' ? '❌失败' : '📄未分析'
+        lines.push(
+          `${idx + 1}. <code>${escHtml(r.fileName)}</code> · ${status}${r.dataDate ? ` · 最新日 ${escHtml(r.dataDate)}` : ''}`
+        )
+        btnRow.push({ text: `🔄 重分析 #${idx + 1}`, callback_data: `rbm:act:reanalyze:${idx}` })
+        if (btnRow.length === 2 || idx === list.length - 1) {
+          kb.push([...btnRow])
+          btnRow.length = 0
+        }
+      })
+    }
+    kb.push([
+      { text: '🔄 刷新列表', callback_data: 'rbm:act:reports' },
+      { text: '« 返回系统菜单', callback_data: 'rbm:m:sys:all' },
+    ])
+    return { html: lines.join('\n'), inlineKeyboard: kb }
+  }
+
+  private async triggerMenuAiDiagnosis(
+    chat: RbChat,
+    from: any,
+    replyTo: number,
+    topic: string,
+    scope: RbSiteScope
+  ) {
+    if (!this.getConfig().qaEnabled) {
+      await this.sendText(chat.id, '❌ 当前未开启「群里提问」，无法调用 AI 解读。', replyTo).catch(() => {})
+      return
+    }
+    if (this.qaBusyChats.has(chat.id)) {
+      await this.sendText(chat.id, '⏳ 本群上一个 AI 问题还在分析中，请稍候再试。', replyTo).catch(() => {})
+      return
+    }
+    if (!this.analyst().isReady()) {
+      await this.sendText(chat.id, `❌ ${this.getConfig().aiSiteId} 的 AI 设置还没填 API Key。`, replyTo).catch(() => {})
+      return
+    }
+    const today = utc7NowDate()
+    const siteHint = scope === 'all' ? '201 和 106 两个站点' : `${scope} 站点`
+    const question =
+      topic === 'risk'
+        ? `请立刻排查 ${siteHint} 今天（${today} 截至目前实时数据）的风控异常：充提差、杀率、通道成功率、大额提现和新号出款，分站点给出精简结论和建议。`
+        : topic === 'yd'
+          ? `请分析 ${siteHint} 昨天的整体经营表现，对比前一天和前7天均值，指出主要异常、亮点与原因。`
+          : `请结合 ${siteHint} 今天（${today} 截至目前实时数据）的充提、杀率、首充和通道成功率，做一个精简的实时经营诊断。`
+
+    const q: RbQa = {
+      id: `${chat.id}_${replyTo}_${Date.now()}`,
+      chatId: chat.id,
+      chatTitle: chat.title,
+      fromName: `${from?.first_name || ''} ${from?.last_name || ''}`.trim() || (from?.username ? `@${from.username}` : '群成员'),
+      fromId: Number(from?.id || 0),
+      messageId: replyTo,
+      question,
+      files: [],
+      status: 'running',
+      at: Date.now(),
+    }
+    this.qa.unshift(q)
+    this.qa.splice(MAX_QA)
+    this.qaBusyChats.add(chat.id)
+    this.emit()
+    const run = () => this.answerQuestion(q, [], '', null)
+    if (this.qaActive < QA_MAX_CONCURRENT) void this.runQa(run)
+    else this.qaQueue.push(run)
+  }
+
+  private async handleCallbackQuery(cq: any) {
+    const cqId = String(cq?.id || '')
+    const data = String(cq?.data || '')
+    const msg = cq?.message
+    const chatId = String(msg?.chat?.id ?? '')
+    const messageId = Number(msg?.message_id || 0)
+    const userId = Number(cq?.from?.id || 0)
+    if (!cqId || !data.startsWith('rbm:')) return
+
+    if (!chatId || !this.qaChatIds().has(chatId)) {
+      await this.answerCallback(cqId, '该群未开通快捷查询权限', true)
+      return
+    }
+
+    const chat: RbChat = this.touchChat(msg.chat) || { id: chatId, title: String(msg?.chat?.title || chatId), type: String(msg?.chat?.type || 'group'), lastSeenAt: Date.now() }
+    const sites = this.availableMenuSites()
+    const parts = data.split(':')
+    const action = parts[1]
+
+    try {
+      if (action === 'm') {
+        const cat = parts[2] as 'ov' | 'pay' | 'usr' | 'ch' | 'find' | 'sys' | 'site'
+        const scope = normalizeScope(parts[3])
+        const payload = buildCategoryMenu(cat, scope, sites)
+        await this.editHtmlWithMarkup(chatId, messageId, payload.html, payload.inlineKeyboard)
+        await this.answerCallback(cqId)
+        return
+      }
+
+      if (action === 'setsite') {
+        const scope = normalizeScope(parts[2])
+        this.userSiteScope.set(`${chatId}:${userId}`, scope)
+        const payload = buildCategoryMenu('site', scope, sites)
+        await this.editHtmlWithMarkup(chatId, messageId, payload.html, payload.inlineKeyboard)
+        await this.answerCallback(cqId, `已切换你的默认站点：${scopeLabel(scope)}`)
+        return
+      }
+
+      if (action === 'q') {
+        const kind = parts[2] || 'rt'
+        const scope = normalizeScope(parts[3])
+        const arg = parts[4] || ''
+        const payload = runQuickQuery(kind, scope, arg, sites)
+        await this.editHtmlWithMarkup(chatId, messageId, payload.html, payload.inlineKeyboard)
+        await this.answerCallback(cqId, '已更新')
+        return
+      }
+
+      if (action === 'lu') {
+        const kind = parts[2] === 'o' ? 'order' : 'user'
+        const scope = normalizeScope(parts[3])
+        const query = parts.slice(4).join(':')
+        const payload =
+          kind === 'user'
+            ? buildUserLookup(query, sites, scope)
+            : buildOrderLookup(query, sites, scope)
+        await this.editHtmlWithMarkup(chatId, messageId, payload.html, payload.inlineKeyboard)
+        await this.answerCallback(cqId, '已切换')
+        return
+      }
+
+      if (action === 'ask') {
+        const kind = parts[2] === 'order' ? 'order' : 'user'
+        const scope = normalizeScope(parts[3])
+        this.setPendingLookup(chatId, userId, kind, scope)
+        const who = cq?.from?.first_name ? `${escHtml(cq.from.first_name)}，` : ''
+        const tip =
+          kind === 'user'
+            ? `👤 ${who}请直接发送要查的<b>会员账号或会员 ID</b>（范围：${escHtml(scopeLabel(scope))}，2 分钟内有效；发「取消」可退出）`
+            : `🧾 ${who}请直接发送要查的<b>充值/提现订单号</b>（范围：${escHtml(scopeLabel(scope))}，2 分钟内有效；发「取消」可退出）`
+        await this.sendHtmlWithMarkup(chatId, tip)
+        await this.answerCallback(cqId, '请在群里直接发送要查的内容')
+        return
+      }
+
+      if (action === 'act') {
+        const sub = parts[2]
+        const arg = parts[3] || 'all'
+        if (sub === 'digest') {
+          if (this.digestRunning) {
+            await this.answerCallback(cqId, '日报正在生成中，请稍候', true)
+            return
+          }
+          const siteId = arg === '201' || arg === '106' ? (arg as Tab1SiteId) : undefined
+          await this.answerCallback(cqId, `开始生成 ${siteId ? `${siteId} 站点` : '双站'} 昨日 AI 日报`)
+          await this.sendText(
+            chatId,
+            `🤖 正在同步并生成【${siteId ? `${siteId} 站点` : '201 + 106'}】昨日 AI 日报，完成后将自动发送…`,
+            messageId
+          ).catch(() => {})
+          await this.runDigestNow(siteId)
+          return
+        }
+
+        if (sub === 'ai') {
+          const topic = arg
+          const scope = normalizeScope(parts[4])
+          await this.answerCallback(cqId, '已交给 AI 分析，请稍候…')
+          await this.triggerMenuAiDiagnosis(chat, cq.from, messageId, topic, scope)
+          return
+        }
+
+        if (sub === 'reports') {
+          const payload = this.buildRecentReportsPayload(chatId)
+          await this.editHtmlWithMarkup(chatId, messageId, payload.html, payload.inlineKeyboard)
+          await this.answerCallback(cqId)
+          return
+        }
+
+        if (sub === 'reanalyze') {
+          const idx = Number(arg)
+          const list = this.reports.filter((r) => r.chatId === chatId || r.sentChatId === chatId).slice(0, 5)
+          const r = Number.isInteger(idx) ? list[idx] : undefined
+          if (!r) {
+            await this.answerCallback(cqId, '未找到对应报表', true)
+            return
+          }
+          await this.answerCallback(cqId, `开始重新分析：${r.fileName}`)
+          await this.sendText(chatId, `🤖 正在重新分析报表：${r.fileName}…`, messageId).catch(() => {})
+          void this.analyzeNow(r.id, true)
+          return
+        }
+
+        if (sub === 'syncstatus') {
+          const payload = buildSyncStatus(sites)
+          await this.editHtmlWithMarkup(chatId, messageId, payload.html, payload.inlineKeyboard)
+          await this.answerCallback(cqId, '已刷新同步状态')
+          return
+        }
+
+        if (sub === 'syncnow') {
+          const scope = normalizeScope(arg)
+          const targetSites: Tab1SiteId[] =
+            scope === 'all' ? sites.map((s) => s.id) : sites.filter((s) => s.id === scope).map((s) => s.id)
+          if (!targetSites.length) {
+            await this.answerCallback(cqId, '没有可同步的站点', true)
+            return
+          }
+          const busy = targetSites.filter((id) => this.syncInFlight.has(id))
+          if (busy.length === targetSites.length) {
+            await this.answerCallback(cqId, `${busy.join('/')} 正在同步中，请稍候`, true)
+            return
+          }
+          await this.answerCallback(cqId, `开始同步 ${targetSites.join(' / ')} 日运营报表…`)
+          const today = utc7NowDate()
+          const todo = targetSites.filter((id) => !this.syncInFlight.has(id))
+          for (const id of todo) this.syncInFlight.add(id)
+          void (async () => {
+            const results: string[] = []
+            for (const id of todo) {
+              try {
+                await this.refreshSite(id, today)
+                results.push(`✅ ${id} 同步完成`)
+              } catch (err: any) {
+                results.push(`❌ ${id} 同步失败：${err?.message || err}`)
+              } finally {
+                this.syncInFlight.delete(id)
+              }
+            }
+            await this.sendText(chatId, `🔄 日运营报表同步结果：\n${results.join('\n')}`).catch(() => {})
+          })()
+          return
+        }
+
+        if (sub === 'hidekb') {
+          await this.answerCallback(cqId, '已收起底部菜单')
+          await this.sendHtmlWithMarkup(
+            chatId,
+            '🧹 已收起底部快捷菜单，随时发送 <code>/menu</code> 可重新呼出。',
+            { remove_keyboard: true }
+          )
+          return
+        }
+      }
+
+      await this.answerCallback(cqId)
+    } catch (err: any) {
+      await this.answerCallback(cqId, `操作失败：${err?.message || err}`, true)
+    }
   }
 
   /** 一条消息或一个相册：@机器人 的是提问，否则按表格保存 / 分析 */

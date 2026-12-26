@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 import type { Tab5SyncSource } from '../config'
 import { createChannelStatsTables } from './repositories/channelStatsRepository'
+import { createGameStatTables } from './repositories/gameStatRepository'
 
 function applyPragmas(db: DatabaseSync): void {
   db.exec(`
@@ -446,4 +447,5 @@ export function initTab5Schema(db: DatabaseSync): void {
   applyPragmas(db)
   createTablesAndMigrate(db)
   createChannelStatsTables(db)
+  createGameStatTables(db)
 }

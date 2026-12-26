@@ -341,6 +341,8 @@ export class ViewManager {
             await new Promise((res) => setTimeout(res, 15_000))
           }
           await ctl.syncUserDailyBets(date, date, 'AI日报')
+          await ctl.syncGameStatsDay(date).catch(() => {})
+          if (date !== today) await ctl.syncGameStatsDay(today).catch(() => {})
         }
       )
       this.offLocalState = localLlama.onState((state) => notifyRenderer('tab5:local-state', state))
@@ -1824,6 +1826,9 @@ export class ViewManager {
     ipcMain.handle('tab5:rb-send-summary', (_, id: string) => this.tab5ReportBot?.sendSummary(String(id || '')) ?? null)
     ipcMain.handle('tab5:rb-delete-summary', (_, id: string) => this.tab5ReportBot?.deleteSummary(String(id || '')) ?? null)
     ipcMain.handle('tab5:rb-test-send', () => this.tab5ReportBot?.testSend() ?? { ok: false, error: '模块未启用' })
+    ipcMain.handle('tab5:rb-send-menu', (_, chatId?: string) =>
+      this.tab5ReportBot?.sendMenuKeyboard(chatId ? String(chatId) : undefined) ?? { ok: false, error: '模块未启用' }
+    )
     ipcMain.handle('tab5:ai-get-config', () => this.tab5AiAnalyst.getPublicConfig())
     ipcMain.handle('tab5:ai-save-config', (_, patch: any) => this.tab5AiAnalyst.saveConfig(patch || {}))
     ipcMain.handle('tab5:ai-test', () => this.tab5AiAnalyst.testConnection())

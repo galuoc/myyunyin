@@ -415,6 +415,7 @@ ${schemaText}
   - 留存 / 充值：new_user_count 新增会员，new_agent_count 新增代理，reg_and_pay_user_count 新增且首充人数（当天注册且首充），first_pay_user_count 首充人数，second_pay_user_count / third_pay_user_count 二充 / 三充人数，first_day_second_pay_user_count / first_day_third_pay_user_count 当日首充且二充 / 三充人数，recharge_conversion_rate 充值转换率（百分数数值，如 27.13 表示 27.13%），total_pay_user_count / total_pay_amount 充值人数 / 金额，withdraw_user_count / withdraw_amount 提现人数 / 金额，bet_user_count / bet_amount 投注人数 / 金额，user_net_win_loss 会员输赢（负数表示会员输、平台赢）；*_amount 为对应金额。
   - 转化 / 访问：visit_total / visit_total_new 访问合计 / 新增合计，visit_pc、visit_h5、pwa_visit_android / pwa_visit_ios、app_visit_android / app_visit_ios、fast_app_launch、native_app_launch 为各端访问，带 _new 的为新增；install_app / install_pwa / install_app_fast 为原生 App / PWA / 极速 App 的下载安装点击；op_visit_* / op_click_* / op_install_* / op_register_* 为 OP 落地页访问 / 下载点击 / 安装量 / 注册量（_android 安卓，_ios iOS）；new_user_bet_count 新增且投注人数。
   - 常用转化漏斗：访问(visit_total) → 新增会员(new_user_count) → 新增且首充(reg_and_pay_user_count) → 二充(second_pay_user_count)；汇总多天或多个渠道时先 SUM 再相除，不要对比率字段直接求平均。
+- game_daily_stats：后台「游戏统计汇总」（按天 report_date + 游戏 game_id 一行），包含 platform_name 厂商（如 PG/PP/JILI）、game_type_name 游戏类型（如 电子/真人/捕鱼）、game_name 游戏名、bet_count 注单数、user_count 投注人数、bet 投注额、valid_bet 有效投注、win 派彩、bet_win 平台游戏输赢（正数 = 平台赢、负数 = 平台亏）、kill_rate 杀率（百分数数值，如 4.93 表示 4.93%）。汇总多天或按厂商汇总杀率时用 SUM(bet_win) / SUM(bet) * 100，不要直接 AVG(kill_rate)。
 
 ## 查询要求
 - 只能写 SELECT / WITH 查询，每次结果最多返回 ${SQL_MAX_ROWS} 行，请尽量在 SQL 里聚合、排序、LIMIT。
