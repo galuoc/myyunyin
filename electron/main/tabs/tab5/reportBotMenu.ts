@@ -251,6 +251,113 @@ function readOpRows(db: DatabaseSync, from: string, to: string): Map<string, OpR
   return out
 }
 
+/**
+ * 后台日运营报表这一行是否已经是完整的一天：后台算这一行的时间在次日 0 点之后。
+ * 每天 00:30 同步时会顺带拉到「今天」那一行，那时今天才过半小时，数字远小于实际，不能当今天的数据用
+ */
+export function isCompleteOp(r: { date: string; updateTime: string }): boolean {
+  return !!r.updateTime && r.updateTime >= `${addDays(r.date, 1)} 00:00`
+}
+
+interface DayRow extends OpRow {
+  /** true = 后台日报还没跑完，这一行是用订单 / 会员 / 彩金明细实时汇总的 */
+  live: boolean
+  /** live 时：最新一笔充值的时间（UTC+7 HH:MM） */
+  asOf?: string
+  /** live 时输赢 / 投注来自游戏统计（实时）；没有游戏统计时这两项为 NaN */
+  gameLive?: boolean
+}
+
+/** 某天的实时汇总（订单 / 会员 / 彩金明细 + 游戏统计），口径尽量和后台日运营报表一致 */
+function liveDayRow(db: DatabaseSync, date: string): DayRow {
+  const fromTs = dayStartTs(date)
+  const toTs = dayStartTs(addDays(date, 1))
+  const rc = db
+    .prepare(
+      `SELECT SUM(actual_money) AS amt, COUNT(DISTINCT user_id) AS users, MAX(event_ts) AS last
+       FROM recharges WHERE event_date = ? AND is_success = 1`
+    )
+    .get(date) as any
+  const wd = db
+    .prepare(`SELECT SUM(actual_money) AS amt, COUNT(DISTINCT user_id) AS users FROM withdraws WHERE event_date = ? AND is_success = 1`)
+    .get(date) as any
+  const reg = db
+    .prepare(
+      `SELECT COUNT(*) AS n, SUM(CASE WHEN first_recharge_ts >= ? AND first_recharge_ts < ? THEN 1 ELSE 0 END) AS rf
+       FROM users WHERE register_date = ? AND COALESCE(is_test, 0) = 0`
+    )
+    .get(fromTs, toTs, date) as any
+  const first = db
+    .prepare(
+      `SELECT COUNT(*) AS n, SUM(first_recharge_amount) AS amt
+       FROM users WHERE first_recharge_ts >= ? AND first_recharge_ts < ? AND COALESCE(is_test, 0) = 0`
+    )
+    .get(fromTs, toTs) as any
+  // +is_claimed：强制按日期索引，否则 SQLite 会去扫全部已领取彩金（上百万行，1 秒多）
+  const rew = db
+    .prepare(`SELECT SUM(prize_amount) AS amt FROM rewards WHERE event_date = ? AND +is_claimed = 1 AND COALESCE(is_test, 0) = 0`)
+    .get(date) as any
+  let game: any = null
+  try {
+    game = db.prepare(`SELECT SUM(valid_bet) AS bet, SUM(bet_win) AS bw, COUNT(*) AS n FROM game_daily_stats WHERE report_date = ?`).get(date)
+  } catch {
+    // 旧库没有游戏统计表
+  }
+  const gameLive = Number(game?.n || 0) > 0
+  const deposit = Number(rc?.amt || 0)
+  const withdraw = Number(wd?.amt || 0)
+  const register = Number(reg?.n || 0)
+  const firstDeposit = Number(first?.n || 0)
+  const gift = Number(rew?.amt || 0)
+  const profit = gameLive ? Number(game.bw || 0) : NaN
+  const bet = gameLive ? Number(game.bet || 0) : NaN
+  return {
+    date,
+    updateTime: '',
+    adjusted: false,
+    live: true,
+    asOf: rc?.last ? new Date(Number(rc.last) + 7 * 3600_000).toISOString().slice(11, 16) : undefined,
+    gameLive,
+    deposit,
+    withdraw,
+    diff: deposit - withdraw,
+    withdrawRatio: deposit > 0 ? (withdraw / deposit) * 100 : NaN,
+    profit,
+    bet,
+    killRate: bet > 0 ? (profit / bet) * 100 : NaN,
+    gift,
+    giftRatio: deposit > 0 ? (gift / deposit) * 100 : NaN,
+    register,
+    firstDeposit,
+    firstRate: register > 0 ? (firstDeposit / register) * 100 : NaN,
+    firstAmount: Number(first?.amt || 0),
+    regAndFirst: Number(reg?.rf || 0),
+    depositMembers: Number(rc?.users || 0),
+    withdrawMembers: Number(wd?.users || 0),
+    loginMembers: NaN,
+    betMembers: NaN,
+  }
+}
+
+/** 一段日期的每日数据：后台日报已跑完的日期用日报，没跑完的（今天 / 刚过 0 点的昨天）用明细实时汇总 */
+function readDays(db: DatabaseSync, from: string, to: string): Map<string, DayRow> {
+  const ops = readOpRows(db, from, to)
+  const today = utc7NowDate()
+  const out = new Map<string, DayRow>()
+  for (let d = from; d <= to; d = addDays(d, 1)) {
+    const op = ops.get(d)
+    if (op && isCompleteOp(op)) out.set(d, { ...op, live: false })
+    else if (d <= today) out.set(d, liveDayRow(db, d))
+  }
+  return out
+}
+
+/** 实时行的说明：数据截至几点、输赢来源 */
+function liveNote(r: DayRow): string {
+  if (!r.live) return `后台日报 · 更新于 ${r.updateTime || '-'}`
+  return `订单明细实时汇总 · 截至 ${r.asOf || '-'}${r.gameLive ? ' · 输赢来自游戏统计' : ' · 暂无实时输赢'}`
+}
+
 /** 限制单条 Telegram HTML 消息长度，避免触发 4096 字符上限 */
 function clampHtml(lines: string[], maxLen = 3850): string {
   let out = ''
@@ -441,7 +548,10 @@ function buildRealtime(sites: RbSiteDbInfo[], available: RbSiteDbInfo[], scope: 
 
   for (const s of sites) {
     const block = openRoDb(s.dbPath, (db) => {
-      const op = readOpRows(db, today, today).get(today)
+      // 今天的后台日报只是 00:30 的快照，只有跑完的才用；平时全部用明细实时汇总
+      const opRaw = readOpRows(db, today, today).get(today)
+      const op = opRaw && isCompleteOp(opRaw) ? opRaw : undefined
+      const live = op ? null : liveDayRow(db, today)
       const rc = db
         .prepare(
           `SELECT COUNT(*) AS total_n,
@@ -486,12 +596,7 @@ function buildRealtime(sites: RbSiteDbInfo[], available: RbSiteDbInfo[], scope: 
            FROM users WHERE first_recharge_ts >= ? AND first_recharge_ts < ? AND COALESCE(is_test, 0) = 0`
         )
         .get(dayStartTs(today), dayStartTs(addDays(today, 1))) as any
-      const rew = db
-        .prepare(
-          `SELECT SUM(prize_amount) AS amt, COUNT(*) AS n
-           FROM rewards WHERE event_date = ? AND is_claimed = 1 AND COALESCE(is_test, 0) = 0`
-        )
-        .get(today) as any
+      const rew = { amt: live ? live.gift : 0 }
 
       const deposit = op ? op.deposit : Number(rc?.ok_amt || 0)
       const withdraw = op ? op.withdraw : Number(wd?.ok_amt || 0)
@@ -516,6 +621,12 @@ function buildRealtime(sites: RbSiteDbInfo[], available: RbSiteDbInfo[], scope: 
         sub.push(
           `• 输赢 / 杀率：<b>${fmt(op.profit)}</b> / <b>${pct(op.killRate)}</b>（有效投注 ${fmt(op.bet)}）`
         )
+      } else if (live?.gameLive) {
+        sub.push(
+          `• 游戏输赢 / 杀率：<b>${fmt(live.profit)}</b> / <b>${pct(live.killRate)}</b>（有效投注 ${fmt(live.bet)} · 游戏统计实时）`
+        )
+      } else {
+        sub.push(`• 输赢 / 杀率：<i>今天还没有实时数据（后台日报次日 00:08 左右出）</i>`)
       }
       sub.push(
         `• 注册 / 首充：<b>${fmt(regN)}</b> / <b>${fmt(firstN)}</b>（首充率 ${pct(firstRate, 1)} · 首充额 ${fmt(firstAmt)}）`,
@@ -526,9 +637,7 @@ function buildRealtime(sites: RbSiteDbInfo[], available: RbSiteDbInfo[], scope: 
           `• 待审/处理中提现：<b>${fmt(Number(wd.pend_n))}</b> 笔 / <b>${fmt(Number(wd.pend_amt || 0))}</b>`
         )
       }
-      sub.push(
-        `<i>报表更新：${escHtml(op?.updateTime || '仅本地流水实时汇总')}</i>`
-      )
+      sub.push(`<i>${escHtml(op ? `后台日报 · 更新于 ${op.updateTime}` : liveNote(live!))}</i>`)
       return sub
     })
     if (block) lines.push(...block)
@@ -561,7 +670,7 @@ function buildYesterday(sites: RbSiteDbInfo[], available: RbSiteDbInfo[], scope:
 
   for (const s of sites) {
     const block = openRoDb(s.dbPath, (db) => {
-      const ops = readOpRows(db, addDays(yest, -8), yest)
+      const ops = readDays(db, addDays(yest, -8), yest)
       const cur = ops.get(yest)
       if (!cur) return [``, `🏷️ <b>【${s.id} 站点】</b> 尚未同步 ${yest} 的日运营报表`]
       const p = ops.get(prev)
@@ -576,7 +685,7 @@ function buildYesterday(sites: RbSiteDbInfo[], available: RbSiteDbInfo[], scope:
         `• 有效投注：<b>${fmt(cur.bet)}</b>（${deltaPct(cur.bet, a('bet'))}）`,
         `• 注册 / 首充：<b>${fmt(cur.register)}</b> / <b>${fmt(cur.firstDeposit)}</b>（首充率 ${pct(cur.firstRate, 1)} · 较均值 ${deltaPct(cur.firstDeposit, a('firstDeposit'))}）`,
         `• 彩金：<b>${fmt(cur.gift)}</b>（占充值 ${pct(cur.giftRatio, 1)}）· 登录 ${fmt(cur.loginMembers)} / 投注 ${fmt(cur.betMembers)}`,
-        `<i>数据更新：${escHtml(cur.updateTime || '-')}</i>`,
+        `<i>${escHtml(liveNote(cur))}${cur.live ? ' · ⚠️ 后台日报还没出完整数据' : ''}</i>`,
       ]
       return sub
     })
@@ -604,12 +713,12 @@ function buildTrend7(sites: RbSiteDbInfo[], available: RbSiteDbInfo[], scope: Rb
   const days = Array.from({ length: 7 }, (_, i) => addDays(from, i))
   const lines: string[] = [
     `📈 <b>近 7 天经营趋势</b>（${from.slice(5)} ~ ${today.slice(5)}）`,
-    `<i>范围：${escHtml(scopeLabel(scope))} · 今日为实时截至当前</i>`,
+    `<i>范围：${escHtml(scopeLabel(scope))} · 带 * 的日期后台日报还没出，用订单明细实时汇总（杀率要有游戏统计才有）</i>`,
   ]
 
   for (const s of sites) {
     const block = openRoDb(s.dbPath, (db) => {
-      const ops = readOpRows(db, from, today)
+      const ops = readDays(db, from, today)
       const tableLines: string[] = ['日期   充值     提现     充提差   杀率    首充']
       let sumDep = 0
       let sumWd = 0
@@ -627,7 +736,7 @@ function buildTrend7(sites: RbSiteDbInfo[], available: RbSiteDbInfo[], scope: Rb
         sumFirst += r.firstDeposit
         const col = (v: string, w: number) => v.padEnd(w, ' ')
         tableLines.push(
-          `${d.slice(5)}  ${col(fmtCompact(r.deposit), 8)} ${col(fmtCompact(r.withdraw), 8)} ${col(fmtCompact(r.diff), 8)} ${col(pct(r.killRate, 1), 7)} ${fmt(r.firstDeposit)}`
+          `${d.slice(5)}${r.live ? '*' : ' '} ${col(fmtCompact(r.deposit), 8)} ${col(fmtCompact(r.withdraw), 8)} ${col(fmtCompact(r.diff), 8)} ${col(pct(r.killRate, 1), 7)} ${fmt(r.firstDeposit)}`
         )
       }
       const sub = [
@@ -667,19 +776,29 @@ function buildCompareSites(available: RbSiteDbInfo[], period: string): RbMenuPay
 
   const stats = available.map((s) => {
     const agg = openRoDb(s.dbPath, (db) => {
-      const ops = readOpRows(db, from, to)
+      const ops = readDays(db, from, to)
       let deposit = 0, withdraw = 0, profit = 0, bet = 0, gift = 0, register = 0, firstDeposit = 0, firstAmount = 0
+      let liveNoGame = false
+      let gameDays = 0
+      let liveAsOf = ''
       for (const r of ops.values()) {
         deposit += r.deposit
         withdraw += r.withdraw
-        profit += r.profit
-        bet += r.bet
+        // 实时汇总的日子没有游戏统计时，输赢 / 投注拿不到，不计入（下面注明）
+        if (Number.isFinite(r.profit) && Number.isFinite(r.bet)) {
+          profit += r.profit
+          bet += r.bet
+          gameDays++
+        } else liveNoGame = true
+        if (r.live && r.asOf) liveAsOf = r.asOf
         gift += r.gift
         register += r.register
         firstDeposit += r.firstDeposit
         firstAmount += r.firstAmount
       }
-      return { count: ops.size, deposit, withdraw, diff: deposit - withdraw, profit, bet, gift, register, firstDeposit, firstAmount }
+      // 一天输赢都没有（如今天没有游戏统计）：显示「-」，不显示 0
+      if (!gameDays) profit = bet = NaN
+      return { count: ops.size, deposit, withdraw, diff: deposit - withdraw, profit, bet, gift, register, firstDeposit, firstAmount, liveNoGame, liveAsOf }
     })
     return { site: s, agg }
   })
@@ -700,8 +819,8 @@ function buildCompareSites(available: RbSiteDbInfo[], period: string): RbMenuPay
   addRow('提现金额', stats.map((x) => x.agg?.withdraw ?? 0))
   addRow('充提差  ', stats.map((x) => x.agg?.diff ?? 0))
   addRow('提充比  ', stats.map((x) => (x.agg && x.agg.deposit > 0 ? (x.agg.withdraw / x.agg.deposit) * 100 : NaN)), true)
-  addRow('平台输赢', stats.map((x) => x.agg?.profit ?? 0))
-  addRow('有效投注', stats.map((x) => x.agg?.bet ?? 0))
+  addRow('平台输赢', stats.map((x) => x.agg?.profit ?? NaN))
+  addRow('有效投注', stats.map((x) => x.agg?.bet ?? NaN))
   addRow('杀率    ', stats.map((x) => (x.agg && x.agg.bet > 0 ? (x.agg.profit / x.agg.bet) * 100 : NaN)), true)
   addRow('彩金    ', stats.map((x) => x.agg?.gift ?? 0))
   addRow('注册人数', stats.map((x) => x.agg?.register ?? 0))
@@ -709,6 +828,12 @@ function buildCompareSites(available: RbSiteDbInfo[], period: string): RbMenuPay
   addRow('首充率  ', stats.map((x) => (x.agg && x.agg.register > 0 ? (x.agg.firstDeposit / x.agg.register) * 100 : NaN)), true)
 
   lines.push(`<pre>${escHtml(rows.join('\n'))}</pre>`)
+  const notes: string[] = []
+  for (const x of stats) {
+    if (x.agg?.liveAsOf) notes.push(`${x.site.id} 今日为订单明细实时汇总（截至 ${x.agg.liveAsOf}）`)
+    if (x.agg?.liveNoGame) notes.push(`${x.site.id} 今日暂无实时游戏统计，平台输赢 / 有效投注 / 杀率不含今日`)
+  }
+  if (notes.length) lines.push(`<i>${escHtml(notes.join('；'))}</i>`)
 
   return {
     html: clampHtml(lines),
@@ -745,7 +870,7 @@ function buildRiskAlert(
   for (const s of sites) {
     const block = openRoDb(s.dbPath, (db) => {
       const alerts: string[] = []
-      const op = readOpRows(db, D, D).get(D)
+      const op = readDays(db, D, D).get(D)
       if (op) {
         if (op.diff < 0) alerts.push(`🔴 充提差为负：<b>${fmt(op.diff)}</b>（充值 ${fmt(op.deposit)} / 提现 ${fmt(op.withdraw)}）`)
         else if (Number.isFinite(op.withdrawRatio) && op.withdrawRatio > 85) {
@@ -782,8 +907,8 @@ function buildRiskAlert(
         }
       }
 
-      // 单会员大额提现占比 > 15%
-      const totalWd = op?.withdraw || Number((db.prepare(`SELECT SUM(actual_money) AS a FROM withdraws WHERE event_date = ? AND is_success = 1`).get(D) as any)?.a || 0)
+      // 单会员大额提现占比 > 15%：分母和分子都用提现明细，口径一致
+      const totalWd = Number((db.prepare(`SELECT SUM(actual_money) AS a FROM withdraws WHERE event_date = ? AND is_success = 1`).get(D) as any)?.a || 0)
       if (totalWd > 0) {
         const bigWd = db
           .prepare(
@@ -1040,14 +1165,14 @@ function buildWinners(
   const limit = sites.length > 1 ? 6 : 10
   const lines: string[] = [
     `🏆 <b>会员赢钱榜（杀率排查）</b>（${is7d ? `近7天 ${from.slice(5)}~${to.slice(5)}` : `昨日 ${to}`}）`,
-    `<i>范围：${escHtml(scopeLabel(scope))} · 会员视角：正数 = 会员赢钱 / 平台亏损</i>`,
+    `<i>范围：${escHtml(scopeLabel(scope))} · 会员视角：正数 = 会员赢钱 / 平台亏损 · 充 / 提 = 当期成功充提，括号里是没成功的申请和之后已提走的</i>`,
   ]
 
   for (const s of sites) {
     const block = openRoDb(s.dbPath, (db) => {
       const rows = db
         .prepare(
-          `SELECT b.account AS acc, MAX(b.vip_level) AS vip,
+          `SELECT b.user_id AS uid, b.account AS acc, MAX(b.vip_level) AS vip,
                   SUM(b.win_lose) AS wl, SUM(b.valid_bet) AS bet,
                   SUM(b.recharge) AS rech, SUM(b.withdraw) AS wd
            FROM user_daily_bets b LEFT JOIN users u ON u.user_id = b.user_id
@@ -1063,9 +1188,39 @@ function buildWinners(
         sub.push(`暂无该时段会员投注明细（库内最新投注日期：${escHtml(last?.d || '尚未同步')}）`)
         return sub
       }
+      // 赢钱后的提现：当天申请没成功的（超时 / 失败 / 拒绝）、之后（到现在）已成功提走的，「提0」不代表没提
+      const wdStmt = db.prepare(
+        `SELECT SUM(CASE WHEN event_date BETWEEN ? AND ? AND is_success = 0 THEN 1 ELSE 0 END) AS fail_n,
+                -- 没成功的常是同一笔钱反复申请，加起来会夸大，只看最大一笔
+                MAX(CASE WHEN event_date BETWEEN ? AND ? AND is_success = 0 THEN order_money END) AS fail_max,
+                SUM(CASE WHEN event_date > ? AND is_success = 1 THEN actual_money ELSE 0 END) AS later_amt,
+                MAX(CASE WHEN event_date > ? AND is_success = 1 THEN complete_time END) AS later_at,
+                SUM(CASE WHEN event_date > ? AND is_success = 0
+                          AND order_status_text NOT LIKE '%拒绝%' AND order_status_text NOT LIKE '%取消%'
+                          AND order_status_text NOT LIKE '%失败%' AND order_status_text NOT LIKE '%超时%'
+                          AND order_status_text NOT LIKE '%退回%' THEN order_money ELSE 0 END) AS pend_amt
+         FROM withdraws WHERE user_id = ? AND event_date >= ?`
+      )
+      const reg = db.prepare(`SELECT register_date AS d FROM users WHERE user_id = ?`)
       rows.forEach((r, idx) => {
+        const w = wdStmt.get(from, to, from, to, to, to, to, r.uid, from) as any
+        const extra: string[] = []
+        if (Number(w?.fail_n || 0) > 0) extra.push(`申请${w.fail_n}笔未成功（最大 ${fmtCompact(Number(w.fail_max || 0))}）`)
+        if (Number(w?.later_amt || 0) > 0) {
+          extra.push(`之后已提 <b>${fmtCompact(Number(w.later_amt))}</b>${w.later_at ? `(${escHtml(String(w.later_at).slice(5, 16))})` : ''}`)
+        }
+        if (Number(w?.pend_amt || 0) > 0) extra.push(`待审 ${fmtCompact(Number(w.pend_amt))}`)
+        const bet = Number(r.bet)
+        const multiple = bet > 0 ? Number(r.wl) / bet : 0
+        const regDate = String((reg.get(r.uid) as any)?.d || '')
+        const flags: string[] = []
+        // 赢的钱是投注的 3 倍以上（单把爆奖 / 异常），或注册不到 7 天的新号
+        if (multiple >= 3) flags.push(`赢/投 ${multiple.toFixed(1)}倍`)
+        if (regDate && regDate >= addDays(to, -6)) flags.push(`新号 ${regDate.slice(5)}注册`)
         sub.push(
-          `${idx + 1}. <code>${escHtml(r.acc)}</code>(V${r.vip}) · 赢 <b>+${fmt(Number(r.wl))}</b> · 投注 ${fmtCompact(Number(r.bet))} · 充${fmtCompact(Number(r.rech))}/提${fmtCompact(Number(r.wd))}`
+          `${idx + 1}. <code>${escHtml(r.acc)}</code>(V${r.vip}) · 赢 <b>+${fmt(Number(r.wl))}</b> · 投注 ${fmtCompact(bet)} · 充${fmtCompact(Number(r.rech))}/提${fmtCompact(Number(r.wd))}` +
+            (extra.length ? `（${extra.join('，')}）` : '') +
+            (flags.length ? ` ⚠️ ${escHtml(flags.join('、'))}` : '')
         )
       })
       return sub
@@ -1350,7 +1505,7 @@ function buildRewardsBreakdown(
       const sum = db
         .prepare(
           `SELECT SUM(prize_amount) AS amt, COUNT(*) AS n, COUNT(DISTINCT user_id) AS u
-           FROM rewards WHERE event_date BETWEEN ? AND ? AND is_claimed = 1 AND COALESCE(is_test, 0) = 0`
+           FROM rewards WHERE event_date BETWEEN ? AND ? AND +is_claimed = 1 AND COALESCE(is_test, 0) = 0`
         )
         .get(from, to) as any
       const rcSum = db
@@ -1360,7 +1515,7 @@ function buildRewardsBreakdown(
         .prepare(
           `SELECT task_name AS t, SUM(prize_amount) AS amt, COUNT(*) AS n, COUNT(DISTINCT user_id) AS u
            FROM rewards
-           WHERE event_date BETWEEN ? AND ? AND is_claimed = 1 AND COALESCE(is_test, 0) = 0
+           WHERE event_date BETWEEN ? AND ? AND +is_claimed = 1 AND COALESCE(is_test, 0) = 0
            GROUP BY task_name ORDER BY amt DESC LIMIT ?`
         )
         .all(from, to, limit) as any[]

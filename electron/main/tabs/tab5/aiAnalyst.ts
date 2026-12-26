@@ -383,6 +383,10 @@ function runReadOnlySqlInChild(dbPath: string, rawSql: string, outPath?: string)
   })
 }
 
+function nowUtc7Text(): string {
+  return new Date(Date.now() + 7 * 3600_000).toISOString().slice(0, 16).replace('T', ' ')
+}
+
 function buildSystemPrompt(ctx: Tab5AiContext, startDate: string, endDate: string, extraNotes: string): string {
   const schemaText = ctx.schema
     .map((t) => `- ${t.table}(${t.columns.map((c) => `${c.name} ${c.type}`.trim()).join(', ')})`)
@@ -396,6 +400,7 @@ ${
       : `- 站点：${ctx.siteLabel}，货币：${ctx.currency}`
   }
 - 所有日期都是 UTC+7，日期字段格式 YYYY-MM-DD；*_ts 字段为毫秒时间戳
+- 现在是 ${nowUtc7Text()}（UTC+7）：今天（${nowUtc7Text().slice(0, 10)}）还没结束，今天的任何数据都只到现在，不是全天
 - 用户当前在界面上选择的日期区间：${startDate} ~ ${endDate}（用户没指定时间时默认用这个区间）
 
 ## 表结构
@@ -406,7 +411,10 @@ ${schemaText}
 - recharges / withdraws：充值 / 提现订单。is_success = 1 才是成功单，金额用 actual_money，event_date 为到账日期，user_id 关联 users.user_id。
 - rewards：优惠彩金明细。task_type：2 VIP领取、6 活动领取（task_son_type 53 天降宝箱、52 超级加倍）、7 代理佣金、8 返水、9 任务中心-新人（task_name 含「新人福利充值」的是新人充值赠送）、10 任务中心-每日、11 每周、12 利息宝、13 公告、14 APP下载奖励。is_claimed = 1 已领取；is_test = 1 为测试层级，统计时一般排除；prize_amount 为金额；event_date 为创建日期。
 - patrons：养客记录。op_type = 1 为手动开启，preset_amount 为预设养客额度，account3d_id 即会员 user_id，event_date 为日期。
-- daily_op_reports：平台官方日运营报表（最权威的日汇总）。total_deposit 充值总额，game_effective_bet 有效投注，game_profit_loss 平台实际游戏输赢，game_kill_rate 杀率，gift_total 彩金总额，test_gift_total 测试彩金，first_deposit_members 首充人数。
+- daily_op_reports：平台官方日运营报表（最权威的日汇总）。total_deposit 充值总额，game_effective_bet 有效投注，game_profit_loss 平台实际游戏输赢，game_kill_rate 杀率，gift_total 彩金总额，test_gift_total 测试彩金，first_deposit_members 首充人数，raw_update_time 为后台算这一行的时间。
+  - ⚠️ 这张表每天只在 00:30 左右同步一次，同步时会顺带拉到「今天」那一行，但那时今天才过半小时：raw_update_time 早于 report_date 次日 00:00 的行（今天那行一定是）只是凌晨快照，数字远小于实际，绝对不能当成今天 / 全天的数据，也不能拿去和其他天对比。
+  - 只有 raw_update_time ≥ 次日 00:00 的日期才是完整的一天；问「昨天 / 最近几天 / 某天」时用这些完整日期。
+  - 问「今天 / 实时 / 到现在」：充值、提现用 recharges / withdraws（is_success = 1 AND event_date = 今天）汇总，注册、首充用 users（register_date / first_recharge_time 是今天，is_test = 0），并写明数据截至最新一笔订单的时间（MAX(event_ts) 换成 UTC+7）；有效投注、平台输赢、杀率、彩金今天没有实时汇总，直接说明今天看不到，不要拿 daily_op_reports 今天那行凑数。
 - first_deposit_patron_snapshots：每日首充养客统计快照，payload 为 JSON 文本（可用 json_extract 取字段）。
 - channel_stats：后台「注册渠道统计」，每个 统计日期 report_date + 渠道 channel_id 一行，同时包含后台「渠道留存统计」和「渠道转化统计」两张报表的列。数据按渠道归因，是分析渠道质量、投放效果的首选表。
   - 渠道信息：channel_name 渠道名，channel_type_desc 渠道类型，agent_account 代理账号。

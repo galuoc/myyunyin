@@ -289,7 +289,7 @@ function build(db: DatabaseSync, siteId: string, currency: string, D: string): S
                 SUM(CASE WHEN event_date = ? THEN 1 ELSE 0 END) AS n,
                 SUM(CASE WHEN event_date < ? THEN prize_amount ELSE 0 END) AS bamt
          FROM rewards
-         WHERE event_date BETWEEN ? AND ? AND is_claimed = 1 AND COALESCE(is_test, 0) = 0
+         WHERE event_date BETWEEN ? AND ? AND +is_claimed = 1 AND COALESCE(is_test, 0) = 0  -- +is_claimed：强制按日期索引，否则会扫全部已领取彩金
          GROUP BY task_name ORDER BY amt DESC LIMIT 10`
       )
       .all(D, D, prev, base7[base7.length - 1], D) as any[]

@@ -1356,7 +1356,16 @@ export class Tab5ReportBot {
     this.qa.splice(MAX_QA)
     this.qaBusyChats.add(chat.id)
     this.emit()
-    const run = () => this.answerQuestion(q, [], '', null)
+    // 把卡片上程序已算好的数字一起交给 AI（今天用的是订单明细实时汇总，不是 00:30 的日报快照），AI 在此基础上解读，需要时再查库
+    let card = ''
+    try {
+      const [kind, arg] = topic === 'risk' ? ['risk', 'today'] : topic === 'yd' ? ['yd', ''] : ['rt', '']
+      card = htmlToPlain(runQuickQuery(kind, scope, arg, this.availableMenuSites()).html)
+    } catch {
+      card = ''
+    }
+    const run = () =>
+      this.answerQuestion(q, [], card ? `【机器人刚发的数据卡片，程序已算好，数字以此为准】\n${card}`.slice(0, 3000) : '', null)
     if (this.qaActive < QA_MAX_CONCURRENT) void this.runQa(run)
     else this.qaQueue.push(run)
   }
@@ -1370,8 +1379,9 @@ export class Tab5ReportBot {
     const userId = Number(cq?.from?.id || 0)
     if (!cqId || !data.startsWith('rbm:')) return
 
+    // 没开通的群不回复（只结束按钮的转圈）
     if (!chatId || !this.qaChatIds().has(chatId)) {
-      await this.answerCallback(cqId, '该群未开通快捷查询权限', true)
+      await this.answerCallback(cqId).catch(() => {})
       return
     }
 
@@ -1451,7 +1461,7 @@ export class Tab5ReportBot {
             `🤖 正在同步并生成【${siteId ? `${siteId} 站点` : '201 + 106'}】昨日 AI 日报，完成后将自动发送…`,
             messageId
           ).catch(() => {})
-          await this.runDigestNow(siteId)
+          await this.runDigestNow(siteId, undefined, chatId)
           return
         }
 
@@ -1958,32 +1968,33 @@ export class Tab5ReportBot {
   }
 
   /** 页面上手动生成：默认昨天、默认配置的站点 */
-  public async runDigestNow(siteId?: Tab1SiteId, date?: string): Promise<RbState> {
+  /** chatId：群菜单里点的，结果发回点按钮的那个群；页面上点的发到「发送到群」 */
+  public async runDigestNow(siteId?: Tab1SiteId, date?: string, chatId?: string): Promise<RbState> {
     if (this.digestRunning) throw new Error('日报正在生成，请稍候')
     const cfg = this.getConfig()
     const sites = siteId ? [siteId] : cfg.digestSites.length ? cfg.digestSites : (['201', '106'] as Tab1SiteId[])
     const d = date && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : utc7DateOffset(-1)
-    void this.runDigests(sites, d, 'manual')
+    void this.runDigests(sites, d, 'manual', chatId)
     return this.getState()
   }
 
-  private async runDigests(sites: Tab1SiteId[], date: string, trigger: RbDigest['trigger']) {
+  private async runDigests(sites: Tab1SiteId[], date: string, trigger: RbDigest['trigger'], chatId?: string) {
     this.digestRunning = true
     try {
       // 一个站点一条，按顺序发，群里不会交错
-      for (const siteId of sites) await this.runDigest(siteId, date, trigger)
+      for (const siteId of sites) await this.runDigest(siteId, date, trigger, chatId)
     } finally {
       this.digestRunning = false
       this.emit()
     }
   }
 
-  private async runDigest(siteId: Tab1SiteId, date: string, trigger: RbDigest['trigger']) {
+  private async runDigest(siteId: Tab1SiteId, date: string, trigger: RbDigest['trigger'], chatId?: string) {
     const d: RbDigest = { id: `${siteId}-${date}-${Date.now().toString(36)}`, siteId, date, trigger, status: 'running', stage: '同步数据', at: Date.now() }
     this.digests.unshift(d)
     if (this.digests.length > MAX_DIGESTS) this.digests.length = MAX_DIGESTS
     this.emit()
-    const target = this.getConfig().targetChatId
+    const target = chatId || this.getConfig().targetChatId
     try {
       const ctx = this.getContext(siteId)
       if (!ctx) throw new Error(`Tab5 没有启用 ${siteId} 的数据`)
