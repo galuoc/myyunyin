@@ -447,6 +447,7 @@ function handleExportFourTabExcel() {
     endDate: props.endDate,
     usdNote: usdRate.value ? props.usdNote || `1 USD = ${usdRate.value}` : undefined,
     columns: rewardColumns.value,
+    depositMembers: depositMembersByDate.value,
   })
 }
 

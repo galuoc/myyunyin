@@ -179,7 +179,7 @@ onUnmounted(() => offState?.())
         <li>在 Telegram 里找 <b>@BotFather</b>，发送 <code>/newbot</code> 创建机器人，拿到 Bot Token（形如 <code>123456:ABC-...</code>）。</li>
         <li>把 Token 填到下面保存，点「启动机器人」。本程序需要保持打开，机器人才会回复。</li>
         <li>同事私聊机器人提问，第一次会出现在「待审核」，你点「通过」后对方会收到通知，再提问即可。</li>
-        <li><b>直接发问题</b>（不带 <code>/ai</code>）用「🖥️ 本地 AI 模型」回答，数据不出本机；发 <code>/ai 问题</code> 用「AI 数据分析」里配置的云端服务商。</li>
+        <li><b>直接发问题</b>和发 <code>/ai 问题</code> 一样，都用「AI 数据分析」里配置的云端服务商回答（本地 AI 模型暂不用）。</li>
         <li>对方可发 <code>/start</code> 查看帮助和自己的 Telegram ID。</li>
         <li>只处理私聊消息；同一个 Token 不能同时在别的程序里收消息（会报 409 冲突）。</li>
       </ol>

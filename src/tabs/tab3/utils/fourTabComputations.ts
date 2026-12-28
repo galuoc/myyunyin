@@ -431,6 +431,8 @@ export function exportFourTabExcel(params: {
   usdNote?: string
   /** 数据分类 / 奖金表的列（默认 Tab3 的列） */
   columns?: RewardTaskColumn[]
+  /** 每天的充值人数：传了数据分类就多一列「充值人数」，每格多两行「参与/充值」「领取/充值」（和页面上一样） */
+  depositMembers?: Record<string, number>
 }) {
   const {
     dailyOpRows,
@@ -629,11 +631,21 @@ export function exportFourTabExcel(params: {
   // ==================== Tab 2: 数据分类 (去掉黑色标题行，Row 1 直接为表头，Row 2+ 为数据) ====================
   // 有领取金额（Tab5）：总金额后多一列「总领取金额」，每格多一行「领取金额」，奖金表改取领取金额
   const claimed = (dataCategoryHistory || []).some((r) => r.totalClaimedAmount !== undefined)
-  const catStartCol = claimed ? 3 : 2
+  const depMembers = params.depositMembers
+  const ratioOn = !!depMembers
+  const catStartCol = (claimed ? 3 : 2) + (ratioOn ? 1 : 0)
   /** 从数据分类格子的多行文字里取「label：数字」那一行 */
   const extractLine = (ref: string, label: string) =>
     `IFERROR(VALUE(SUBSTITUTE(MID(${ref},FIND("${label}",${ref})+${label.length},FIND(CHAR(10),${ref}&CHAR(10),FIND("${label}",${ref}))-FIND("${label}",${ref})-${label.length}),",","")),0)`
-  const tab2Headers = ['日期', '总金额', ...(claimed ? ['总领取金额'] : []), ...COLS.map((c) => c.label)]
+  const pctText = (n: number | undefined, dep: number) =>
+    dep > 0 ? `${((Number(n ?? 0) / dep) * 100).toFixed(2)}%` : '-'
+  const tab2Headers = [
+    '日期',
+    '总金额',
+    ...(claimed ? ['总领取金额'] : []),
+    ...(ratioOn ? ['充值人数'] : []),
+    ...COLS.map((c) => c.label),
+  ]
   const tab2HeaderRow: ExcelCellItem[] = tab2Headers.map((title) => ({
     value: title,
     isHeader: true,
@@ -664,23 +676,34 @@ export function exportFourTabExcel(params: {
       ).join('+')
       rowCells.push({ value: catRow.totalClaimedAmount ?? 0, formula: claimedFormula })
     }
+    const dep = Number(depMembers?.[catRow.reportDate] ?? 0)
+    if (ratioOn) rowCells.push(dep)
     for (const col of COLS) {
       const cell = catRow.tasks?.[col.taskType]
       const prizeVal = cell ? cell.prizeAmount : 0
       const claimedVal = cell ? cell.claimedCount : 0
       const partVal = cell ? cell.participantCount : 0
+      const base = claimed
+        ? `赠送金额：${prizeVal}\n领取金额：${cell?.claimedAmount ?? 0}\n领取人数：${claimedVal}\n参与人数：${partVal}`
+        : `赠送金额：${prizeVal}\n领取人数：${claimedVal}\n参与人数：${partVal}`
       rowCells.push({
-        value: claimed
-          ? `赠送金额：${prizeVal}\n领取金额：${cell?.claimedAmount ?? 0}\n领取人数：${claimedVal}\n参与人数：${partVal}`
-          : `赠送金额：${prizeVal}\n领取人数：${claimedVal}\n参与人数：${partVal}`,
+        value: ratioOn
+          ? `${base}\n参与/充值：${pctText(partVal, dep)}\n领取/充值：${pctText(claimedVal, dep)}`
+          : base,
         wrapText: true,
       })
     }
     sheet2Rows.push(rowCells)
   })
 
-  const sheet2ColWidths = [15, 20, ...(claimed ? [20] : []), ...COLS.map(() => 24)]
-  const sheet2Xml = buildWorksheetXml(sheet2Rows, sheet2ColWidths, 8, [], claimed ? 80 : 64)
+  const sheet2ColWidths = [15, 20, ...(claimed ? [20] : []), ...(ratioOn ? [12] : []), ...COLS.map(() => 24)]
+  const sheet2Xml = buildWorksheetXml(
+    sheet2Rows,
+    sheet2ColWidths,
+    8,
+    [],
+    (claimed ? 80 : 64) + (ratioOn ? 32 : 0)
+  )
 
   // ==================== Tab 3: 奖金表 (Row 1 SUBTOTAL汇总, Row 2 表头, Row 3+ 数据) ====================
   const bonusAsc = [...bonusRows].sort((a, b) => a.reportDate.localeCompare(b.reportDate))

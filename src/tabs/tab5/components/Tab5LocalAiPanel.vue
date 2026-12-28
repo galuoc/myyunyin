@@ -224,7 +224,7 @@ onUnmounted(() => {
       <div class="usage-box">
         <div class="group-title">📌 怎么用</div>
         <ul>
-          <li><b>Telegram 机器人</b>：授权用户<b>直接发问题</b>（不带 <code>/ai</code>）就用本地模型；发 <code>/ai 问题</code> 仍用「AI 数据分析」里配置的云端服务商。</li>
+          <li><b>Telegram 机器人</b>：目前直接发问题和 <code>/ai 问题</code> 都用「AI 数据分析」里配置的云端服务商，暂不使用本地模型。</li>
           <li><b>AI 数据分析</b>页面：输入框旁边切换「本地 / 云端」即可。</li>
           <li>本地模型只能读文字和表格文件（xlsx / csv / txt），图片和 PDF 请用云端 AI。</li>
           <li>9B 小模型适合查数、简单对比；复杂的归因分析建议用云端 AI。</li>

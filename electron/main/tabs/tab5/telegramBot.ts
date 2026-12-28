@@ -100,17 +100,17 @@ const MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 // 多图 / 多文件（相册）在 Telegram 里是多条消息，等这么久收齐后再合并处理
 const MEDIA_GROUP_WAIT_MS = 1_500
 
+/** 不带 /ai 的普通文字用哪个引擎：先统一用云端 AI，本机模型暂停 */
+const PLAIN_TEXT_ENGINE: TgEngine = 'cloud'
+
 const HELP_TEXT = [
   '🤖 数据分析机器人',
   '',
-  '直接发问题 —— 本地 AI 查询后台数据并分析（数据不出本机），例如：',
+  '直接发问题（带不带 /ai 都行）—— AI 查询后台数据并分析，例如：',
   '昨天的充值、提现和首充人数是多少？',
+  '分析最近 30 天各渠道首充用户的留存差异',
   '',
-  '/ai 你的问题 —— 改用云端 AI（更强，适合复杂分析），例如：',
-  '/ai 分析最近 30 天各渠道首充用户的留存差异',
-  '',
-  '📎 发文件（Excel .xlsx、CSV、TXT）时直接写上问题，或发完后回复（引用）那条消息再提问，AI 会结合文件分析；一次可发多张图片 / 多个文件；',
-  '图片和 PDF 只有云端 AI 能读，请用 /ai 提问。',
+  '📎 发文件（Excel .xlsx、CSV、TXT、图片、PDF）时直接写上问题，或发完后回复（引用）那条消息再提问，AI 会结合文件分析；一次可发多张图片 / 多个文件。',
   '',
   '首次使用需要管理员授权。',
 ].join('\n')
@@ -544,8 +544,8 @@ export class Tab5TelegramBot {
     }
 
     const user = this.upsertUser(msg.from)
-    // 「/ai 问题」用云端 AI；不带命令的普通文字直接交给本机模型
-    const engine: TgEngine | null = cmd === 'ai' ? 'cloud' : !m && text ? 'local' : null
+    // 「/ai 问题」和不带命令的普通文字都用云端 AI（本机模型先停用；要恢复把 PLAIN_TEXT_ENGINE 改回 'local'）
+    const engine: TgEngine | null = cmd === 'ai' ? 'cloud' : !m && text ? PLAIN_TEXT_ENGINE : null
 
     // 只发了文件（说明为空或是其他命令）：授权用户保存到本机，等引用时再用
     if (fileMsgs.length > 0 && !engine) {
@@ -776,7 +776,7 @@ export class Tab5TelegramBot {
       return
     }
     if (engine === 'cloud' && !this.analyst.isReady()) {
-      await this.send(chatId, '❌ 管理员还没有配置云端 AI 的 API Key，可以直接发问题（不带 /ai）使用本地 AI。')
+      await this.send(chatId, '❌ 管理员还没有配置好 AI（接口设置），暂时不能回答，请联系管理员。')
       return
     }
     if (engine === 'local' && !this.analyst.isLocalReady()) {
@@ -873,7 +873,7 @@ export class Tab5TelegramBot {
     if (status !== 'approved') this.analyst.stop(`tg:${userId}`)
     this.emit()
     if (prev !== status && this.running) {
-      if (status === 'approved') await this.send(userId, '✅ 管理员已授权，现在可以直接发问题（本地 AI）或用 /ai 问题（云端 AI）提问了。')
+      if (status === 'approved') await this.send(userId, '✅ 管理员已授权，现在可以直接发问题提问了。')
       else if (prev === 'pending' || prev === 'approved') await this.send(userId, '⛔ 你的使用申请未通过或权限已被收回。')
     }
     return this.getState()
