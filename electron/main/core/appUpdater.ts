@@ -15,7 +15,7 @@ declare const __UPDATE_FEED_URL__: string | undefined
 
 /** 更新地址按打包类型走各自的通道（build-variants.json），201 / 106 包只会更新到同类型的包 */
 export const APP_UPDATE_DEFAULT_URL =
-  typeof __UPDATE_FEED_URL__ === 'string' && __UPDATE_FEED_URL__ ? __UPDATE_FEED_URL__ : 'http://192.168.18.69:11190/update/win/'
+  typeof __UPDATE_FEED_URL__ === 'string' && __UPDATE_FEED_URL__ ? __UPDATE_FEED_URL__ : 'http://192.168.9.188:11190/update/win/'
 
 export interface AppUpdateState {
   status: 'idle' | 'checking' | 'downloading' | 'downloaded' | 'error'
