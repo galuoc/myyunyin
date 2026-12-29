@@ -5,7 +5,8 @@ import { useVirtualRows } from '../../composables/useVirtualRows'
 import Tab6RecallDistribute from './Tab6RecallDistribute.vue'
 
 /**
- * 导入配送：读一个 .xlsx 的所有工作表（每个表都要有「会员账号」「彩金」列，「会员ID」可选），
+ * 导入配送：读一个 .xlsx 的所有工作表（每个表都要有「彩金」列，「会员账号」「会员ID」至少一列；
+ * 只有 ID 没账号的行按 ID 配送，账号用本地会员库补，查不到时记录里用「ID:xxx」），
  * 按彩金归类后用同一个超级加倍档次批量配送；配送记录来源记为 import，在「赠送领取」里单独看
  * 导入的名单和选的档次按站点存在本机 localStorage，不改任何数据
  */
@@ -27,6 +28,8 @@ interface ImportRow {
   userId: string
   account: string
   amount: number
+  /** 表格里没账号，按会员 ID 配送 */
+  byId?: boolean
 }
 interface ImportState {
   fileName: string
@@ -77,7 +80,7 @@ async function pickFile() {
     if (res.canceled) return
     const rows: ImportRow[] = []
     for (const sh of res.sheets) for (const r of sh.rows) rows.push({ sheet: sh.name, ...r })
-    if (rows.length === 0) throw new Error('表格里没有可配送的会员（每个工作表要有「会员账号」「彩金」列）')
+    if (rows.length === 0) throw new Error('表格里没有可配送的会员（每个工作表要有「彩金」列，以及「会员账号」或「会员ID」列）')
     const d = new Date()
     const pad = (n: number) => String(n).padStart(2, '0')
     state.value = {
@@ -109,6 +112,11 @@ function toggleSheet(name: string) {
 const ruleId = computed(() => (props.rules.some((r) => String(r.id) === state.value.ruleId) ? state.value.ruleId : ''))
 const ruleOptions = computed(() => props.rules.filter((r) => r.status === 1 || String(r.id) === state.value.ruleId))
 
+/** 认人用的：有账号用账号，只有 ID（本地库也查不到账号）用「ID:xxx」，配送记录 / 已送统计也按它 */
+const memberKey = (r: { account: string; userId: string }) => r.account || `ID:${r.userId}`
+/** 只有 ID、本地库查不到账号的人数 */
+const noAccountCount = computed(() => listRows.value.filter((r) => !r.account).length)
+
 /** 这次要送的：勾选的工作表；同一个账号出现多次只送第一次 */
 const activeRows = computed(() => {
   const excluded = new Set(state.value.excludedSheets)
@@ -117,7 +125,7 @@ const activeRows = computed(() => {
   let dup = 0
   for (const r of state.value.rows) {
     if (excluded.has(r.sheet)) continue
-    const key = r.account.toLowerCase()
+    const key = memberKey(r).toLowerCase()
     if (seen.has(key)) {
       dup++
       continue
@@ -152,7 +160,7 @@ const sentTitle = (account: string) => {
 
 const showDistribute = ref(false)
 const distributeRows = computed(() =>
-  listRows.value.map((r) => ({ rowKey: r.rowKey, userId: r.userId, account: r.account, amount: r.amount, ruleId: ruleId.value }))
+  listRows.value.map((r) => ({ rowKey: r.rowKey, userId: r.userId, account: r.account, amount: r.amount, ruleId: ruleId.value, byId: !!r.byId }))
 )
 </script>
 
@@ -160,7 +168,7 @@ const distributeRows = computed(() =>
   <div class="gift-import">
     <div class="panel-card">
       <div class="panel-header">
-        <span>📥 导入配送（表格里每个工作表都要有「会员账号」「彩金」列，「会员ID」可选；全部送同一个超级加倍档次）</span>
+        <span>📥 导入配送（每个工作表要有「彩金」列，以及「会员账号」或「会员ID」列，没账号的按 ID 配送；全部送同一个超级加倍档次）</span>
         <div class="header-tools">
           <button class="btn-mini" :disabled="picking" @click="pickFile">{{ picking ? '读取中...' : '📂 选择表格' }}</button>
           <button v-if="state.rows.length" class="btn-mini" @click="clearImport">清空</button>
@@ -202,8 +210,9 @@ const distributeRows = computed(() =>
           <b>{{ formatNumberWithCommas(g.count) }} 人 / {{ formatNumberWithCommas(g.total) }}</b>
         </div>
       </div>
-      <div v-if="activeRows.dup || allErrors.length" class="cond-row text-xs">
+      <div v-if="activeRows.dup || noAccountCount || allErrors.length" class="cond-row text-xs">
         <span v-if="activeRows.dup" class="text-red">同一个账号出现多次的 {{ activeRows.dup }} 行只送第一次。</span>
+        <span v-if="noAccountCount" class="text-muted">有 {{ noAccountCount }} 人只有 ID、本地会员库查不到账号：照样按 ID 配送，但「赠送领取」对不上这些人的领取 / 回充。</span>
         <details v-if="allErrors.length">
           <summary class="text-red">{{ allErrors.length }} 行没读进来（点开看）</summary>
           <div v-for="(e, i) in allErrors" :key="i" class="text-muted">{{ e }}</div>
@@ -243,10 +252,12 @@ const distributeRows = computed(() =>
               <td>{{ r.sheet }}</td>
               <td class="text-right mono">{{ r.line }}</td>
               <td class="mono">{{ r.userId || '-' }}</td>
-              <td>{{ r.account }}</td>
+              <td :title="r.byId ? '表格里没账号，按会员 ID 配送' : ''">
+                {{ r.account || '（本地库没有）' }}<span v-if="r.byId" class="by-id">按ID</span>
+              </td>
               <td class="text-right mono font-bold">{{ formatNumberWithCommas(r.amount) }}</td>
               <td>{{ ruleId ? `${ruleId} ${ruleName(ruleId)}` : '-' }}</td>
-              <td class="text-right mono" :title="sentTitle(r.account)">{{ sentText(r.account) }}</td>
+              <td class="text-right mono" :title="sentTitle(memberKey(r))">{{ sentText(memberKey(r)) }}</td>
             </tr>
             <tr v-if="padBottom > 0" class="pad-row" :style="{ height: `${padBottom}px` }"><td colspan="8"></td></tr>
           </tbody>
@@ -379,6 +390,15 @@ const distributeRows = computed(() =>
   z-index: 2;
   background: #f1f5f9;
   box-shadow: inset 0 -1px 0 #cbd5e1;
+}
+
+.by-id {
+  margin-left: 4px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: #e0f2fe;
+  color: #0369a1;
+  font-size: 11px;
 }
 
 .btn-primary {

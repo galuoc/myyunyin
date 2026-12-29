@@ -15,7 +15,8 @@ import { saveRecallRecords } from './recallRecords'
 
 const props = defineProps<{
   siteId: string
-  rows: { rowKey: string; userId: string; account: string; amount: number; ruleId: string }[]
+  /** byId = 按会员 ID 配送（导入配送里表格没账号的）；这种行 account 可能为空 */
+  rows: { rowKey: string; userId: string; account: string; amount: number; ruleId: string; byId?: boolean }[]
   ruleName: (id: string) => string
   /** 时间范围内每个账号送过几次（按弹窗的标识 / 范围设置统计） */
   sentStats: Map<string, { count: number; lastTime: string; tags: string[] }>
@@ -36,6 +37,8 @@ interface Batch {
   idx: number
   amount: number
   ruleId: string
+  /** 按会员 ID 配送（后台 userType 1） */
+  byId: boolean
   users: { account: string; userId: string }[]
   status: 'pending' | 'running' | 'ok' | 'fail' | 'unknown'
   message: string
@@ -62,6 +65,8 @@ const activityId = computed(() =>
 )
 
 const sentCount = (account: string) => props.sentStats.get(account)?.count ?? 0
+/** 认人用的：有账号用账号，只有 ID 用「ID:xxx」（配送记录 / 已送统计也按它） */
+const memberKey = (u: { account: string; userId: string }) => u.account || `ID:${u.userId}`
 
 /** 按「送过的怎么处理」筛出这次要送的名单行，并统计跳过原因 */
 const plan = computed(() => {
@@ -75,7 +80,7 @@ const plan = computed(() => {
   for (const row of props.rows) {
     // 手动活动 ID 不开超级加倍：档次清空，也不因为没档次跳过
     const r = customActivity.value ? { ...row, ruleId: '' } : row
-    if (!(r.amount > 0) || !r.account) {
+    if (!(r.amount > 0) || !(r.byId ? r.userId : r.account)) {
       zero++
       continue
     }
@@ -83,19 +88,20 @@ const plan = computed(() => {
       noRule++
       continue
     }
-    const history = sentCount(r.account)
+    const key = memberKey(r)
+    const history = sentCount(key)
     if (s.repeatMode === 'skipSent' && history > 0) {
       sent++
       continue
     }
     if (s.repeatMode === 'maxTimes') {
       // 送满 N 次不再送：这次最多补到 N 次
-      const n = used.get(r.account) ?? 0
+      const n = used.get(key) ?? 0
       if (history + n >= maxTimes) {
         sent++
         continue
       }
-      used.set(r.account, n + 1)
+      used.set(key, n + 1)
     }
     rows.push(r)
   }
@@ -104,10 +110,11 @@ const plan = computed(() => {
 const skipped = computed(() => plan.value.skipped)
 
 function buildBatches(): Batch[] {
-  const groups = new Map<string, { amount: number; ruleId: string; users: { account: string; userId: string }[] }>()
+  const groups = new Map<string, { amount: number; ruleId: string; byId: boolean; users: { account: string; userId: string }[] }>()
   for (const r of plan.value.rows) {
-    const k = `${r.amount}|${r.ruleId}`
-    if (!groups.has(k)) groups.set(k, { amount: r.amount, ruleId: r.ruleId, users: [] })
+    const byId = !!r.byId
+    const k = `${r.amount}|${r.ruleId}|${byId ? 'id' : 'acc'}`
+    if (!groups.has(k)) groups.set(k, { amount: r.amount, ruleId: r.ruleId, byId, users: [] })
     groups.get(k)!.users.push({ account: r.account, userId: r.userId })
   }
   const out: Batch[] = []
@@ -115,12 +122,12 @@ function buildBatches(): Batch[] {
     // 同一账号在一组里出现多次（送多次）：拆到不同批次
     const batches: { account: string; userId: string }[][] = []
     for (const u of g.users) {
-      let b = batches.find((x) => x.length < BATCH_SIZE && !x.some((y) => y.account === u.account))
+      let b = batches.find((x) => x.length < BATCH_SIZE && !x.some((y) => memberKey(y) === memberKey(u)))
       if (!b) batches.push((b = []))
       b.push(u)
     }
     for (const users of batches) {
-      out.push({ idx: out.length + 1, amount: g.amount, ruleId: g.ruleId, users, status: 'pending', message: '' })
+      out.push({ idx: out.length + 1, amount: g.amount, ruleId: g.ruleId, byId: g.byId, users, status: 'pending', message: '' })
     }
   }
   return out
@@ -174,6 +181,7 @@ async function sendBatch(b: Batch): Promise<void> {
       activityId: activityId.value,
       tag: String(s.tag).trim(),
       users: b.users.map((u) => ({ account: u.account, userId: u.userId })),
+      byId: b.byId,
       amount: b.amount,
       playCodeMul: Number(s.playCodeMul),
       playCodeLimit: Number(s.playCodeLimit),
@@ -190,7 +198,7 @@ async function sendBatch(b: Batch): Promise<void> {
         b.users.map((u) => ({
           source: props.source,
           tag: String(s.tag).trim(),
-          account: u.account,
+          account: memberKey(u),
           userId: u.userId,
           amount: b.amount,
           ruleId: b.ruleId,
@@ -262,6 +270,9 @@ async function run(list: Batch[]) {
     await props.reloadStats()
   }
 }
+
+/** 批次里的人：按 ID 配送的列 ID，否则列账号 */
+const batchUsers = (b: Batch) => b.users.map((u) => (b.byId ? u.userId : u.account)).join(',')
 
 /** 测试：只配送第一批里的第一个账号 */
 async function testFirst() {
@@ -461,7 +472,7 @@ const statusText = (b: Batch) =>
                 <td class="text-right mono">{{ formatNumberWithCommas(b.amount) }}</td>
                 <td :title="b.ruleId">{{ b.ruleId ? `${b.ruleId} ${ruleName(b.ruleId)}` : '不开超级加倍' }}</td>
                 <td class="text-right mono">{{ b.users.length }}</td>
-                <td class="accounts" :title="b.users.map((u) => u.account).join(',')">{{ b.users.map((u) => u.account).join(',') }}</td>
+                <td class="accounts" :title="batchUsers(b)">{{ b.byId ? '按ID：' : '' }}{{ batchUsers(b) }}</td>
                 <td
                   :class="{ 'text-emerald': b.status === 'ok', 'text-red': b.status === 'fail' || b.status === 'unknown' }"
                   :title="b.message"

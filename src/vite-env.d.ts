@@ -628,13 +628,13 @@ export interface BrowserAPI {
       force?: boolean
     ) => Promise<{ ok: true; rates: { IDR: number; VND: number }; updatedAt: number; stale?: boolean } | { ok: false; error: string }>
     /** 召回赠送：选超级加倍档次表格并读出来（本机） */
-    /** 导入配送：选 .xlsx，解析所有工作表的会员账号 / 彩金 / 会员ID */
+    /** 导入配送：选 .xlsx，解析所有工作表的会员账号 / 彩金 / 会员ID；byId = 表格里没账号，按 ID 配送（account 是本地库补的，可能为空） */
     pickGiftImport: () => Promise<
       | {
           ok: true
           canceled: boolean
           fileName: string
-          sheets: { name: string; rows: { line: number; userId: string; account: string; amount: number }[]; errors: string[] }[]
+          sheets: { name: string; rows: { line: number; userId: string; account: string; amount: number; byId?: boolean }[]; errors: string[] }[]
         }
       | { ok: false; error: string }
     >
@@ -661,6 +661,8 @@ export interface BrowserAPI {
       activityId: string
       tag: string
       users: { account: string; userId: string }[]
+      /** 按会员 ID 配送（后台 userType 1） */
+      byId?: boolean
       amount: number
       playCodeMul: number
       playCodeLimit: number

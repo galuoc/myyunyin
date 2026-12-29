@@ -159,29 +159,39 @@ function exportExcel() {
   const range = `${props.startDate} ~ ${props.endDate}`
   const site = props.siteId ? `（${props.siteId}）` : ''
   const now = new Date(Date.now() + 7 * 3600_000).toISOString().slice(0, 16).replace(/[-:T]/g, '')
-  const heads = ['充值人数', '充值金额', ...SEQS.map(seqLabel)]
+  // 2存起每一列后面跟一列「占首充」百分比（跟页面上括号里的一样）
+  const heads = ['充值人数', '充值金额', ...SEQS.flatMap((n) => (n === 1 ? [seqLabel(n)] : [seqLabel(n), `${seqLabel(n)}占首充`]))]
   const lastCol = String.fromCharCode(65 + heads.length)
-  const toRow = (first: string, payers: Cell, seq: Cell[]) => [first, payers.users, payers.amount, ...seq.map((c) => c.users)]
-  const dayTitle = `存款统计（人数）${site}　｜　${range}　｜　渠道：${channelLabel.value}${sameOn.value ? '　｜　2存起只算当天首充的人' : ''}`
+  const pct = (v: number, base: number): ExcelCellItem | null => (base > 0 && v > 0 ? { value: v / base, isPercent: true } : null)
+  const seqCells = (seq: Cell[], key: 'users' | 'amount') =>
+    seq.flatMap((c, i) => (i === 0 ? [c[key]] : [c[key], pct(c[key], seq[0][key])]))
+  const toRow = (first: string, payers: Cell, seq: Cell[], key: 'users' | 'amount' = 'users') => [
+    first,
+    payers.users,
+    payers.amount,
+    ...seqCells(seq, key),
+  ]
+  const sameNote = sameOn.value ? '　｜　2存起只算当天首充的人' : ''
+  const dayTitle = `存款统计（人数）${site}　｜　${range}　｜　渠道：${channelLabel.value}${sameNote}`
   const head: ExcelCellItem[] = ['日期', ...heads].map((v) => ({ value: v, isHeader: true }))
   const dayBody = [
     ...dayRows.value.map((r) => toRow(r.d, r.payers, r.seq)),
     [{ value: '合计', isHeader: true }, ...toRow('', total.value.payers, total.value.seq).slice(1)],
   ]
-  const amtTitle = `存款统计（金额）${site}　｜　${range}　｜　渠道：${channelLabel.value}${sameOn.value ? '　｜　2存起只算当天首充的人' : ''}`
+  const amtTitle = `存款统计（金额，占首充按金额算）${site}　｜　${range}　｜　渠道：${channelLabel.value}${sameNote}`
   const amtBody = [
-    ...dayRows.value.map((r) => [r.d, r.payers.users, r.payers.amount, ...r.seq.map((c) => c.amount)]),
-    [{ value: '合计', isHeader: true }, total.value.payers.users, total.value.payers.amount, ...total.value.seq.map((c) => c.amount)],
+    ...dayRows.value.map((r) => toRow(r.d, r.payers, r.seq, 'amount')),
+    [{ value: '合计', isHeader: true }, ...toRow('', total.value.payers, total.value.seq, 'amount').slice(1)],
   ]
-  const chTitle = `存款统计 · 按渠道（人数）${site}　｜　${range}`
+  const chTitle = `存款统计 · 按渠道（人数）${site}　｜　${range}${sameNote}`
   const chHead: ExcelCellItem[] = ['注册渠道', ...heads].map((v) => ({ value: v, isHeader: true }))
   const chBody = channelSummary.value.map((c) => toRow(c.ch, c.payers, c.seq))
-  const widths = [14, 12, 16, ...SEQS.map(() => 10)]
+  const seqWidths = (w: number) => SEQS.flatMap((n) => (n === 1 ? [w] : [w, 11]))
   triggerMultiSheetXlsxDownload(
     [
-      { name: '每天人数', xml: buildWorksheetXml([[{ value: dayTitle, isHeader: true }], head, ...dayBody], widths, 1, [`A1:${lastCol}1`], 22, 2) },
-      { name: '每天金额', xml: buildWorksheetXml([[{ value: amtTitle, isHeader: true }], head, ...amtBody], [14, 12, 16, ...SEQS.map(() => 14)], 1, [`A1:${lastCol}1`], 22, 2) },
-      { name: '按渠道', xml: buildWorksheetXml([[{ value: chTitle, isHeader: true }], chHead, ...chBody], [20, 12, 16, ...SEQS.map(() => 10)], 1, [`A1:${lastCol}1`], 22, 2) },
+      { name: '每天人数', xml: buildWorksheetXml([[{ value: dayTitle, isHeader: true }], head, ...dayBody], [14, 12, 16, ...seqWidths(10)], 1, [`A1:${lastCol}1`], 22, 2) },
+      { name: '每天金额', xml: buildWorksheetXml([[{ value: amtTitle, isHeader: true }], head, ...amtBody], [14, 12, 16, ...seqWidths(14)], 1, [`A1:${lastCol}1`], 22, 2) },
+      { name: '按渠道', xml: buildWorksheetXml([[{ value: chTitle, isHeader: true }], chHead, ...chBody], [20, 12, 16, ...seqWidths(10)], 1, [`A1:${lastCol}1`], 22, 2) },
     ],
     `存款统计_${props.siteId || ''}_${now}.xlsx`
   )

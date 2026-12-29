@@ -4725,8 +4725,8 @@ export class Tab5Controller {
    * 表头按本程序生成的方案表：档次名称（建议）、第N阶 充值金额、第N阶 倍数
    */
   /**
-   * 导入配送：选一个 .xlsx，读所有工作表；每个表第一行是表头，按「会员账号」「彩金」（必须）、「会员ID」（可选）取列
-   * 只解析，不写任何数据
+   * 导入配送：选一个 .xlsx，读所有工作表；每个表第一行是表头，「彩金」必须，「会员账号」「会员ID」至少有一个；
+   * 没有账号只有 ID 的行按 ID 配送，账号用本地会员库按 ID 补上（查不到就空着）。只解析，不写任何数据
    */
   public async pickGiftImportFile() {
     const picked = await dialog.showOpenDialog({
@@ -4748,25 +4748,32 @@ export class Tab5Controller {
       const cAcc = header.indexOf('会员账号')
       const cAmt = header.indexOf('彩金')
       const cId = header.indexOf('会员ID')
-      const rows: { line: number; userId: string; account: string; amount: number }[] = []
       const errors: string[] = []
-      if (cAcc < 0 || cAmt < 0) {
-        errors.push('表头没有「会员账号」或「彩金」列，整个表跳过')
+      const rows: { line: number; userId: string; account: string; amount: number; byId: boolean }[] = []
+      if (cAmt < 0 || (cAcc < 0 && cId < 0)) {
+        errors.push('表头要有「彩金」列，以及「会员账号」或「会员ID」列，整个表跳过')
         return { name: sh.name, rows, errors }
       }
       for (let r = 1; r < sh.rows.length; r++) {
         const line = sh.rows[r] || []
-        const account = String(line[cAcc] ?? '').trim()
+        const account = cAcc >= 0 ? String(line[cAcc] ?? '').trim() : ''
+        const userId = cId >= 0 ? String(line[cId] ?? '').trim() : ''
         const amount = num(line[cAmt])
-        if (!account && !String(line[cAmt] ?? '').trim()) continue
-        if (!account || !(amount > 0)) {
-          errors.push(`第 ${r + 1} 行：账号「${account || '空'}」彩金「${line[cAmt] ?? ''}」不对，已跳过`)
+        if (!account && !userId && !String(line[cAmt] ?? '').trim()) continue
+        if ((!account && !/^\d+$/.test(userId)) || !(amount > 0)) {
+          errors.push(`第 ${r + 1} 行：账号「${account || '空'}」ID「${userId || '空'}」彩金「${line[cAmt] ?? ''}」不对，已跳过`)
           continue
         }
-        rows.push({ line: r + 1, userId: cId >= 0 ? String(line[cId] ?? '').trim() : '', account, amount })
+        rows.push({ line: r + 1, userId, account, amount, byId: !account })
       }
       return { name: sh.name, rows, errors: errors.slice(0, 50) }
     })
+    // 只有 ID 的行：账号从本地会员库补上（「已送」统计、配送记录按账号算）
+    const ids = out.flatMap((sh) => sh.rows.filter((r) => r.byId).map((r) => r.userId))
+    if (ids.length) {
+      const map = this.db.users.accountsByIds(ids)
+      for (const sh of out) for (const r of sh.rows) if (r.byId) r.account = map.get(r.userId) || ''
+    }
     return { ok: true, canceled: false, fileName: path.basename(file), sheets: out }
   }
 
@@ -4872,20 +4879,23 @@ export class Tab5Controller {
    */
   public async distributeActivity(input: any) {
     const activityId = String(input?.activityId ?? '').trim()
-    // users: [{ account, userId }]，同一账号只留一个
-    const userMap = new Map<string, string>()
+    /** byId = 按会员 ID 配送（后台 userType 1），否则按账号（userType 0） */
+    const byId = !!input?.byId
+    // users: [{ account, userId }]，同一账号（按 ID 时同一 ID）只留一个
+    const userSet = new Set<string>()
     for (const u of Array.isArray(input?.users) ? input.users : []) {
-      const account = String(u?.account ?? '').trim()
-      if (account && !userMap.has(account)) userMap.set(account, String(u?.userId ?? '').trim())
+      const key = String((byId ? u?.userId : u?.account) ?? '').trim()
+      if (key) userSet.add(key)
     }
-    const accounts = Array.from(userMap.keys())
+    const accounts = Array.from(userSet)
     const tag = String(input?.tag ?? '').trim().slice(0, 50)
     const amount = Number(input?.amount)
     const playCodeMul = Number(input?.playCodeMul)
     const playCodeLimit = Number(input?.playCodeLimit ?? 0)
     const ruleId = String(input?.superDoubleRuleId ?? '').trim()
     if (!/^\d+$/.test(activityId)) return { ok: false, message: '活动 ID 要是数字' }
-    if (accounts.length === 0 || accounts.length > 200) return { ok: false, message: '账号数量不对（1~200 个）' }
+    if (accounts.length === 0 || accounts.length > 200) return { ok: false, message: `${byId ? '会员 ID' : '账号'}数量不对（1~200 个）` }
+    if (byId && accounts.some((a) => !/^\d+$/.test(a))) return { ok: false, message: '会员 ID 要是数字' }
     if (accounts.some((a) => /[,，\s]/.test(a))) return { ok: false, message: '账号里不能有逗号或空格' }
     if (!(amount > 0)) return { ok: false, message: '配送金额要大于 0' }
     if (!(playCodeMul >= 0)) return { ok: false, message: '打码倍数不对' }
@@ -4897,7 +4907,7 @@ export class Tab5Controller {
     const body = {
       activityId,
       distributeType: '0',
-      userType: '0',
+      userType: byId ? '1' : '0',
       userTypeContent: accounts.join(','),
       amount: String(amount),
       distributeTime,
@@ -4909,7 +4919,7 @@ export class Tab5Controller {
       frontRemark: String(input?.frontRemark ?? ''),
       backendRemark: String(input?.backendRemark ?? ''),
     }
-    const label = `活动 ${activityId} 配送 ${accounts.length} 人 × ${amount}${ruleId ? `（超级加倍 ${ruleId}）` : ''}`
+    const label = `活动 ${activityId}${byId ? ' 按 ID' : ''} 配送 ${accounts.length} 人 × ${amount}${ruleId ? `（超级加倍 ${ruleId}）` : ''}`
     try {
       const resp = await this.requestTab1Json({ pathnameAndSearch: '/activity/distribute', method: 'POST', body, noFallback: true })
       const ok = !!resp && (resp.code === 200 || resp.code === 0)

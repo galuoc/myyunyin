@@ -310,6 +310,20 @@ export class UserRepository {
     return Number(res.changes ?? 0)
   }
 
+  /** 按会员 ID 查账号（导入配送只有 ID 时补账号用），查不到的不在结果里 */
+  public accountsByIds(ids: string[]): Map<string, string> {
+    const out = new Map<string, string>()
+    const list = [...new Set(ids.map((x) => String(x).trim()).filter(Boolean))]
+    for (let i = 0; i < list.length; i += 500) {
+      const chunk = list.slice(i, i + 500)
+      const rows: any[] = this.db
+        .prepare(`SELECT user_id, account FROM users WHERE user_id IN (${chunk.map(() => '?').join(',')})`)
+        .all(...chunk)
+      for (const r of rows) if (r.account) out.set(String(r.user_id), String(r.account))
+    }
+    return out
+  }
+
   /**
    * 手动把会员标成测试（只改本地库）：按会员 ID 或账号找，is_test = 1，并记进 manual_test_users，以后同步也不变
    */

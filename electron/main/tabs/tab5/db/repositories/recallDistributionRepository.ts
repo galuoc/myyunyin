@@ -161,8 +161,30 @@ export class RecallDistributionRepository {
     }
   }
 
+  /**
+   * 按会员 ID 配送时本地库还查不到账号的记录，账号记成「ID:xxx」；
+   * 会员同步进来后用 user_id 到会员表找回真实账号改回去，这样已送统计 / 领取记录都能按账号对上。返回改了几条
+   */
+  public fillAccountsFromUsers(): number {
+    try {
+      const res = this.db
+        .prepare(
+          `UPDATE recall_distributions
+           SET user_account = (SELECT u.account FROM users u WHERE u.user_id = recall_distributions.user_id AND u.account <> '' LIMIT 1)
+           WHERE user_account LIKE 'ID:%' AND user_id <> ''
+             AND EXISTS (SELECT 1 FROM users u WHERE u.user_id = recall_distributions.user_id AND u.account <> '')`
+        )
+        .run()
+      return Number(res.changes ?? 0)
+    } catch {
+      // 会员表还没建（新库）：先不补
+      return 0
+    }
+  }
+
   /** 时间范围内每个账号的配送次数（tag 不为 null 时只算这个标识） */
   public stats(startTs: number, endTs: number, tag: string | null): RecallDistributionStat[] {
+    this.fillAccountsFromUsers()
     const params: any[] = [startTs, endTs]
     let tagSql = ''
     if (tag !== null) {
@@ -225,6 +247,7 @@ export class RecallDistributionRepository {
   }
 
   public claims(startTs: number, endTs: number, tag: string | null, windowDays = 7) {
+    this.fillAccountsFromUsers()
     const windowMs = Math.min(30, Math.max(1, Math.floor(windowDays) || 7)) * 86_400_000
     const params: any[] = [startTs, endTs]
     let tagSql = ''
@@ -246,16 +269,43 @@ export class RecallDistributionRepository {
     if (dists.length === 0) return { rows: [] as RecallClaimRow[], rewardsLatest }
 
     const minTs = Math.min(...dists.map((d) => Number(d.distribute_ts))) - MATCH_TOLERANCE_MS
-    const accounts = new Set(dists.map((d) => String(d.user_account)))
+
+    // 认人以会员 ID 优先：配送记录有 ID 用 ID（账号用会员表按 ID 查到的为准，「ID:xxx」也能还原），
+    // 没 ID 的老记录用账号到会员表补 ID；都查不到才按账号
+    const accountById = this.db.prepare(`SELECT account FROM users WHERE user_id = ? AND account <> '' LIMIT 1`)
+    const idByAccount = this.db.prepare(`SELECT user_id FROM users WHERE account = ? LIMIT 1`)
+    for (const d of dists) {
+      let uid = String(d.user_id || '').trim()
+      if (!uid && d.user_account && !String(d.user_account).startsWith('ID:')) {
+        uid = String((idByAccount.get(String(d.user_account)) as any)?.user_id ?? '')
+      }
+      if (!uid && String(d.user_account).startsWith('ID:')) uid = String(d.user_account).slice(3)
+      d.user_id = uid
+      if (uid) {
+        const acc = (accountById.get(uid) as any)?.account
+        if (acc) d.user_account = String(acc)
+      }
+      d.member_key = uid ? `u:${uid}` : `a:${d.user_account}`
+    }
 
     // 每个会员的配送按时间排好，找「某时刻之前最近的一次配送」
     const byAccount = new Map<string, any[]>()
+    /** 只有账号的明细行（没 user_id）也能找到按 ID 认的会员 */
+    const keyByAccount = new Map<string, string>()
     for (const d of dists) {
+      const key = String(d.member_key)
+      if (!byAccount.has(key)) byAccount.set(key, [])
+      byAccount.get(key)!.push(d)
       const acc = String(d.user_account)
-      if (!byAccount.has(acc)) byAccount.set(acc, [])
-      byAccount.get(acc)!.push(d)
+      if (acc && !acc.startsWith('ID:') && !keyByAccount.has(acc)) keyByAccount.set(acc, key)
     }
     for (const list of byAccount.values()) list.sort((a, b) => Number(a.distribute_ts) - Number(b.distribute_ts))
+    /** 优惠 / 充值 / 提现明细行属于哪个会员：先按 user_id，再按账号 */
+    const keyOf = (x: any): string | null => {
+      const uid = String(x.user_id || '').trim()
+      if (uid && byAccount.has(`u:${uid}`)) return `u:${uid}`
+      return keyByAccount.get(String(x.user_account || '')) ?? null
+    }
     const ownerOf = (acc: string, ts: number) => {
       const list = byAccount.get(acc)
       if (!list) return null
@@ -303,7 +353,7 @@ export class RecallDistributionRepository {
     const minTime = new Date(minTs + 7 * 3_600_000).toISOString().slice(0, 19).replace('T', ' ')
     const rewards: any[] = this.db
       .prepare(
-        `SELECT user_account, task_son_type, prize_amount, is_claimed, get_time, create_time, event_ts, activity_id
+        `SELECT user_id, user_account, task_son_type, prize_amount, is_claimed, get_time, create_time, event_ts, activity_id
          FROM rewards
          WHERE task_type = 6 AND task_son_type IN (11, 52) AND create_time >= ?
          ORDER BY create_time ASC`
@@ -313,8 +363,8 @@ export class RecallDistributionRepository {
     // 先对上配送的彩金（领取状态 / 领取金额），超级加倍要靠领取金额来认
     for (const rw of rewards) {
       if (Number(rw.task_son_type) === 52) continue
-      const acc = String(rw.user_account)
-      if (!accounts.has(acc)) continue
+      const acc = keyOf(rw)
+      if (!acc) continue
       const ts = Number(rw.event_ts) || parseBackendTime(rw.create_time)
       // 配送的彩金：同一个活动、金额相同、还没对上的最早一次配送
       const amount = Number(rw.prize_amount) || 0
@@ -340,8 +390,8 @@ export class RecallDistributionRepository {
     const allMultiples = [...new Set([...multiplesByRule.values()].flat())]
     for (const rw of rewards) {
       if (Number(rw.task_son_type) !== 52) continue
-      const acc = String(rw.user_account)
-      if (!accounts.has(acc)) continue
+      const acc = keyOf(rw)
+      if (!acc) continue
       const prize = Number(rw.prize_amount) || 0
       if (prize <= 0) continue
       const rwTime = String(rw.create_time || '')
@@ -363,14 +413,14 @@ export class RecallDistributionRepository {
     // 配送后的成功充值
     const recharges: any[] = this.db
       .prepare(
-        `SELECT user_account, actual_money, COALESCE(NULLIF(complete_ts, 0), create_ts) AS ts
+        `SELECT user_id, user_account, actual_money, COALESCE(NULLIF(complete_ts, 0), create_ts) AS ts
          FROM recharges
          WHERE is_success = 1 AND COALESCE(NULLIF(complete_ts, 0), create_ts) >= ?`
       )
       .all(minTs - windowMs)
     for (const rc of recharges) {
-      const acc = String(rc.user_account)
-      if (!accounts.has(acc)) continue
+      const acc = keyOf(rc)
+      if (!acc) continue
       const ts = Number(rc.ts)
       const money = Number(rc.actual_money) || 0
       // 效果分析：这个会员的每次配送，前后各 windowDays 天
@@ -399,14 +449,14 @@ export class RecallDistributionRepository {
     // 配送后 windowDays 天内的成功提现（看送了之后是不是充一点就提走）
     const withdraws: any[] = this.db
       .prepare(
-        `SELECT user_account, actual_money, order_money, COALESCE(NULLIF(complete_ts, 0), create_ts) AS ts
+        `SELECT user_id, user_account, actual_money, order_money, COALESCE(NULLIF(complete_ts, 0), create_ts) AS ts
          FROM withdraws
          WHERE is_success = 1 AND COALESCE(NULLIF(complete_ts, 0), create_ts) >= ?`
       )
       .all(minTs)
     for (const w of withdraws) {
-      const acc = String(w.user_account)
-      if (!accounts.has(acc)) continue
+      const acc = keyOf(w)
+      if (!acc) continue
       const ts = Number(w.ts)
       const money = Number(w.order_money) || Number(w.actual_money) || 0
       for (const d of byAccount.get(acc) || []) {
