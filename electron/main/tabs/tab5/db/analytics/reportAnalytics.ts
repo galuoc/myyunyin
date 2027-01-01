@@ -610,7 +610,7 @@ export class ReportAnalytics {
          WHERE TRIM(COALESCE(user_account, '')) != '' GROUP BY TRIM(account3d_id)`
       )
       .all() as any[])
-      if (r.a3 && r.acc) out.set(String(r.a3), String(r.acc).toLowerCase())
+      if (r.a3 && r.acc) out.set(String(r.a3), String(r.acc))
     return out
   }
 
@@ -628,7 +628,7 @@ export class ReportAnalytics {
     for (const p of dayPatrons) {
       const a3 = String(p.account3d_id || '').trim()
       if (a3) keep(byId, a3, p)
-      const acc = String(p.user_account || '').trim().toLowerCase() || (a3 ? accOf.get(a3) || '' : '')
+      const acc = (String(p.user_account || '').trim() || (a3 ? accOf.get(a3) || '' : '')).toLowerCase()
       if (acc) keep(byAcc, acc, p)
     }
     return (u: any): any =>
@@ -959,6 +959,28 @@ export class ReportAnalytics {
         )
         .all(...part) as any[])
         fdDate.set(String(u.user_id).trim(), String(u.d))
+    }
+    // 按 ID 没找到的（106 从 12-10 起养客编号不再等于会员 ID），用养客记录里的会员账号再找
+    const accOf = this.patronAccountMap()
+    const byAcc = new Map<string, string[]>()
+    for (const id of ids) {
+      if (fdDate.has(id)) continue
+      const acc = accOf.get(id)
+      if (!acc) continue
+      const arr = byAcc.get(acc) || []
+      arr.push(id)
+      byAcc.set(acc, arr)
+    }
+    const accs = [...byAcc.keys()]
+    for (let i = 0; i < accs.length; i += 500) {
+      const part = accs.slice(i, i + 500)
+      for (const u of this.db
+        .prepare(
+          `SELECT account, substr(first_recharge_time, 1, 10) AS d FROM users
+           WHERE account IN (${part.map(() => '?').join(',')}) AND is_test = 0 AND first_recharge_time != ''`
+        )
+        .all(...part) as any[])
+        for (const id of byAcc.get(String(u.account)) || []) fdDate.set(id, String(u.d))
     }
     const out = new Map<string, { first: number; second: number; third: number; users: Set<string> }>()
     for (const r of rows) {
