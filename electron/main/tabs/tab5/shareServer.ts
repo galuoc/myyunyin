@@ -26,6 +26,8 @@ export const TAB5_SHARE_MENUS = ['overview', 'daily', 'sameTime', 'orders', 'com
 export type Tab5ShareMenu = (typeof TAB5_SHARE_MENUS)[number]
 
 const MAX_BODY_BYTES = 256 * 1024
+/** 响应超过这么大才 gzip */
+const GZIP_MIN_BYTES = 32 * 1024
 // AI 提问带整段对话和配置，还可能带图片 / 文件附件（合计 20MB，base64 后约 27MB）
 const AI_MAX_BODY_BYTES = 32 * 1024 * 1024
 // 访问记录：最多留 300 条，存到 userData，重启还在；窗口 6 轮询的接口不记
@@ -442,8 +444,23 @@ export class Tab5ShareServer {
   private send(res: http.ServerResponse, status: number, body: unknown) {
     // 访问记录里的出错原因
     if (status >= 400 || (body as any)?.ok === false) (res as any).__logError = String((body as any)?.error || `HTTP ${status}`)
+    const json = Buffer.from(JSON.stringify(body), 'utf8')
+    // 查询结果可能有几十 MB（比如赠送领取几万行），JSON 字段名重复多，gzip 能压到 1/15 ~ 1/20；小的不压
+    if ((res as any).__gzipOk && json.length >= GZIP_MIN_BYTES) {
+      zlib.gzip(json, { level: 4 }, (err, gz) => {
+        if (res.headersSent || res.destroyed) return
+        if (err) {
+          res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' })
+          res.end(json)
+          return
+        }
+        res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding' })
+        res.end(gz)
+      })
+      return
+    }
     res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' })
-    res.end(JSON.stringify(body))
+    res.end(json)
   }
 
   private readBody(req: http.IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<any> {
@@ -474,6 +491,8 @@ export class Tab5ShareServer {
     const ip = String(req.socket.remoteAddress || '').replace(/^::ffff:/, '')
     const url = String(req.url || '')
     let log: Tab5ShareLogEntry | null = null
+    // 对方的 fetch 默认带 Accept-Encoding: gzip（收到后自动解压，旧版本也一样），大的响应压缩后再发
+    ;(res as any).__gzipOk = /\bgzip\b/i.test(String(req.headers['accept-encoding'] || ''))
     // 不管从哪里返回，响应发完就把这条记录收尾（耗时、成功 / 出错）
     res.on('finish', () => {
       if (!log || log.status !== 'running') return
@@ -530,6 +549,14 @@ export class Tab5ShareServer {
         // 活动预测 AI：Key 只在这台电脑用，不回传；查 SQL 用这台电脑的库
         case '/api/ai-config': {
           const { apiKeyMasked: _a, claudeKeyMasked: _c, extraNotes: _e, baseUrl: _b, ...pub } = this.deps.getAiAnalyst(siteId).getPublicConfig()
+          // 兼容旧版本客户端：它们不认识 codex，只看 hasApiKey / hasClaudeKey，会误报「对方电脑还没填 API Key」；
+          // 这台电脑用本机 Codex 且已登录时都当作有 Key（实际提问都在这台电脑上用 Codex 回答）
+          if (pub.provider === 'codex' && pub.codexLoggedIn) {
+            pub.hasApiKey = true
+            pub.hasClaudeKey = true
+            // 旧版本显示 model 字段，换成实际用的 Codex 模型（新版本按 codexModel 显示，不受影响）
+            if (pub.codexModel) pub.model = pub.codexModel
+          }
           return this.send(res, 200, { ok: true, config: pub })
         }
         case '/api/ai-forecast-chat': {

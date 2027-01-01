@@ -13,6 +13,8 @@ import Tab5PatronUsersDialog from './Tab5PatronUsersDialog.vue'
 const props = defineProps<{
   items: any[]
   giftCohort: any[]
+  /** 养客 vs 非养客 留存对比（实时）；undefined = 数据端旧版本，不显示 */
+  retention?: any[]
   startDate: string
   endDate: string
   /** Tab6 远程查看：会员明细经共享服务查对方电脑 */
@@ -97,9 +99,88 @@ function stageUsers(row: any, stage: number): number {
   return row.stages[stage - 1].depositUsers
 }
 
+// ===== 养客 vs 非养客 留存对比 =====
+type RetGroup = {
+  users: number
+  sameDayRepeat: number
+  d1: number | null
+  d3: number | null
+  d7: number | null
+  deposit2: number
+  deposit3: number
+  deposit4: number
+  withdrawUsers: number
+  totalRechargeAmount: number
+  netAmount: number
+}
+/** 表格列：key 为分子字段，rate = 占本组人数 */
+const RET_RATE_COLS: { key: keyof RetGroup; label: string; title: string }[] = [
+  { key: 'sameDayRepeat', label: '当天复充', title: '首充当天充了 2 笔及以上' },
+  { key: 'd1', label: '次日复充', title: '首充后第 1 天有成功充值（这天还没过完显示 -）' },
+  { key: 'd3', label: '3日内复充', title: '首充后第 1~3 天有成功充值（还没满 3 天显示 -）' },
+  { key: 'd7', label: '7日内复充', title: '首充后第 1~7 天有成功充值（还没满 7 天显示 -）' },
+  { key: 'deposit2', label: '二存率', title: '到现在累计充值 ≥ 2 笔' },
+  { key: 'deposit3', label: '三存率', title: '到现在累计充值 ≥ 3 笔' },
+  { key: 'deposit4', label: '四存率', title: '到现在累计充值 ≥ 4 笔' },
+  { key: 'withdrawUsers', label: '提现率', title: '到现在提过现' },
+]
+
+/** 区间合计：次日 / 3 日 / 7 日只算观察期已满的日期（分母也只算这些天的人） */
+const retentionTotal = computed(() => {
+  const list = props.retention || []
+  if (list.length === 0) return null
+  const sumGroup = (pick: (r: any) => RetGroup) => {
+    const g: any = { users: 0, sameDayRepeat: 0, deposit2: 0, deposit3: 0, deposit4: 0, withdrawUsers: 0, totalRechargeAmount: 0, netAmount: 0 }
+    const win: Record<string, { n: number; d: number }> = { d1: { n: 0, d: 0 }, d3: { n: 0, d: 0 }, d7: { n: 0, d: 0 } }
+    for (const r of list) {
+      const x = pick(r)
+      for (const k of Object.keys(g)) g[k] += Number((x as any)[k] ?? 0)
+      for (const k of ['d1', 'd3', 'd7']) {
+        if ((x as any)[k] === null || (x as any)[k] === undefined) continue
+        win[k].n += (x as any)[k]
+        win[k].d += x.users
+      }
+    }
+    g.win = win
+    return g
+  }
+  return { targetDate: '区间合计', patron: sumGroup((r) => r.patron), nonPatron: sumGroup((r) => r.nonPatron) }
+})
+
+/** 某组某指标的比例（null = 观察期没过完 / 没人） */
+function retRate(g: any, key: keyof RetGroup): number | null {
+  if (!g) return null
+  if (g.win && (key === 'd1' || key === 'd3' || key === 'd7')) {
+    return g.win[key].d > 0 ? g.win[key].n / g.win[key].d : null
+  }
+  const v = g[key]
+  if (v === null || v === undefined || !g.users) return null
+  return v / g.users
+}
+function retRateText(g: any, key: keyof RetGroup): string {
+  const r = retRate(g, key)
+  return r === null ? '-' : formatRatioValue(r)
+}
+/** 养客比非养客高 / 低多少个百分点 */
+function retDiff(row: any, key: keyof RetGroup): { text: string; cls: string } | null {
+  const a = retRate(row.patron, key)
+  const b = retRate(row.nonPatron, key)
+  if (a === null || b === null) return null
+  const pp = (a - b) * 100
+  return { text: `${pp >= 0 ? '+' : ''}${pp.toFixed(1)}`, cls: pp > 0.05 ? 'text-emerald' : pp < -0.05 ? 'text-red' : '' }
+}
+function retAvg(g: any, key: 'totalRechargeAmount' | 'netAmount'): string {
+  return g?.users ? formatNumberWithCommas(Number((g[key] / g.users).toFixed(2))) : '-'
+}
+function retShare(row: any, which: 'patron' | 'nonPatron'): string {
+  const all = row.patron.users + row.nonPatron.users
+  return all ? formatRatioValue(row[which].users / all) : '-'
+}
+const retentionRows = computed(() => [...(retentionTotal.value ? [retentionTotal.value] : []), ...(props.retention || [])])
+
 function downloadCombinedExcel() {
   const list = props.items || []
-  if (list.length === 0 && (props.giftCohort || []).length === 0) return
+  if (list.length === 0 && (props.giftCohort || []).length === 0 && (props.retention || []).length === 0) return
 
   const sheet1Headers = [
     '日期',
@@ -185,6 +266,30 @@ function downloadCombinedExcel() {
       xml: buildWorksheetXml(sheet2Rows, [16, 20, 20, 14, 18, 18, 18, 18, 14], 8),
     },
   ]
+
+  if (retentionRows.value.length > 0) {
+    const rRows: (string | number)[][] = [
+      ['首充日期', '分组', '人数', '占首存', ...RET_RATE_COLS.map((c) => c.label), '人均充值', '人均充提差'],
+    ]
+    for (const r of retentionRows.value) {
+      for (const [label, which] of [['养客', 'patron'], ['非养客', 'nonPatron']] as const) {
+        const g = r[which]
+        rRows.push([
+          r.targetDate,
+          label,
+          g.users,
+          retShare(r, which),
+          ...RET_RATE_COLS.map((c) => retRateText(g, c.key)),
+          g.users ? Number((g.totalRechargeAmount / g.users).toFixed(2)) : '-',
+          g.users ? Number((g.netAmount / g.users).toFixed(2)) : '-',
+        ])
+      }
+    }
+    sheets.push({
+      name: '养客vs非养客留存',
+      xml: buildWorksheetXml(rRows, [14, 10, 10, 10, ...RET_RATE_COLS.map(() => 12), 16, 16], 1),
+    })
+  }
 
   const cohortRows = [...(props.giftCohort || []), ...(giftCohortTotal.value ? [giftCohortTotal.value] : [])]
   if (cohortRows.length > 0) {
@@ -359,7 +464,7 @@ function downloadCombinedExcel() {
         </span>
       </div>
       <div class="inline-filters">
-        <button class="btn-mini export-btn" :disabled="items.length === 0 && giftCohort.length === 0"
+        <button class="btn-mini export-btn" :disabled="items.length === 0 && giftCohort.length === 0 && !(retention || []).length"
           @click="downloadCombinedExcel">
           📥 导出 Excel (.xlsx)
         </button>
@@ -453,6 +558,59 @@ function downloadCombinedExcel() {
                   {{ item.byRegisterOnly.deposit4Ratio === undefined ? '-' : formatRatioValue(item.byRegisterOnly.deposit4Ratio) }}
                 </td>
               </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- 养客 vs 非养客 留存对比（实时） -->
+      <div v-if="retention" class="sub-card">
+        <div class="sub-header">
+          <span>🆚 养客 vs 非养客 留存对比（实时）</span>
+          <span class="panel-note">
+            每个首充日期的首充会员分两组：养客 = 首充当天进过养客表，其余为非养客 | 复充按充值成功日期算，观察期没满显示 - |
+            养客行下面的小字 = 比非养客高 / 低多少个百分点 | 随会员后续充值变化
+          </span>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table ret-table">
+            <thead>
+              <tr>
+                <th>首充日期</th>
+                <th>分组</th>
+                <th class="text-right">人数</th>
+                <th class="text-right">占首存</th>
+                <th v-for="c in RET_RATE_COLS" :key="c.key" class="text-right" :title="c.title">{{ c.label }}</th>
+                <th class="text-right" title="本组会员到现在的累计充值 ÷ 人数">人均充值</th>
+                <th class="text-right" title="本组会员到现在的累计（充值 − 提现）÷ 人数">人均充提差</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-if="retentionRows.length === 0">
+                <td :colspan="6 + RET_RATE_COLS.length" class="empty-cell">当前日期区间暂无首充会员</td>
+              </tr>
+              <template v-for="r in retentionRows" :key="`ret-${r.targetDate}`">
+                <tr :class="{ 'ret-total': r.targetDate === '区间合计' }">
+                  <td rowspan="2" class="mono font-bold ret-date">{{ r.targetDate }}</td>
+                  <td class="ret-patron">养客</td>
+                  <td class="text-right mono">{{ formatNumberWithCommas(r.patron.users) }}</td>
+                  <td class="text-right mono">{{ retShare(r, 'patron') }}</td>
+                  <td v-for="c in RET_RATE_COLS" :key="c.key" class="text-right mono">
+                    {{ retRateText(r.patron, c.key) }}
+                    <span v-if="retDiff(r, c.key)" class="ratio-sub" :class="retDiff(r, c.key)!.cls">{{ retDiff(r, c.key)!.text }}</span>
+                  </td>
+                  <td class="text-right mono">{{ retAvg(r.patron, 'totalRechargeAmount') }}</td>
+                  <td class="text-right mono">{{ retAvg(r.patron, 'netAmount') }}</td>
+                </tr>
+                <tr :class="['ret-second', { 'ret-total': r.targetDate === '区间合计' }]">
+                  <td class="text-muted">非养客</td>
+                  <td class="text-right mono">{{ formatNumberWithCommas(r.nonPatron.users) }}</td>
+                  <td class="text-right mono">{{ retShare(r, 'nonPatron') }}</td>
+                  <td v-for="c in RET_RATE_COLS" :key="c.key" class="text-right mono">{{ retRateText(r.nonPatron, c.key) }}</td>
+                  <td class="text-right mono">{{ retAvg(r.nonPatron, 'totalRechargeAmount') }}</td>
+                  <td class="text-right mono">{{ retAvg(r.nonPatron, 'netAmount') }}</td>
+                </tr>
+              </template>
             </tbody>
           </table>
         </div>
@@ -788,6 +946,22 @@ function downloadCombinedExcel() {
   display: block;
   font-size: 11px;
   opacity: 0.65;
+}
+
+.ret-table .ret-date {
+  vertical-align: middle;
+  border-right: 1px solid #e2e8f0;
+}
+.ret-table .ret-patron {
+  color: #2563eb;
+  font-weight: 600;
+}
+.ret-table tr.ret-second td {
+  border-bottom: 2px solid #cbd5e1;
+}
+.ret-table tr.ret-total td {
+  background: rgba(37, 99, 235, 0.06);
+  font-weight: 600;
 }
 
 .patron-body {

@@ -38,6 +38,8 @@ const props = defineProps<{
     rechargeChannels?: any[]
     firstDepositPatron?: any[]
     newUserGiftCohort?: any[]
+    /** 养客 vs 非养客 留存对比（实时）；旧版本数据端没有 */
+    patronRetention?: any[]
     /** 「活动领取」列里剩下没拆的活动名；旧版本数据端没有这个字段，也没按 taskSonType 拆 */
     otherActivityNames?: string[]
     /** 每日任务拆出来的列实际的任务名（列键 1029 等）；旧版本数据端没有 */
@@ -94,6 +96,10 @@ function moneyDeepToUsd(v: any, key = ''): any {
 }
 const patronItems = computed(() => moneyDeepToUsd(props.localData?.firstDepositPatron || []))
 const patronGiftCohort = computed(() => moneyDeepToUsd(props.localData?.newUserGiftCohort || []))
+/** undefined = 数据端是旧版本，没有这张对比表 */
+const patronRetention = computed(() =>
+  Array.isArray(props.localData?.patronRetention) ? moneyDeepToUsd(props.localData!.patronRetention) : undefined
+)
 
 const isRemote = computed(() => props.remoteTab3 !== undefined)
 
@@ -618,6 +624,7 @@ function handleExportFourTabExcel() {
     v-else
     :items="patronItems"
     :gift-cohort="patronGiftCohort"
+    :retention="patronRetention"
     :usd-note="usdRate ? usdNote || `1 USD = ${usdRate}` : undefined"
     :remote="isRemote"
     :start-date="startDate"

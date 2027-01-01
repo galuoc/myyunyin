@@ -325,6 +325,8 @@ export class ReportAnalytics {
     const firstDepositPatron = this.patronSnapshots.getRange(startDate, endDate)
 
     const newUserGiftCohort = this.getNewUserGiftCohort(startDate, endDate)
+    // 养客 vs 非养客 留存对比：实时算，会随会员后续充值变化
+    const patronRetention = this.getPatronRetention(startDate, endDate)
 
     // 「活动领取」列里剩下没拆的活动名（如 幸运转盘、首存），前端拼进列名
     const otherActivityNames = (
@@ -363,6 +365,7 @@ export class ReportAnalytics {
       rechargeChannels,
       firstDepositPatron,
       newUserGiftCohort,
+      patronRetention,
       otherActivityNames,
       splitColNames,
     }
@@ -596,6 +599,164 @@ export class ReportAnalytics {
   }
 
   /**
+   * 养客记录的编号 → 会员账号（小写）：有的记录带账号，同一个编号的其他记录就能借来用。
+   * 106 从 2026-12-10 起 account3d_id 变成 15 位的另一种编号，不再等于会员 ID，只能靠账号对
+   */
+  private patronAccountMap(): Map<string, string> {
+    const out = new Map<string, string>()
+    for (const r of this.db
+      .prepare(
+        `SELECT TRIM(account3d_id) AS a3, MAX(TRIM(user_account)) AS acc FROM patrons
+         WHERE TRIM(COALESCE(user_account, '')) != '' GROUP BY TRIM(account3d_id)`
+      )
+      .all() as any[])
+      if (r.a3 && r.acc) out.set(String(r.a3), String(r.acc).toLowerCase())
+    return out
+  }
+
+  /**
+   * 一天的养客记录建索引，拿首充会员去对：先按会员 ID（account3d_id = user_id），对不上再按账号。
+   * 同一会员优先保留手动开启（op_type = 1）那条
+   */
+  private buildPatronMatcher(dayPatrons: any[], accOf: Map<string, string>) {
+    const byId = new Map<string, any>()
+    const byAcc = new Map<string, any>()
+    const keep = (m: Map<string, any>, k: string, p: any) => {
+      const prev = m.get(k)
+      if (!prev || (Number(prev.op_type) !== 1 && Number(p.op_type) === 1)) m.set(k, p)
+    }
+    for (const p of dayPatrons) {
+      const a3 = String(p.account3d_id || '').trim()
+      if (a3) keep(byId, a3, p)
+      const acc = String(p.user_account || '').trim().toLowerCase() || (a3 ? accOf.get(a3) || '' : '')
+      if (acc) keep(byAcc, acc, p)
+    }
+    return (u: any): any =>
+      byId.get(String(u.user_id || '').trim()) || byAcc.get(String(u.account || '').trim().toLowerCase())
+  }
+
+  /**
+   * 养客 vs 非养客 留存对比（实时算，不进快照）：每个首充日期的首充会员分两组，
+   * 养客 = 首充当天进过养客表（任意操作类型，匹配口径同统计表），其余为非养客。
+   * 复充按充值成功日期（UTC+7）和首充日期的天数差算：当天复充 = 首充当天充了 2 笔及以上；
+   * 次日 / 3 日内 / 7 日内 = 首充后第 1 天 / 第 1~3 天 / 第 1~7 天有成功充值；观察期还没过完的为 null
+   */
+  public getPatronRetention(startDate: string, endDate: string) {
+    const users: any[] = this.db
+      .prepare(
+        `SELECT user_id, account, recharge_count, withdraw_count, total_recharge, net_diff,
+                substr(first_recharge_time, 1, 10) AS fd
+         FROM users
+         WHERE first_recharge_ts >= ? AND first_recharge_ts < ?
+           AND +is_test = 0 AND first_recharge_time != ''
+           AND substr(first_recharge_time, 1, 10) >= ? AND substr(first_recharge_time, 1, 10) <= ?`
+      )
+      // 先用首充时间戳索引圈个大概（前后各放宽 1 天防时区差），再按日期文本精确筛
+      .all(
+        Date.parse(`${startDate}T00:00:00+07:00`) - 86400_000,
+        Date.parse(`${endDate}T00:00:00+07:00`) + 2 * 86400_000,
+        startDate,
+        endDate
+      )
+    if (users.length === 0) return []
+
+    const patronsByDate = new Map<string, any[]>()
+    for (const p of this.db
+      .prepare(
+        `SELECT account3d_id, user_account, op_type, event_date FROM patrons WHERE event_date >= ? AND event_date <= ?`
+      )
+      .all(startDate, endDate) as any[]) {
+      const arr = patronsByDate.get(String(p.event_date)) || []
+      arr.push(p)
+      patronsByDate.set(String(p.event_date), arr)
+    }
+    const accOf = this.patronAccountMap()
+
+    // 每个会员每天的成功充值笔数
+    const daysOf = new Map<string, Map<string, number>>()
+    const ids = [...new Set(users.map((u) => String(u.user_id || '').trim()).filter(Boolean))]
+    for (let i = 0; i < ids.length; i += 500) {
+      const part = ids.slice(i, i + 500)
+      for (const r of this.db
+        .prepare(
+          `SELECT user_id, event_date AS d, COUNT(*) AS n FROM recharges
+           WHERE is_success = 1 AND event_date >= ? AND user_id IN (${part.map(() => '?').join(',')})
+           GROUP BY user_id, event_date`
+        )
+        .all(startDate, ...part) as any[]) {
+        const m = daysOf.get(String(r.user_id)) || new Map<string, number>()
+        m.set(String(r.d), Number(r.n) || 0)
+        daysOf.set(String(r.user_id), m)
+      }
+    }
+
+    const today = new Date(Date.now() + 7 * 3600_000).toISOString().slice(0, 10)
+    const dayDiff = (a: string, b: string) => Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 86400_000)
+    const emptyGroup = () => ({
+      users: 0,
+      sameDayRepeat: 0,
+      d1: 0 as number | null,
+      d3: 0 as number | null,
+      d7: 0 as number | null,
+      deposit2: 0,
+      deposit3: 0,
+      deposit4: 0,
+      withdrawUsers: 0,
+      totalRechargeAmount: 0,
+      netAmount: 0,
+    })
+
+    const usersByDate = new Map<string, any[]>()
+    for (const u of users) {
+      const arr = usersByDate.get(String(u.fd)) || []
+      arr.push(u)
+      usersByDate.set(String(u.fd), arr)
+    }
+    const out: any[] = []
+    for (const fd of [...usersByDate.keys()].sort().reverse()) {
+      const match = this.buildPatronMatcher(patronsByDate.get(fd) || [], accOf)
+      // 观察期过完（那几天都已经结束）才算，否则 null
+      const elapsed = dayDiff(fd, today) - 1
+      const patron = emptyGroup()
+      const nonPatron = emptyGroup()
+      for (const u of usersByDate.get(fd)!) {
+        const g = match(u) ? patron : nonPatron
+        const days = daysOf.get(String(u.user_id || '').trim()) || new Map<string, number>()
+        let d1 = false
+        let d3 = false
+        let d7 = false
+        for (const [d, n] of days) {
+          const k = dayDiff(fd, d)
+          if (k === 1 && n > 0) d1 = true
+          if (k >= 1 && k <= 3 && n > 0) d3 = true
+          if (k >= 1 && k <= 7 && n > 0) d7 = true
+        }
+        const rc = Number(u.recharge_count ?? 0)
+        g.users++
+        if ((days.get(fd) || 0) >= 2) g.sameDayRepeat++
+        if (d1) g.d1!++
+        if (d3) g.d3!++
+        if (d7) g.d7!++
+        if (rc >= 2) g.deposit2++
+        if (rc >= 3) g.deposit3++
+        if (rc >= 4) g.deposit4++
+        if (Number(u.withdraw_count ?? 0) >= 1) g.withdrawUsers++
+        g.totalRechargeAmount += Number(u.total_recharge ?? 0)
+        g.netAmount += Number(u.net_diff ?? 0)
+      }
+      for (const g of [patron, nonPatron]) {
+        if (elapsed < 1) g.d1 = null
+        if (elapsed < 3) g.d3 = null
+        if (elapsed < 7) g.d7 = null
+        g.totalRechargeAmount = Number(g.totalRechargeAmount.toFixed(2))
+        g.netAmount = Number(g.netAmount.toFixed(2))
+      }
+      out.push({ targetDate: fd, patron, nonPatron })
+    }
+    return out
+  }
+
+  /**
    * 首存养客会员明细（点「首存养客人数」弹窗用，实时查，会员数据是最新的）：
    * 当天首充、当天进过养客表的会员（和统计表「首存养客人数」同一匹配口径：account3d_id = user_id，任意操作类型都算）
    * 附养客情况（手动开启次数 / 金额、最后状态）和充值情况（第 2、3 笔充值、最近充提）
@@ -617,12 +778,14 @@ export class ReportAnalytics {
       string,
       { type: string; openCount: number; presetAmount: number; usedAmount: number; openNotClosed: number; lastStatus: string; lastTime: string }
     >()
+    const dayPatrons: any[] = []
     for (const p of this.db
       .prepare(
-        `SELECT record_key, account3d_id, op_type, op_type_text, patron_type_text, preset_amount, save_time
+        `SELECT record_key, account3d_id, user_account, op_type, op_type_text, patron_type_text, preset_amount, save_time
          FROM patrons WHERE event_date = ? ORDER BY save_ts ASC, record_key ASC`
       )
       .all(day) as any[]) {
+      dayPatrons.push(p)
       const uid = String(p.account3d_id || '').trim()
       if (!uid) continue
       const it = patrons.get(uid) || { type: '', openCount: 0, presetAmount: 0, usedAmount: 0, openNotClosed: 0, lastStatus: '', lastTime: '' }
@@ -640,7 +803,14 @@ export class ReportAnalytics {
       patrons.set(uid, it)
     }
 
-    const matched = users.filter((u) => patrons.has(String(u.user_id || '').trim()))
+    // 先按会员 ID、再按账号对（106 的养客编号不再等于会员 ID）；记下每个会员对上的养客编号
+    const match = this.buildPatronMatcher(dayPatrons, this.patronAccountMap())
+    const a3Of = new Map<string, string>()
+    const matched = users.filter((u) => {
+      const p = match(u)
+      if (p) a3Of.set(String(u.user_id || '').trim(), String(p.account3d_id || '').trim())
+      return !!p
+    })
     const ids = [...new Set(matched.map((u) => String(u.user_id)))]
     const recs = new Map<string, { money: number; time: string }[]>()
     const lastWd = new Map<string, string>()
@@ -670,7 +840,7 @@ export class ReportAnalytics {
 
     return matched.map((u) => {
       const uid = String(u.user_id || '').trim()
-      const p = patrons.get(uid)!
+      const p = patrons.get(a3Of.get(uid) || uid)!
       const list = recs.get(uid) || []
       return {
         userId: uid,
@@ -939,6 +1109,7 @@ export class ReportAnalytics {
     const sortedDates = Array.from(dateSet).sort()
     const usedByCloseDate = this.getPatronUsedByCloseDate(startDate, endDate)
 
+    const accOf = this.patronAccountMap()
     const results: any[] = []
     for (const targetDate of sortedDates.reverse()) {
       const dayUsers = usersByDate.get(targetDate) || []
@@ -965,10 +1136,12 @@ export class ReportAnalytics {
 
       const matchedUsers: { user: any; patron: any }[] = []
       const unmatchedFirstDepositUsers: any[] = []
+      // 先按会员 ID、再按账号对（106 从 12-10 起养客编号不再等于会员 ID）
+      const matchPatron = this.buildPatronMatcher(dayPatrons, accOf)
 
       for (const u of dayUsers) {
         const uid = String(u.user_id || '').trim()
-        const patron = patronUserMap.get(uid)
+        const patron = matchPatron(u)
         if (patron) {
           matchedUsers.push({ user: u, patron })
         } else {

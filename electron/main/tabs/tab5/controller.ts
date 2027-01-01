@@ -31,7 +31,7 @@ import { streamParseUserReportExcel } from './userExcelImporter'
 import { streamParseRewardExcel } from './rewardExcelImporter'
 import { parseXlsxBufferToRows } from '../tab4/controller'
 import { parseXlsxAllSheets } from '../tab2/ppBetLimitHelper'
-import { normalizeSource } from './db/repositories/recallDistributionRepository'
+import { normalizeSource, pageRecallClaims, type RecallDistributionRepository } from './db/repositories/recallDistributionRepository'
 import type { WithdrawFlowGame, WithdrawFlowStart } from './db/repositories/withdrawFlowRepository'
 import type { BetRatioSourceRow } from './db/analytics/betRatioAnalytics'
 import type { RetentionKind } from './db/analytics/rechargeTierAnalytics'
@@ -361,6 +361,8 @@ const USER_BET_MAX_DAYS = 62
 const BET_RATIO_MAX_PAGES = 400
 const BET_RATIO_WAIT_MS = 40_000
 const BET_RATIO_CACHE_MS = 10 * 60_000
+/** 赠送领取分页：整段结果缓存多久（翻页 / 换筛选不重算） */
+const RECALL_CLAIMS_CACHE_MS = 60_000
 interface BetRatioJob {
   fetched: number
   total: number
@@ -3120,6 +3122,13 @@ export class Tab5Controller {
         1: '慢速养客',
         2: '极速养客',
       }
+      // TEMP-DEBUG-PATRON-RAW
+      try {
+        const fs = require('node:fs')
+        const f = `C:/Users/galuo/AppData/Local/Temp/claude/s/740122995862/scratchpad/patron_raw_${this.siteProfile.agentId}.json`
+        const prev = fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, 'utf8')) : []
+        if (prev.length < 60) fs.writeFileSync(f, JSON.stringify([...prev, ...rawRows.slice(0, 20)], null, 1))
+      } catch {}
       const records: Tab5PatronRecord[] = []
       for (const item of rawRows) {
         const account3dId = String(item?.account3d_id ?? '').trim()
@@ -5011,6 +5020,7 @@ export class Tab5Controller {
       }))
       .filter((r) => r.account && Number.isFinite(r.amount) && r.amount > 0 && Number.isFinite(r.distributeTs) && r.distributeTs > 0)
     const added = this.db.recallDistributions.insertRecords(records)
+    if (added > 0) this.recallClaimsCache = null
     return { ok: true, received: list.length, valid: records.length, added }
   }
 
@@ -5025,13 +5035,24 @@ export class Tab5Controller {
     const endTs = Number(input?.endTs)
     if (!Number.isFinite(startTs) || !Number.isFinite(endTs)) return { ok: false, error: '时间范围不对', rows: [], rewardsLatest: '', tags: [] }
     const tag = input?.tag === null || input?.tag === undefined || String(input.tag).trim() === '' ? null : String(input.tag).trim()
-    return {
-      ok: true,
-      ...this.db.recallDistributions.claims(startTs, endTs, tag, Number(input?.windowDays) || 7),
-      tags: this.db.recallDistributions.tags(),
-      overview: this.db.recallDistributions.overview(),
+    const windowDays = Number(input?.windowDays) || 7
+    const meta = { tags: this.db.recallDistributions.tags(), overview: this.db.recallDistributions.overview() }
+    // 不带 page（数据报表 / 旧版本页面）：整段返回
+    if (!input?.page) return { ok: true, ...this.db.recallDistributions.claims(startTs, endTs, tag, windowDays), ...meta }
+
+    // 分页：配送要整段时间一起对领取 / 充值，所以整段算好缓存 1 分钟，翻页、换筛选都用缓存；点「查询」(refresh) 重算
+    const key = JSON.stringify([startTs, endTs, tag, windowDays])
+    const now = Date.now()
+    let cached = this.recallClaimsCache
+    if (!cached || cached.key !== key || input.page.refresh || now - cached.at > RECALL_CLAIMS_CACHE_MS) {
+      cached = { key, at: now, data: this.db.recallDistributions.claims(startTs, endTs, tag, windowDays) }
+      this.recallClaimsCache = cached
     }
+    return { ok: true, ...pageRecallClaims(cached.data.rows, input.page), rewardsLatest: cached.data.rewardsLatest, ...meta }
   }
+
+  /** 赠送领取分页用的整段结果（只留最近一次查询） */
+  private recallClaimsCache: { key: string; at: number; data: ReturnType<RecallDistributionRepository['claims']> } | null = null
 
   /** 召回赠送配送记录：时间范围内每个账号的配送次数（tag 为 null 不限标识），附带用过的标识 */
   public getRecallDistributionStats(input: any) {

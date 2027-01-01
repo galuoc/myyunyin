@@ -72,6 +72,101 @@ export interface RecallClaimRow {
   superDoubleEvents: [number, number][]
 }
 
+/** 赠送领取列表分页的参数（筛选 / 排序和页面上原来的一样） */
+export interface RecallClaimsPageInput {
+  offset?: number
+  /** 0 = 不分页，全部返回（导出用） */
+  limit?: number
+  source?: RecallDistributionSource | 'all'
+  status?: '' | RecallClaimRow['claimStatus']
+  superDouble?: '' | 'yes' | 'no'
+  recharge?: '' | 'yes' | 'no'
+  keyword?: string
+  sortKey?: 'claimTime' | 'superDouble' | 'recharge' | null
+  sortDesc?: boolean
+  /** 不用缓存，重新算 */
+  refresh?: boolean
+}
+
+export interface RecallClaimsSummary {
+  count: number
+  users: number
+  amount: number
+  claimed: number
+  claimRate: number
+  claimedAmount: number
+  notFound: number
+  unclaimed: number
+  superDoubleUsers: number
+  superDoubleAmount: number
+  superDoubleCount: number
+  rechargeCount: number
+  rechargeUsers: number
+  rechargeAmount: number
+}
+
+/**
+ * 对整段领取结果做筛选、排序、汇总，只返回一页：列表不用报表才要的逐笔明细（postRecharges / superDoubleEvents），
+ * 几万行时整段传过去要几十 MB
+ */
+export function pageRecallClaims(all: RecallClaimRow[], p: RecallClaimsPageInput) {
+  const sourceCounts = { recall: 0, recharge: 0, import: 0, all: all.length }
+  for (const r of all) sourceCounts[r.source || 'recall']++
+
+  const k = String(p.keyword || '').trim().toLowerCase()
+  const src = p.source || 'all'
+  const filtered = all.filter(
+    (r) =>
+      (src === 'all' || (r.source || 'recall') === src) &&
+      (!p.status || r.claimStatus === p.status) &&
+      (!p.superDouble || r.superDoubleCount > 0 === (p.superDouble === 'yes')) &&
+      (!p.recharge || r.rechargeCount > 0 === (p.recharge === 'yes')) &&
+      (!k || r.account.toLowerCase().includes(k) || r.userId.includes(k))
+  )
+
+  // 点表头排序；没领取 / 没有的始终排最后；不排序时保持配送时间从新到旧
+  const key = p.sortKey || null
+  let sorted = filtered
+  if (key) {
+    const dir = p.sortDesc === false ? 1 : -1
+    const has = (r: RecallClaimRow) => (key === 'claimTime' ? !!r.claimTime : key === 'superDouble' ? r.superDoubleCount > 0 : r.rechargeCount > 0)
+    sorted = [...filtered].sort((a, b) => {
+      const ha = has(a)
+      const hb = has(b)
+      if (ha !== hb) return ha ? -1 : 1
+      if (!ha) return 0
+      if (key === 'claimTime') return a.claimTime < b.claimTime ? -dir : a.claimTime > b.claimTime ? dir : 0
+      if (key === 'recharge') return (a.rechargeAmount - b.rechargeAmount || a.rechargeCount - b.rechargeCount) * dir
+      return (a.superDoubleAmount - b.superDoubleAmount || a.superDoubleCount - b.superDoubleCount) * dir
+    })
+  }
+
+  const sum = (f: (r: RecallClaimRow) => number) => filtered.reduce((s, r) => s + f(r), 0)
+  const claimed = filtered.filter((r) => r.claimStatus === 'claimed').length
+  const summary: RecallClaimsSummary = {
+    count: filtered.length,
+    users: new Set(filtered.map((r) => r.account)).size,
+    amount: sum((r) => r.amount),
+    claimed,
+    claimRate: filtered.length ? claimed / filtered.length : 0,
+    claimedAmount: sum((r) => r.claimedAmount),
+    notFound: filtered.filter((r) => r.claimStatus === 'notFound').length,
+    unclaimed: filtered.filter((r) => r.claimStatus === 'unclaimed').length,
+    superDoubleUsers: new Set(filtered.filter((r) => r.superDoubleCount > 0).map((r) => r.account)).size,
+    superDoubleAmount: sum((r) => r.superDoubleAmount),
+    superDoubleCount: sum((r) => r.superDoubleCount),
+    rechargeCount: sum((r) => r.rechargeCount),
+    rechargeUsers: new Set(filtered.filter((r) => r.rechargeCount > 0).map((r) => r.account)).size,
+    rechargeAmount: sum((r) => r.rechargeAmount),
+  }
+
+  const offset = Math.max(0, Math.floor(Number(p.offset) || 0))
+  const limit = Math.max(0, Math.floor(Number(p.limit) || 0))
+  const slice = limit > 0 ? sorted.slice(offset, offset + limit) : sorted.slice(offset)
+  const rows = slice.map(({ postRecharges: _p, superDoubleEvents: _s, ...rest }) => rest)
+  return { rows, total: filtered.length, offset, summary, sourceCounts, paged: true as const }
+}
+
 /** 后台时间是 UTC+7 */
 const parseBackendTime = (t: string): number => {
   const ms = Date.parse(`${String(t).trim().replace(' ', 'T')}+07:00`)
@@ -246,6 +341,38 @@ export class RecallDistributionRepository {
     return out
   }
 
+  /**
+   * 批量查会员表：by = 'account' 时返回 账号 → 会员 ID（同账号多条取索引里第一条，和逐条 LIMIT 1 一致）；
+   * by = 'user_id' 时返回 会员 ID → 账号（只要账号不为空的）。查不到的不在结果里
+   */
+  private lookupUsers(keys: string[], by: 'account' | 'user_id'): Map<string, string> {
+    const out = new Map<string, string>()
+    const uniq = [...new Set(keys.filter((k) => k !== ''))]
+    const CHUNK = 500
+    for (let i = 0; i < uniq.length; i += CHUNK) {
+      const part = uniq.slice(i, i + CHUNK)
+      const marks = part.map(() => '?').join(',')
+      const rows: any[] =
+        by === 'account'
+          ? this.db.prepare(`SELECT account AS k, user_id AS v FROM users WHERE account IN (${marks}) ORDER BY account, rowid`).all(...part)
+          : this.db.prepare(`SELECT user_id AS k, account AS v FROM users WHERE user_id IN (${marks}) AND account <> ''`).all(...part)
+      for (const r of rows) {
+        const k = String(r.k)
+        if (!out.has(k)) out.set(k, String(r.v ?? ''))
+      }
+    }
+    return out
+  }
+
+  /** 优惠明细最新的创建时间：create_time 没有索引，先用 event_ts 索引只看最近 7 天，查不到再全表 */
+  private rewardsLatest(): string {
+    const recent: any = this.db
+      .prepare('SELECT MAX(create_time) AS t FROM rewards WHERE event_ts >= (SELECT MAX(event_ts) FROM rewards) - 7 * 86400000')
+      .get()
+    if (recent?.t) return String(recent.t)
+    return String((this.db.prepare('SELECT MAX(create_time) AS t FROM rewards').get() as any)?.t ?? '')
+  }
+
   public claims(startTs: number, endTs: number, tag: string | null, windowDays = 7) {
     this.fillAccountsFromUsers()
     const windowMs = Math.min(30, Math.max(1, Math.floor(windowDays) || 7)) * 86_400_000
@@ -255,35 +382,51 @@ export class RecallDistributionRepository {
       tagSql = 'AND d.tag = ?'
       params.push(tag)
     }
+    // 档次名单独读成 Map：JOIN ON CAST(r.id AS TEXT) 用不上索引，几万条配送时每行都要扫一遍档次表
+    const ruleNames = new Map<string, string>()
+    for (const r of this.db.prepare('SELECT id, name FROM super_double_rules').all() as any[]) ruleNames.set(String(r.id), String(r.name ?? ''))
     const dists: any[] = this.db
       .prepare(
-        `SELECT d.id, d.source, d.tag, d.user_account, d.user_id, d.amount, d.rule_id, d.activity_id, d.distribute_time, d.distribute_ts,
-                COALESCE(r.name, '') AS rule_name
+        `SELECT d.id, d.source, d.tag, d.user_account, d.user_id, d.amount, d.rule_id, d.activity_id, d.distribute_time, d.distribute_ts
          FROM recall_distributions d
-         LEFT JOIN super_double_rules r ON CAST(r.id AS TEXT) = d.rule_id
          WHERE d.distribute_ts >= ? AND d.distribute_ts <= ? ${tagSql}
          ORDER BY d.distribute_ts DESC, d.id DESC`
       )
       .all(...params)
-    const rewardsLatest = String((this.db.prepare('SELECT MAX(create_time) AS t FROM rewards').get() as any)?.t ?? '')
+    for (const d of dists) d.rule_name = ruleNames.get(String(d.rule_id)) ?? ''
+    const rewardsLatest = this.rewardsLatest()
     if (dists.length === 0) return { rows: [] as RecallClaimRow[], rewardsLatest }
 
     const minTs = Math.min(...dists.map((d) => Number(d.distribute_ts))) - MATCH_TOLERANCE_MS
 
     // 认人以会员 ID 优先：配送记录有 ID 用 ID（账号用会员表按 ID 查到的为准，「ID:xxx」也能还原），
     // 没 ID 的老记录用账号到会员表补 ID；都查不到才按账号
-    const accountById = this.db.prepare(`SELECT account FROM users WHERE user_id = ? AND account <> '' LIMIT 1`)
-    const idByAccount = this.db.prepare(`SELECT user_id FROM users WHERE account = ? LIMIT 1`)
+    // 几万条配送基本是几万个不同会员：按批（IN）一次查 500 个，不逐条查会员表
+    const idCache = this.lookupUsers(
+      dists
+        .filter((d) => !String(d.user_id || '').trim() && d.user_account && !String(d.user_account).startsWith('ID:'))
+        .map((d) => String(d.user_account)),
+      'account'
+    )
+    const idByAccount = (acc: string) => idCache.get(acc) ?? ''
+    const accountCache = this.lookupUsers(
+      dists.map((d) => {
+        const acc = String(d.user_account)
+        return String(d.user_id || '').trim() || idCache.get(acc) || (acc.startsWith('ID:') ? acc.slice(3) : '')
+      }),
+      'user_id'
+    )
+    const accountById = (uid: string) => accountCache.get(uid) ?? ''
     for (const d of dists) {
       let uid = String(d.user_id || '').trim()
       if (!uid && d.user_account && !String(d.user_account).startsWith('ID:')) {
-        uid = String((idByAccount.get(String(d.user_account)) as any)?.user_id ?? '')
+        uid = idByAccount(String(d.user_account))
       }
       if (!uid && String(d.user_account).startsWith('ID:')) uid = String(d.user_account).slice(3)
       d.user_id = uid
       if (uid) {
-        const acc = (accountById.get(uid) as any)?.account
-        if (acc) d.user_account = String(acc)
+        const acc = accountById(uid)
+        if (acc) d.user_account = acc
       }
       d.member_key = uid ? `u:${uid}` : `a:${d.user_account}`
     }
@@ -355,10 +498,11 @@ export class RecallDistributionRepository {
       .prepare(
         `SELECT user_id, user_account, task_son_type, prize_amount, is_claimed, get_time, create_time, event_ts, activity_id
          FROM rewards
-         WHERE task_type = 6 AND task_son_type IN (11, 52) AND create_time >= ?
+         WHERE event_ts >= ? AND task_type = 6 AND task_son_type IN (11, 52) AND create_time >= ?
          ORDER BY create_time ASC`
       )
-      .all(minTime)
+      // create_time 没有索引（100 多万行要全扫）：先用 event_ts 索引圈个范围（往前多放 1 天，不会漏），条件还是以 create_time 为准
+      .all(minTs - 86_400_000, minTime)
     const usedDist = new Set<number>()
     // 先对上配送的彩金（领取状态 / 领取金额），超级加倍要靠领取金额来认
     for (const rw of rewards) {

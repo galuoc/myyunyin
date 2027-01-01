@@ -13,6 +13,8 @@ import {
   localRecordsToUpload,
   uploadLocalRecords,
   type RecallClaimRow,
+  type RecallClaimsPageParams,
+  type RecallClaimsSummary,
   type RecallSource,
 } from './recallRecords'
 
@@ -64,6 +66,7 @@ function setSource(t: SourceTab) {
 const rowSource = (r: ClaimRow): RecallSource => r.source || 'recall'
 /** 每个菜单的条数（只按配送日期 / 标识，不算下面的筛选） */
 const sourceCounts = computed(() => {
+  if (paged.value) return srvSourceCounts.value ?? { recall: 0, recharge: 0, import: 0, all: 0 }
   const c: Record<SourceTab, number> = { recall: 0, recharge: 0, import: 0, all: rows.value.length }
   for (const r of rows.value) c[rowSource(r)]++
   return c
@@ -88,6 +91,7 @@ function toggleSort(key: SortKey) {
 }
 const sortMark = (key: SortKey) => (sortKey.value !== key ? '↕' : sortDesc.value ? '↓' : '↑')
 
+/** 整段的全部行：数据报表用；数据来源是旧版本（不支持分页）时列表也用它 */
 const rows = ref<ClaimRow[]>([])
 const tags = ref<string[]>([])
 const rewardsLatest = ref('')
@@ -102,26 +106,128 @@ watch(windowDays, () => query())
 const syncing = ref(false)
 const error = ref('')
 
-async function query() {
+// ===== 列表分页：筛选 / 排序 / 汇总在数据来源那边做，一次只传一页（几万条一次传完要几十 MB，远程很慢） =====
+const PAGE_SIZE = 500
+const page = ref(0)
+/** 数据来源支持分页（新版本）；旧版本不支持时退回整段拿回来在本页筛 */
+const paged = ref(true)
+const pageRows = ref<ClaimRow[]>([])
+const pageTotal = ref(0)
+const srvSummary = ref<RecallClaimsSummary | null>(null)
+const srvSourceCounts = ref<Record<SourceTab, number> | null>(null)
+/** 整段数据（rows）对应的查询条件：数据报表切过去时条件没变就不重查 */
+const fullKey = ref('')
+let seq = 0
+
+const rangeInput = () => ({
+  startTs: new Date(`${startDate.value || '1970-01-01'}T00:00:00`).getTime(),
+  endTs: new Date(`${endDate.value || '2999-12-31'}T23:59:59.999`).getTime(),
+  tag: tag.value.trim() || null,
+  windowDays: windowDays.value,
+})
+const pageParams = (offset: number, limit: number, refresh = false): RecallClaimsPageParams => ({
+  offset,
+  limit,
+  source: sourceTab.value,
+  status: statusFilter.value,
+  superDouble: superDoubleFilter.value,
+  recharge: rechargeFilter.value,
+  keyword: keyword.value.trim(),
+  sortKey: sortKey.value,
+  sortDesc: sortDesc.value,
+  refresh,
+})
+function applyMeta(res: Awaited<ReturnType<typeof fetchClaims>>) {
+  overview.value = res.overview || null
+  tags.value = res.tags
+  rewardsLatest.value = res.rewardsLatest
+}
+
+/** 列表：取当前页（refresh = 让数据来源重算，不用它缓存的整段结果） */
+async function loadList(refresh: boolean) {
+  const my = ++seq
   loading.value = true
   error.value = ''
   try {
-    const res = await fetchClaims({
-      startTs: new Date(`${startDate.value || '1970-01-01'}T00:00:00`).getTime(),
-      endTs: new Date(`${endDate.value || '2999-12-31'}T23:59:59.999`).getTime(),
-      tag: tag.value.trim() || null,
-      windowDays: windowDays.value,
-    })
-    rows.value = res.rows
-    overview.value = res.overview || null
-    tags.value = res.tags
-    rewardsLatest.value = res.rewardsLatest
+    const input = rangeInput()
+    const res = await fetchClaims({ ...input, page: pageParams(page.value * PAGE_SIZE, PAGE_SIZE, refresh) })
+    if (my !== seq) return
+    applyMeta(res)
+    if (res.paged) {
+      paged.value = true
+      pageRows.value = res.rows
+      pageTotal.value = res.total ?? res.rows.length
+      srvSummary.value = res.summary ?? null
+      srvSourceCounts.value = res.sourceCounts ?? null
+      // 删掉筛选后页数变少：跳到最后一页
+      const last = Math.max(0, Math.ceil(pageTotal.value / PAGE_SIZE) - 1)
+      if (page.value > last) {
+        page.value = last
+        return loadList(false)
+      }
+    } else {
+      // 旧版本数据来源：返回的是整段
+      paged.value = false
+      rows.value = res.rows
+      fullKey.value = JSON.stringify(input)
+    }
   } catch (err: any) {
-    error.value = err?.message || String(err)
+    if (my === seq) error.value = err?.message || String(err)
   } finally {
-    loading.value = false
+    if (my === seq) loading.value = false
   }
 }
+
+/** 数据报表：要整段（含逐笔充值 / 超级加倍明细） */
+async function loadReport(force: boolean) {
+  const input = rangeInput()
+  const key = JSON.stringify(input)
+  if (!force && key === fullKey.value) return
+  const my = ++seq
+  loading.value = true
+  error.value = ''
+  try {
+    const res = await fetchClaims(input)
+    if (my !== seq) return
+    applyMeta(res)
+    rows.value = res.rows
+    fullKey.value = key
+  } catch (err: any) {
+    if (my === seq) error.value = err?.message || String(err)
+  } finally {
+    if (my === seq) loading.value = false
+  }
+}
+
+/** 「查询」按钮：按当前视图重新查（重算，不用缓存） */
+async function query() {
+  if (view.value === 'report') return loadReport(true)
+  page.value = 0
+  fullKey.value = ''
+  return loadList(true)
+}
+
+watch(view, (v) => {
+  if (v === 'report') void loadReport(false)
+})
+// 换筛选 / 排序：回到第一页，用数据来源缓存的整段结果重新分页（旧版本数据来源在本页筛，不用查）
+function refilter() {
+  if (!paged.value) return
+  page.value = 0
+  void loadList(false)
+}
+watch([sourceTab, statusFilter, superDoubleFilter, rechargeFilter, sortKey, sortDesc], refilter)
+let kwTimer: ReturnType<typeof setTimeout> | undefined
+watch(keyword, () => {
+  clearTimeout(kwTimer)
+  kwTimer = setTimeout(refilter, 300)
+})
+function goPage(p: number) {
+  page.value = p
+  void loadList(false)
+  containerRef.value?.scrollTo({ top: 0 })
+}
+const pageCount = computed(() => Math.max(1, Math.ceil(pageTotal.value / PAGE_SIZE)))
 
 async function syncAndQuery() {
   syncing.value = true
@@ -166,6 +272,7 @@ async function uploadLocal() {
 void flushPendingRecords(props.siteId).finally(() => query())
 void checkLocalRecords()
 
+// 下面的 filtered / sorted / 本地汇总只在旧版本数据来源（不分页）时用
 const filtered = computed(() => {
   const k = keyword.value.trim().toLowerCase()
   return rows.value.filter(
@@ -195,8 +302,9 @@ const sorted = computed(() => {
   })
 })
 
-const summary = computed(() => {
-  const list = filtered.value
+const summary = computed<RecallClaimsSummary>(() => {
+  if (paged.value && srvSummary.value) return srvSummary.value
+  const list = paged.value ? [] : filtered.value
   const sum = (f: (r: ClaimRow) => number) => list.reduce((s, r) => s + f(r), 0)
   const claimed = list.filter((r) => r.claimStatus === 'claimed').length
   return {
@@ -217,14 +325,33 @@ const summary = computed(() => {
   }
 })
 
-const { containerRef, onScroll, visibleRows, padTop, padBottom } = useVirtualRows(sorted, ROW_HEIGHT)
+/** 表格显示的行：分页时是当前页，旧版本数据来源时是本页筛好的全部 */
+const displayRows = computed(() => (paged.value ? pageRows.value : sorted.value))
+/** 筛选后的总条数 / 当前页第一行的序号偏移 */
+const listTotal = computed(() => (paged.value ? pageTotal.value : filtered.value.length))
+const rowOffset = computed(() => (paged.value ? page.value * PAGE_SIZE : 0))
+const { containerRef, onScroll, visibleRows, padTop, padBottom } = useVirtualRows(displayRows, ROW_HEIGHT)
 
 const statusText = (r: ClaimRow) => (r.claimStatus === 'claimed' ? '已领取' : r.claimStatus === 'unclaimed' ? '未领取' : '未找到')
 const ruleText = (r: ClaimRow) => (r.ruleId ? `${r.ruleId}${r.ruleName ? ` ${r.ruleName}` : ''}` : '-')
 const pct = (v: number) => `${(v * 100).toFixed(1)}%`
 
-function exportExcel() {
-  const list = sorted.value
+const exporting = ref(false)
+async function exportExcel() {
+  let list: ClaimRow[] = sorted.value
+  if (paged.value) {
+    // 分页时导出要当前筛选 / 排序下的全部行（limit 0），用数据来源缓存的结果
+    exporting.value = true
+    try {
+      const res = await fetchClaims({ ...rangeInput(), page: pageParams(0, 0) })
+      list = res.rows
+    } catch (err: any) {
+      error.value = `导出失败：${err?.message || err}`
+      return
+    } finally {
+      exporting.value = false
+    }
+  }
   if (list.length === 0) return
   const headers = ['来源', '配送时间', '标识', '账号', '会员ID', '配送金额', '超级加倍档次', '领取状态', '领取时间', '实际领取金额', '超级加倍奖励次数', '超级加倍奖励金额', '配送后充值笔数', '配送后充值金额']
   const s = summary.value
@@ -287,7 +414,9 @@ function exportExcel() {
           <button v-if="!local && localToUpload > 0" class="btn-mini" :disabled="uploading" @click="uploadLocal">
             {{ uploading ? '补传中...' : `⬆️ 补传本机旧配送记录（${localToUpload}）` }}
           </button>
-          <button v-if="view === 'list'" class="btn-mini" :disabled="filtered.length === 0" @click="exportExcel">📥 导出</button>
+          <button v-if="view === 'list'" class="btn-mini" :disabled="listTotal === 0 || exporting" @click="exportExcel">
+            {{ exporting ? '导出中...' : '📥 导出' }}
+          </button>
         </div>
       </div>
       <div class="cond-row">
@@ -367,12 +496,12 @@ function exportExcel() {
             </tr>
           </thead>
           <tbody>
-            <tr v-if="filtered.length === 0">
+            <tr v-if="displayRows.length === 0">
               <td colspan="12" class="empty-cell">{{ loading ? '查询中...' : '没有配送记录' }}</td>
             </tr>
             <tr v-if="padTop > 0" class="pad-row" :style="{ height: `${padTop}px` }"><td colspan="12"></td></tr>
             <tr v-for="{ row: r, index: i } in visibleRows" :key="r.id" :style="{ height: `${ROW_HEIGHT}px` }">
-              <td class="mono">{{ i + 1 }}</td>
+              <td class="mono">{{ rowOffset + i + 1 }}</td>
               <td class="mono">{{ r.distributeTime }}</td>
               <td>{{ r.tag || '-' }}</td>
               <td>{{ r.account }}</td>
@@ -388,7 +517,7 @@ function exportExcel() {
             <tr v-if="padBottom > 0" class="pad-row" :style="{ height: `${padBottom}px` }"><td colspan="12"></td></tr>
           </tbody>
           <!-- 汇总：跟着当前筛选，固定在表格底部 -->
-          <tfoot v-if="filtered.length > 0">
+          <tfoot v-if="listTotal > 0">
             <tr>
               <td colspan="3" class="font-bold">汇总（{{ formatNumberWithCommas(summary.count) }} 条）</td>
               <td colspan="2" class="mono">{{ formatNumberWithCommas(summary.users) }} 人</td>
@@ -405,6 +534,16 @@ function exportExcel() {
           </tfoot>
         </table>
       </div>
+      <div v-if="paged && listTotal > PAGE_SIZE" class="pager">
+        <button class="btn-mini" :disabled="loading || page === 0" @click="goPage(0)">⏮ 首页</button>
+        <button class="btn-mini" :disabled="loading || page === 0" @click="goPage(page - 1)">◀ 上一页</button>
+        <span class="mono">
+          第 {{ page + 1 }} / {{ pageCount }} 页（{{ formatNumberWithCommas(rowOffset + 1) }} ~
+          {{ formatNumberWithCommas(Math.min(rowOffset + PAGE_SIZE, listTotal)) }}，共 {{ formatNumberWithCommas(listTotal) }} 条，每页 {{ PAGE_SIZE }} 条）
+        </span>
+        <button class="btn-mini" :disabled="loading || page >= pageCount - 1" @click="goPage(page + 1)">下一页 ▶</button>
+        <button class="btn-mini" :disabled="loading || page >= pageCount - 1" @click="goPage(pageCount - 1)">末页 ⏭</button>
+      </div>
       <div class="panel-note">
         实际领取金额 = 配送的彩金已领取时的金额；超级加倍奖励只算金额 = 领取金额 × 这次档次某一阶倍数的（倍数对不上的是会员参加的别的超级加倍活动）；配送后充值算到这个会员下一次配送之前。配送记录存在数据库里（连远程就是对方电脑的库），几台电脑共用。
       </div>
@@ -419,6 +558,15 @@ function exportExcel() {
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+.pager {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 8px 0 2px;
+  font-size: 12px;
 }
 
 .mode-tabs {

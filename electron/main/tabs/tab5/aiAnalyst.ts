@@ -423,7 +423,7 @@ ${schemaText}
 - users：会员表。first_recharge_time 首充时间（substr(first_recharge_time,1,10) 为首充日期），channel_source 注册来源（如 Facebook / Instagram），register_channel 注册渠道，total_recharge / total_withdraw / recharge_count / withdraw_count 为累计充提。is_test = 1 为测试层级会员，统计注册、首充、渠道等时一律加 is_test = 0 排除。
 - recharges / withdraws：充值 / 提现订单。is_success = 1 才是成功单，金额用 actual_money，event_date 为到账日期，user_id 关联 users.user_id。
 - rewards：优惠彩金明细。task_type：2 VIP领取、6 活动领取（task_son_type 53 天降宝箱、52 超级加倍）、7 代理佣金、8 返水、9 任务中心-新人（task_name 含「新人福利充值」的是新人充值赠送）、10 任务中心-每日、11 每周、12 利息宝、13 公告、14 APP下载奖励。is_claimed = 1 已领取；is_test = 1 为测试层级，统计时一般排除；prize_amount 为金额；event_date 为创建日期。
-- patrons：养客记录。op_type = 1 为手动开启，preset_amount 为预设养客额度，account3d_id 即会员 user_id，event_date 为日期。
+- patrons：养客记录。op_type = 1 为手动开启，preset_amount 为预设养客额度，account3d_id 一般即会员 user_id（106 站从 2026-12-10 起变成 15 位的另一种编号，对不上 users.user_id，要按 user_account 对会员账号；user_account 有时为空），event_date 为日期。
 - daily_op_reports：平台官方日运营报表（最权威的日汇总）。total_deposit 充值总额，game_effective_bet 有效投注，game_profit_loss 平台实际游戏输赢，game_kill_rate 杀率，gift_total 彩金总额，test_gift_total 测试彩金，first_deposit_members 首充人数，raw_update_time 为后台算这一行的时间。
   - ⚠️ 这张表每天只在 00:30 左右同步一次，同步时会顺带拉到「今天」那一行，但那时今天才过半小时：raw_update_time 早于 report_date 次日 00:00 的行（今天那行一定是）只是凌晨快照，数字远小于实际，绝对不能当成今天 / 全天的数据，也不能拿去和其他天对比。
   - 只有 raw_update_time ≥ 次日 00:00 的日期才是完整的一天；问「昨天 / 最近几天 / 某天」时用这些完整日期。

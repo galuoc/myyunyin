@@ -122,8 +122,44 @@ export interface RecallClaimRow {
   postWithdrawAmount?: number
 }
 
-/** 召回领取：配送记录对上数据来源库的优惠明细 / 充值 */
-export async function fetchClaims(input: { startTs: number; endTs: number; tag: string | null; windowDays?: number }) {
+/** 列表分页：筛选 / 排序在数据来源那边做，只传一页回来 */
+export interface RecallClaimsPageParams {
+  offset: number
+  /** 0 = 全部（导出） */
+  limit: number
+  source: RecallSource | 'all'
+  status: '' | RecallClaimRow['claimStatus']
+  superDouble: '' | 'yes' | 'no'
+  recharge: '' | 'yes' | 'no'
+  keyword: string
+  sortKey: 'claimTime' | 'superDouble' | 'recharge' | null
+  sortDesc: boolean
+  /** 不用对方的缓存，重新算 */
+  refresh?: boolean
+}
+
+export interface RecallClaimsSummary {
+  count: number
+  users: number
+  amount: number
+  claimed: number
+  claimRate: number
+  claimedAmount: number
+  notFound: number
+  unclaimed: number
+  superDoubleUsers: number
+  superDoubleAmount: number
+  superDoubleCount: number
+  rechargeCount: number
+  rechargeUsers: number
+  rechargeAmount: number
+}
+
+/**
+ * 召回领取：配送记录对上数据来源库的优惠明细 / 充值。
+ * 带 page 时数据来源只返回一页 + 汇总（paged = true）；数据来源是旧版本时不认 page，照旧返回全部（没有 paged），页面自己筛
+ */
+export async function fetchClaims(input: { startTs: number; endTs: number; tag: string | null; windowDays?: number; page?: RecallClaimsPageParams }) {
   const res: any = await window.browserAPI.tab6.queryAnalytics({ menu: 'recall', filters: { recallClaims: input } })
   if (!res?.ok) throw new Error(res?.error || '查询失败')
   if (!res.data || !Array.isArray(res.data.rows)) throw new Error(res.data?.error || '数据来源的程序版本较旧，不支持召回领取，请先更新')
@@ -133,5 +169,11 @@ export async function fetchClaims(input: { startTs: number; endTs: number; tag: 
     tags: string[]
     /** 库里全部配送记录的条数和时间范围（旧版本没有） */
     overview?: { total: number; first: string; last: string }
+    /** 分页时才有 */
+    paged?: true
+    total?: number
+    offset?: number
+    summary?: RecallClaimsSummary
+    sourceCounts?: Record<RecallSource | 'all', number>
   }
 }
